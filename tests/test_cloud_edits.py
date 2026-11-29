@@ -532,6 +532,24 @@ def test_pull_resolves_devices_before_backend_update_and_filters_scope(deploymen
     ]
 
 
+def test_pull_device_resolution_failure_returns_public_unavailable(deployment, monkeypatch):
+    writer = _rider(deployment)
+    device, _private = _device(deployment, writer)
+    _grant(deployment, writer, device, True, "grant")
+    _activity(deployment, writer, 1)
+    assert _submit(deployment, device, _private).status_code == 202
+
+    def unavailable(_credential_id):
+        raise RuntimeError("transient credential backend failure")
+
+    monkeypatch.setattr(deployment.state.credentials, "resolve_device", unavailable)
+    response = _pull(deployment, writer, nonce="pull-resolution-failure")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": PUBLIC_UNAVAILABLE_DETAIL}
+    assert response.headers["retry-after"] == "300"
+
+
 def test_pull_rejects_device_in_same_namespace_with_different_scope(deployment):
     writer = _rider(deployment)
     _private, public = generate_signing_keypair()

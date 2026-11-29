@@ -272,10 +272,15 @@ class EditQueue:
             for item in current.get("pending", [])
             if isinstance(item, Mapping) and isinstance(item.get("submitted_by"), str)
         } if isinstance(current, Mapping) else set()
-        resolved = {
-            submitter: self._resolve_device(submitter) if self._resolve_device else None
-            for submitter in submitters
-        }
+        try:
+            resolved = {
+                submitter: self._resolve_device(submitter) if self._resolve_device else None
+                for submitter in submitters
+            }
+        except SecurityStateUnavailable:
+            raise
+        except Exception as exc:
+            raise SecurityStateUnavailable("edit queue unavailable") from exc
         result: list[dict[str, Any]] = []
 
         def transform(queue: dict[str, Any], now: float) -> None:
