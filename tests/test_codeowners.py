@@ -77,6 +77,9 @@ OWNED = [
     "android/feature/sync/build.gradle.kts",
     "android/build-logic/convention/build.gradle.kts",
     "android/build-logic/convention/src/main/kotlin/android.gradle.kts",
+    # The conventional included build: its plugin source runs in the build.
+    "android/build-logic/src/main/kotlin/Conv.kt",
+    "android/build-logic/convention/src/main/kotlin/AndroidConventionPlugin.kt",
 ]
 
 # Ordinary contributions must not be routed through owner review.

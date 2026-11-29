@@ -41,11 +41,16 @@
 # source under src/ is compiled but never executed there and stays unowned.
 # Groovy scripts are owned beside Kotlin ones because Gradle prefers
 # build.gradle over build.gradle.kts in the same directory. buildSrc/ is built
-# and run with no reference from any other build file. .gradle/ is Gradle's
+# and run with no reference from any other build file; build-logic/ is the
+# conventional included build for convention plugins, whose source runs in the
+# build once settings.gradle.kts includes it. .gradle/ is Gradle's
 # own project state (the configuration cache among it); it is gitignored, so
 # no legitimate change touches it. The `**` lines cover a future module or
 # included build; the root files are also named without `**` so that today's
 # files do not depend on `**/` matching zero directories.
+# Reviewing a settings.gradle.kts change that adds an includeBuild or a
+# pluginManagement source at any other path: add an owner line for that path
+# here in the same pull request, or its plugin source merges unreviewed.
 /android/*.gradle             @poopaskoopa
 /android/*.gradle.kts         @poopaskoopa
 /android/gradle.properties    @poopaskoopa
@@ -53,6 +58,7 @@
 /android/gradlew              @poopaskoopa
 /android/gradlew.bat          @poopaskoopa
 /android/buildSrc/            @poopaskoopa
+/android/build-logic/         @poopaskoopa
 /android/.gradle/             @poopaskoopa
 /android/**/*.gradle          @poopaskoopa
 /android/**/*.gradle.kts      @poopaskoopa
