@@ -187,22 +187,30 @@ states on `main` when the PR is merge-committed. Four such commits are on
 `main` from #358 and #356 (`a04e344`, `95a6bb2`, `8d1a582`, `892b345`); if
 `git bisect` lands on one, `git bisect skip` it.
 
-1. **#510: cloud edit queue review follow-ups (Python).** Spec in the issue body.
-   Light security review. Must land before #502's device run, which uses the
-   in-memory backend that item 4 of #510 deadlocks.
+1. **#517: cloud RPE apply hardening (Python). (PR #519)** Spec in the issue body: a savepoint
+   around the write in `apply_cloud_rpe_edit`, so a rejected or conflicting edit undoes any
+   FTP feedback rollback, and a single `pulled()` call when `get_cloud_sync_state` fails, so
+   the retry backoff is kept. Both come from the #512 security review. No schema change.
+   Desktop side only. Light security review.
 
-2. **#494: set a ride's RPE from the mobile app on the local backend.** Unblocked:
+2. **#520: re-check edit submitters after the queue update (Python).** Spec in the issue
+   body, from the #515 security review: a device revoked mid-pull can deliver all its
+   pending edits (up to 50), not one; plus a 500-vs-503 nit. Cloud server only
+   (`wattracker/cloud/edits.py`), no overlap with #517's desktop files. No schema change.
+   Light security review.
+
+3. **#494: set a ride's RPE from the mobile app on the local backend.** Unblocked:
    #495 merged as PR #503 and #498 as PR #504. The spec is the integrator's two comments on the issue.
    The activity RPE route becomes the single explicitly connector-writable
    route, and the plan and standalone RPE routes refuse connector sessions. Flag the PR for
    security review.
 
-3. **#502: iOS RPE editing on the cloud backend.** After #494 merges
-   ("one iOS issue at a time") and after #510. #500's API contract is on `main`. The design,
+4. **#502: iOS RPE editing on the cloud backend.** After #494 merges
+   ("one iOS issue at a time"). #510 landed via #515, so its in-memory backend no longer deadlocks. #500's API contract is on `main`. The design,
    the slice order and the owner's deploy step (S5) are in umbrella #497. Cloud-applied
    ratings feed FTP exactly like desktop ratings (#501 Addendum 4, which reversed C2).
 
-4. **#249: rotating full-suite test flakes. Still not a local-runs job.**
+5. **#249: rotating full-suite test flakes. Still not a local-runs job.**
    Nothing has changed since the re-scope. 21 consecutive clean local full
    suites stand against zero reproductions. Both known instances came from
    **taksmon's machine**. **The next step is taksmon's log and his exact
@@ -211,14 +219,15 @@ states on `main` when the PR is merge-committed. Four such commits are on
 
 **Done (landed, off the active list):** #427 via #441, #429 via #439 and #442,
 #437 via #440, #438, and #443 (closed), #451 via #453 (rolling
-preview verified on `preview-latest` 2026-10-27), #464 via #471, #479 via #489, #487 via #490, #498 via #504, #499 via #505, #500 via #509, #495 via #503, and #501 via #512
-(`SCHEMA_VERSION` 39: applied cloud RPE edit ledger; C2 reversed by Addendum 4).
+preview verified on `preview-latest` 2026-10-27), #464 via #471, #479 via #489, #487 via #490, #498 via #504, #499 via #505, #500 via #509, #495 via #503, #501 via #512
+(`SCHEMA_VERSION` 39: applied cloud RPE edit ledger; C2 reversed by Addendum 4), and #510 via #515
+(follow-up #520 filed from its security review).
 
 **An item with an open PR stays on this list until the PR merges**, marked with
 its PR number. Dropping it while it is in flight makes it invisible if the PR is
 closed or abandoned.
 
-**#249 stays skipped** pending taksmon's log and invocation. Once items 1-3 are done the queue is empty. Do not pick up unlabelled issues or anything
+**#249 stays skipped** pending taksmon's log and invocation. Once items 1-4 are done the queue is empty. Do not pick up unlabelled issues or anything
 below on your own. Say the queue ran out rather than inventing scope.
 
 **Not codex work, do not start:**
