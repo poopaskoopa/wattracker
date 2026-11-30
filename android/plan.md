@@ -21,9 +21,11 @@ and the validation sequence.
 
 - **Merged:** Step 1 (#193, PR #257), Step 2 (#194, PR #304), Step 3 (#195, PR #376, landed through #403), Step 4 (#196, PR #419, `736f290`), Step 5 (#197, PR #450, 2026-10-25), Step 6 (#198, PR #456, 2026-10-27), and PR #459 (#457, `ec6aab0`, 2026-11-03) — the credential store on the Keystore instead of `security-crypto`, which closed #457. All three of its review rounds (2026-10-30, 2026-10-31, 2026-11-02) are addressed, and its device run is the 2026-11-03 note further down.
 - **Open issues:** #194, #195, #196, #197 and #198 stay open only for their device checks. #193 is closed. #192 (the epic) is open.
-- **Remaining device work on #459:** one physical device (a Pixel 6a) covered the desktop-token half of the vault. The emulator half and the **cloud** half stay open until #468 (the cloud authority is unset and the release path can still ship a placeholder host) is fixed.
+- **Remaining device work on #459:** one physical device (a Pixel 6a) covered the desktop-token half of the vault. The emulator half and the **cloud** half stay open until #507 lands (the release path can still ship a placeholder host) and the cloud device run below is done. The authority value itself is set (#468).
 - **This branch:** `feature/android-client-7`, which carries only documentation. Step 7 is the next work, and its device test is specified — the release-shape run from the internal track, gated on the force-stop/relaunch-still-paired check and on cloud pairing against the deployed cloud (the HTTP dev harness is unreachable from a Play build). See Step 7 item 5 below.
-- **#102 is CLOSED (2026-10-27).** The cloud is deployed and serving since 2026-09-19. The placeholder host and the `-PallowPlaceholderHost` flag are therefore retired requirements, not open gates. See Step 7.
+- **#102 is CLOSED (2026-10-27).** The cloud is deployed and serving since 2026-09-19. The placeholder host and the `-PallowPlaceholderHost` flag are **not** retired requirements: they remain a gate until #507 lands. See Step 7.
+
+**State as of 2026-11-29.** #468's owner half is done: `WATTRACKER_ANDROID_CLOUD_AUTHORITY` is set in the `android-code-signing` environment as a bare host. #486's owner half is done: the environment exists with the iOS shape (required reviewer, `main` plus `android/v*`, tag ruleset 27997494), all six secrets sit at environment scope, and no repository-scope copy remains. The code half of both is #507. The remaining gate on #199 is the device test (Step 7 item 5), which no agent can run.
 
 The Step 4 and Step 5 implementation notes, the PR #419 review and its fixes, verification and known gaps are under "Step 4 — Dashboard screen" and "Step 5 — Activities list + ride detail" below.
 
@@ -2072,13 +2074,15 @@ Play Console. The current flow has three steps:
 The old "API access" page is gone. A guide that still says to link the account
 from Play Console is stale.
 
-**Secrets:** `ANDROID_UPLOAD_KEYSTORE_B64`, `ANDROID_UPLOAD_KEYSTORE_PASSWORD`,
-`ANDROID_UPLOAD_KEY_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`,
-`PLAY_SERVICE_ACCOUNT_JSON`. The keystore signs the bundle. The service account
-authorizes the upload. They are independent. All five are repository secrets
-today; **the owner moves them into the environment below.** A repository
-secret is readable by any workflow a write collaborator can push, on any
-branch.
+**Secrets.** Six, all at `android-code-signing` scope and none at repository
+scope since 2026-11-29 (#486): `WATTRACKER_ANDROID_CLOUD_AUTHORITY`,
+`ANDROID_UPLOAD_KEYSTORE_B64`, `ANDROID_UPLOAD_KEYSTORE_PASSWORD`,
+`ANDROID_UPLOAD_KEY_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`, and
+`PLAY_SERVICE_ACCOUNT_JSON`. The first is the deployed cloud authority (#468),
+not a signing secret. The keystore signs the bundle; the service account
+authorizes the upload; they are independent. A repository secret is readable
+by any workflow a write collaborator can push, on any branch, which is why
+they live in the environment below.
 
 `.gitignore` covers `*.jks` and `*.keystore`, but **not** a JSON service-account
 key. Keep that file outside the tree, or add an ignore line before creating it.
@@ -2096,33 +2100,37 @@ owner's.** No agent can do it: secret values are write-only and never readable
 through the API, so moving them means re-supplying them by hand. Filed as
 #486, alongside the other owner action items (#132).
 
-   The owner creates the `android-code-signing` environment, adds a deployment
-   branch rule for `main` plus `android/v*` tags, adds a tag ruleset for
-   `android/v*`, sets the five secrets at environment scope, and deletes the
-   repository copies — environment first, so no window exists where a consumer
-   finds neither.
+   The owner created the `android-code-signing` environment with a deployment
+   branch rule for `main` plus `android/v*` tags and a tag ruleset for
+   `android/v*`, set all six secrets at environment scope, and deleted the
+   repository copies — environment first, so no window existed where a consumer
+   found neither. Done 2026-11-29.
 
    The code half is an agent task and stays here: declare
    `environment: android-code-signing` on the release job once it exists, and
    keep `android.yml` free of it, because a PR build needs no signing material.
 
    The environment is only half the gate. The other half is CODEOWNERS, and
-   it is deliberately an open owner decision, not a code change: #478 owns
-   `/.github/` and leaves `android/` unowned, listing
-   `android/app/build.gradle.kts` and `android/AGENTS.md` as unowned and pinning
-   that in `tests/test_codeowners.py` (`UNOWNED`). Adding that path here would
-   turn the suite red. If the owner wants it owned, the change is to reverse
-   #478's unowned list, which is the owner's call.
+   #521 supplied it on 2026-11-30: the Android **build-execution** files now
+   have an owner (root and module `*.gradle`/`*.gradle.kts`,
+   `gradle.properties`, `gradle/`, `gradlew*`, `buildSrc/`, included builds),
+   while app source under `android/app/src` and the docs stay unowned, as #478
+   intended. The scope is enough only because the release job runs no tests and
+   no lint: app source is compiled there but never executed. If tests or lint
+   are ever added to `android-release.yml`, that scope stops being enough.
 
    The owner also verifies the gate the way #478 does: a workflow on another
    branch that names the environment must fail to read the secrets.
 
 1. **App signing:** enroll in Play App Signing. Generate an **upload key**
-   (`keytool -genkeypair -v -keystore wattracker-upload.jks -alias
-   wattracker-upload -keyalg RSA -keysize 2048 -validity 10000`); the keystore
-   + password go into an **environment secret** in `android-code-signing` (or
-   the runner's keystore dir) — never into git. The root `.gitignore` already
-   covers `*.key`/`*.pem`/`*.p12`/`*.jks`/`*.keystore`; it does **not** cover a
+   (`keytool -genkeypair -v -keystore wattracker-upload.jks -alias upload
+   -keyalg RSA -keysize 4096 -validity 10000`); the keystore + password go into
+   an **environment secret** in `android-code-signing` (or the runner's
+   keystore dir) — never into git. The alias is `upload` and the key is
+   RSA-4096, matching the key the secrets were set from on 2026-11-25. The old
+   `wattracker-upload` alias with `-keysize 2048` yields a key that does not
+   match them. The root `.gitignore` already covers
+   `*.key`/`*.pem`/`*.p12`/`*.jks`/`*.keystore`; it does **not** cover a
    JSON service-account key. Committed files contain no key material — verify
    by inspecting the PR diff, per #199's Done.
 2. **Workflow** `.github/workflows/android-release.yml`, following the
@@ -2136,8 +2144,8 @@ through the API, so moving them means re-supplying them by hand. Filed as
      licenses (compileSdk 37 is not on the image). No fork gate, no Docker,
      no self-hosted runner.
    - `environment: android-code-signing`, with the branch and tag rules from
-     item 0. Without it the five secrets are repo-level and any write
-     collaborator's branch can read them.
+     item 0. That environment is why the six secrets are not repo-level, where
+     any write collaborator's branch could read them.
    - steps: → `./gradlew --no-daemon :app:bundleRelease` → `bundletool
      build-apks`/`zip` as needed → upload to the internal track via the Play
      Developer API with `PLAY_SERVICE_ACCOUNT_JSON` and the upload-key
@@ -2147,15 +2155,17 @@ through the API, so moving them means re-supplying them by hand. Filed as
      Add a release `signingConfig` that reads the four upload-key values from
      environment variables, and set those variables in the workflow from the
      secrets.
-   - **The placeholder host is retired.** `releaseCloudAuthority` in
+   - **The placeholder host.** `releaseCloudAuthority` in
      `app/build.gradle.kts` still defaults to `cloud.wattracker.example`, and
      the guard still refuses `assembleRelease`/`bundleRelease` without
-     `-PallowPlaceholderHost`. Since #102 is closed and the cloud is deployed,
-     set the real authority (a Gradle property or `local.properties`
-     `wattrackerCloudAuthority`) and drop the flag from the workflow. The guard
-     then passes on its own, and a release build that still points at the
-     placeholder fails instead of shipping. Retire the guard itself only when
-     no placeholder path remains.
+     `-PallowPlaceholderHost`. #507 supplies the real authority from the
+     `WATTRACKER_ANDROID_CLOUD_AUTHORITY` environment secret, which the release
+     workflow reads and passes as `-PwattrackerCloudAuthority`; that job never
+     passes the flag, so the guard passes on its own or the release fails.
+     `android.yml` keeps the flag for its unsigned PR smoke build. The
+     `local.properties` `wattrackerCloudAuthority` route still works for a
+     local build, but it is not the release mechanism. Retire the guard itself
+     only when no placeholder path remains.
    - `versionCode`/`versionName` come from the tag, not the static `1`/`"1.0"`
      in `app/build.gradle.kts`: Play refuses a re-upload at a versionCode it
      already has, and the update-in-place check in 5 needs a higher one.

@@ -27,11 +27,15 @@ adb shell am start -n com.wattracker.android/.MainActivity
 security config, which denies cleartext.
 
 Release builds read the cloud host from `releaseCloudAuthority` in
-`app/build.gradle.kts`. It comes from a Gradle property or `local.properties`
-`wattrackerCloudAuthority`, and defaults to `cloud.wattracker.example`. #102 is
-closed and the cloud is deployed, so set the real authority. Do not ship the
-placeholder. Until it is set, the guard refuses `assembleRelease` and
-`bundleRelease` unless you pass `-PallowPlaceholderHost`.
+`app/build.gradle.kts`. The release mechanism is the
+`WATTRACKER_ANDROID_CLOUD_AUTHORITY` environment secret in
+`android-code-signing`, which `.github/workflows/android-release.yml` reads and
+passes as `-PwattrackerCloudAuthority`; that job never passes
+`-PallowPlaceholderHost`, so the guard passes on its own or the release fails.
+A Gradle property or a `local.properties` `wattrackerCloudAuthority` value
+still works for a local build. The default is `cloud.wattracker.example`, so
+do not ship the placeholder. `android.yml` keeps the flag for its unsigned PR
+smoke build.
 
 ### The two AVDs
 

@@ -240,11 +240,15 @@ adb shell am start -n com.wattracker.android/.MainActivity
 ```
 
 `-PallowPlaceholderHost` suppresses **only** the placeholder-host guard. **#102
-is closed (2026-10-27) and the cloud is deployed**, so the real authority must
-be set: a Gradle property or `local.properties` `wattrackerCloudAuthority`. Do
-not ship a build that points at `cloud.wattracker.example`. Retire the flag
-once the real authority is in place. The guard covers `assembleRelease` **and**
-`bundleRelease`.
+is closed (2026-10-27) and the cloud is deployed.** The release mechanism is
+the `WATTRACKER_ANDROID_CLOUD_AUTHORITY` environment secret in
+`android-code-signing`, read by the release workflow and passed as
+`-PwattrackerCloudAuthority`; that job never passes the flag, so the guard
+passes on its own or the release fails. A `local.properties`
+`wattrackerCloudAuthority` value still works for a local build, but it is not
+how a release is configured. Do not ship a build that points at
+`cloud.wattracker.example`. `android.yml` keeps the flag for its unsigned PR
+smoke build. The guard covers `assembleRelease` **and** `bundleRelease`.
 
 **CI parity.** `.github/workflows/android.yml` gates every PR touching
 `android/**` with `:app:assembleDebug`, `:app:testDebugUnitTest` and
