@@ -8,8 +8,12 @@
 # can change these paths on `main` controls what runs with the signing
 # secrets.
 #
-# Paths not listed here have no owner and need no owner review; a pull request
-# touching only android/ is not held up by this file.
+# Paths not listed here have no owner and need no owner review. Android app
+# source (android/app/src/ and the docs beside it) still merges without owner
+# review, as #478 intended. Only the Android build-execution files below are
+# owned: the android-code-signing release job (#507) runs `./gradlew
+# :app:bundleRelease` while holding the upload keystore and the Play service
+# account, so whatever the Gradle build graph executes runs with those secrets.
 #
 # GitHub reads this file from the pull request's BASE branch, so editing it in
 # a pull request takes effect only after that pull request merges, and the
@@ -30,6 +34,35 @@
 # The iOS app, its Xcode project and test targets: compiled, tested and signed
 # inside the release job.
 /ios/                        @poopaskoopa
+
+# The Android build graph: executed by the android-code-signing release job
+# (#507) with the upload keystore, ANDROID_UPLOAD_* and
+# PLAY_SERVICE_ACCOUNT_JSON in reach. That job runs no tests or lint, so app
+# source under src/ is compiled but never executed there and stays unowned.
+# Groovy scripts are owned beside Kotlin ones because Gradle prefers
+# build.gradle over build.gradle.kts in the same directory. buildSrc/ is built
+# and run with no reference from any other build file; build-logic/ is the
+# conventional included build for convention plugins, whose source runs in the
+# build once settings.gradle.kts includes it. .gradle/ is Gradle's
+# own project state (the configuration cache among it); it is gitignored, so
+# no legitimate change touches it. The `**` lines cover a future module or
+# included build; the root files are also named without `**` so that today's
+# files do not depend on `**/` matching zero directories.
+# Reviewing a settings.gradle.kts change that adds an includeBuild or a
+# pluginManagement source at any other path: add an owner line for that path
+# here in the same pull request, or its plugin source merges unreviewed.
+/android/*.gradle             @poopaskoopa
+/android/*.gradle.kts         @poopaskoopa
+/android/gradle.properties    @poopaskoopa
+/android/gradle/              @poopaskoopa
+/android/gradlew              @poopaskoopa
+/android/gradlew.bat          @poopaskoopa
+/android/buildSrc/            @poopaskoopa
+/android/build-logic/         @poopaskoopa
+/android/.gradle/             @poopaskoopa
+/android/**/*.gradle          @poopaskoopa
+/android/**/*.gradle.kts      @poopaskoopa
+/android/**/gradle.properties @poopaskoopa
 
 # Run on the owner's machine with privileged credentials: the iOS release
 # secret uploader and distribution certificate tooling, the Azure deploy and
