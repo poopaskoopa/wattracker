@@ -8,9 +8,16 @@ name: Android signed release
 # The `android/v*` tag is admin-only. The "Android release tag policy" ruleset
 # (id 27997494) lets only the Admin role create, move or delete one, with
 # bypass `always`, so a write collaborator cannot tag a commit carrying an
-# altered copy of this file and dispatch it. That ruleset is load-bearing, not
-# housekeeping: it is the only thing between a write collaborator and these
-# secrets. Do not add a bypass actor for Actions or for a workflow token.
+# altered copy of this file and dispatch it.
+#
+# That ruleset covers this file, not the build it runs. `.github/CODEOWNERS`
+# (#521) owns the Android build-execution files -- the root and module Gradle
+# scripts, the version catalog, the wrapper, buildSrc and included builds -- so
+# a change to the build graph, which this job executes with the upload key and
+# the Play account in reach, needs owner review before it reaches `main`. App
+# source under android/app/src stays unowned: this job compiles it but never
+# runs it, so if tests or lint are ever added here, that scope stops being
+# enough. Do not add a bypass actor for Actions or for a workflow token.
 #
 # The secrets live in the `android-code-signing` environment (#486), which
 # admits only `main` and `android/v*` tags and carries a required reviewer.
@@ -33,7 +40,7 @@ permissions:
 # finishes and uploads; the duplicate build that costs is harmless, and a
 # cancelled upload is not.
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: android-release
   cancel-in-progress: false
 
 jobs:
@@ -48,7 +55,7 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - name: Check out the tagged source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           # The tag, not a branch: a release must build what was tagged.
           ref: ${{ github.ref }}
@@ -61,7 +68,10 @@ jobs:
       # Left unpinned, Gradle resolves it through foojay and downloads a JDK on
       # every run. Temurin 25 matches android.yml and the developer machine.
       - name: Provision JDK 25
-        uses: actions/setup-java@v5
+        # Pinned to a commit SHA: this action installs the JDK that runs keytool
+        # and Gradle with the upload passwords, so a moved tag would hand
+        # unreviewed code the key. ios-release.yml pins the same way.
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: '25'
@@ -108,10 +118,21 @@ jobs:
           fi
           # A malformed tag would silently fall back to versionCode 1 in
           # build.gradle.kts, which Play has already seen, so it is refused here
-          # rather than at upload time.
+          # rather than at upload time. Minor and patch stay below 100: the
+          # versionCode is major*10000 + minor*100 + patch, so a larger field
+          # would collide with the next major and break monotonicity. The same
+          # regex is in build.gradle.kts, which throws on a mismatch.
           tag="${RELEASE_TAG:-}"
-          if ! [[ "$tag" =~ ^android/v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "RELEASE_TAG '$tag' is not android/v<major>.<minor>.<patch>." >&2
+          if ! [[ "$tag" =~ ^android/v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
+            echo "RELEASE_TAG '$tag' is not android/v<major>.<minor>.<patch>, with minor and patch below 100." >&2
+            exit 1
+          fi
+          # The environment admits any `android/v*` tag, so the tag must also be
+          # shown to point at `main`: this job runs the tagged commit's own
+          # workflow and Gradle build while the signing secrets are in reach.
+          # `fetch-depth: 0` above is what makes origin/main available here.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tag points at a commit that is not an ancestor of origin/main." >&2
             exit 1
           fi
           echo "The cloud authority and the tag are valid."
@@ -179,9 +200,13 @@ jobs:
       # toolchain: keytool -printcert and jarsigner -verify BOTH exit 0 for an
       # unsigned bundle, printing "Not a signed jar file" and "jar is unsigned"
       # respectively. Either one used as an exit-code gate passes an unsigned
-      # bundle to Play. So the certificate output is what is checked, and the
-      # expected Owner is confirmed to be the upload key rather than any key.
-      - name: Verify the bundle is signed by the upload key
+      # bundle to Play. So the certificate output is what is checked.
+      #
+      # That proves a signer is present, not which one: comparing the
+      # certificate SHA-256 against an expected value would put that value in
+      # the tree. A human confirms the SHA-256 this step prints against #486's
+      # recorded fingerprint, and Play rejects a bundle the wrong key signed.
+      - name: Verify the bundle is signed
         working-directory: android
         run: |
           set -euo pipefail
@@ -232,8 +257,7 @@ jobs:
           client_email="$(read_claim client_email)"
           token_uri="$(read_claim token_uri)"
           private_key="$(read_claim private_key)"
-          project_id="$(read_claim project_id)"
-          if [ -z "$client_email" ] || [ -z "$token_uri" ] || [ -z "$private_key" ] || [ -z "$project_id" ]; then
+          if [ -z "$client_email" ] || [ -z "$token_uri" ] || [ -z "$private_key" ]; then
             echo "PLAY_SERVICE_ACCOUNT_JSON is not a service-account key." >&2
             exit 1
           fi
@@ -261,10 +285,7 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$token"
-          {
-            echo "PLAY_ACCESS_TOKEN=$token"
-            echo "PLAY_PROJECT_ID=$project_id"
-          } >> "$GITHUB_ENV"
+          echo "PLAY_ACCESS_TOKEN=$token" >> "$GITHUB_ENV"
 
       # The internal track is the target (#199), not open or closed testing: up
       # to 100 testers by email, no review queue, builds do not expire.

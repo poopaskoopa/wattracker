@@ -43,9 +43,23 @@ val hasUploadKey: Boolean = listOf(
 // versionCode/versionName come from the tag, not a constant: Play refuses a
 // re-upload at a versionCode it already has, and the update-in-place check in
 // Step 7 needs a higher one. The release workflow passes the tag, so a human
-// never has to remember. Absent (a local build), the static pair stands.
+// never has to remember. Absent (a local build), the static pair stands; a tag
+// that is present but malformed throws, so it can never fall back to a
+// versionCode Play has already seen.
+//
+// The regex is the one the release workflow validates against, and minor and
+// patch stay below 100: the versionCode is major*10000 + minor*100 + patch, so
+// a larger field would collide with the next major and break monotonicity.
 val releaseTag: String = providers.gradleProperty("wattrackerReleaseTag").orNull.orEmpty()
-val releaseTagMatch: MatchResult? = Regex("""^android/v(\d+)\.(\d+)\.(\d+)$""").matchEntire(releaseTag)
+val releaseTagMatch: MatchResult? = Regex(
+    """^android/v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$""",
+).matchEntire(releaseTag)
+if (releaseTag.isNotBlank() && releaseTagMatch == null) {
+    throw GradleException(
+        "wattrackerReleaseTag '$releaseTag' is not android/v<major>.<minor>.<patch>, " +
+            "with minor and patch below 100.",
+    )
+}
 val releaseVersionName: String = releaseTagMatch?.let { match ->
     "${match.groupValues[1]}.${match.groupValues[2]}.${match.groupValues[3]}"
 } ?: "1.0"
