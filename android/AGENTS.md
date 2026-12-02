@@ -201,9 +201,10 @@ disabled — an AEHD/Hyper-V surface-capture quirk, not an app problem. Use:
 
 **Reaching the backend from a device.** `10.0.2.2` is the emulator's NAT alias
 for the host's loopback, so a loopback-bound server is already reachable — only
-the Host allowlist needs the name. A physical device needs no wider bind either:
-`adb reverse tcp:8765 tcp:8765` over USB, then point the app at
-`http://localhost:8765`. Never point an emulator at `127.0.0.1` (its own
+the Host allowlist needs the name. The local server listens on **8000**
+(`WATTRACKER_PORT`), not the harness's 8765. A physical device needs no wider
+bind either: `adb reverse tcp:8000 tcp:8000` over USB, then point the app at
+`http://localhost:8000`. Never point an emulator at `127.0.0.1` (its own
 loopback). `WATTRACKER_HOST` + `WATTRACKER_ALLOW_NON_LOOPBACK=1` are needed
 **only** if the TLS terminator runs on a different machine than the server.
 
@@ -242,9 +243,11 @@ adb shell am start -n com.wattracker.android/.MainActivity
 `-PallowPlaceholderHost` suppresses **only** the placeholder-host guard. **#102
 is closed (2026-10-27) and the cloud is deployed.** The release mechanism is
 the `WATTRACKER_ANDROID_CLOUD_AUTHORITY` environment secret in
-`android-code-signing`, read by the release workflow and passed as
+`android-code-signing`, which the release workflow reads and passes as
 `-PwattrackerCloudAuthority`; that job never passes the flag, so the guard
-passes on its own or the release fails. A `local.properties`
+passes on its own or the release fails. That workflow is
+`.github/workflows/android-release.yml`, which #507 adds and is not yet on
+`main`. A `local.properties`
 `wattrackerCloudAuthority` value still works for a local build, but it is not
 how a release is configured. Do not ship a build that points at
 `cloud.wattracker.example`. `android.yml` keeps the flag for its unsigned PR
@@ -254,8 +257,7 @@ smoke build. The guard covers `assembleRelease` **and** `bundleRelease`.
 `android/**` with `:app:assembleDebug`, `:app:testDebugUnitTest` and
 `:app:assembleRelease -PallowPlaceholderHost` on hosted `ubuntu-latest`, no fork
 gate. A red Android job is part of the Done evidence for every PR here. CI runs
-no emulators. The workflow keeps the flag only until the real cloud authority
-replaces the placeholder.
+no emulators.
 
 ## Dependency rule
 
@@ -290,9 +292,10 @@ A PR is "ready to merge" only when:
    IV, the on-device round trip), which the JVM suite cannot reach and
    Robolectric is barred from.
 7. **No signing material and no keys in the repository or the diff.** `*.jks` /
-   `*.keystore` belong in `.gitignore`; the BYOK key lives in IDE-local settings
-   only and must never appear in the repo, a PR, a screenshot of Settings, or a
-   log.
+   `*.keystore` belong in `.gitignore`, and a JSON service-account key is not
+   ignored, so keep that file out of the tree. The BYOK key lives in IDE-local
+   settings only and must never appear in the repo, a PR, a screenshot of
+   Settings, or a log.
 
 ## API ground truth for the current BOM — do not re-derive
 

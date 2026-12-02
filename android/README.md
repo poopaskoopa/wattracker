@@ -11,9 +11,9 @@ work here.
 
 The app shell (issue #193) has five destinations: Dashboard, Activities,
 Calendar, Volume, and Settings. One navigation model presents them as a leading
-navigation rail on phones and a permanent navigation drawer on tablets. The
-screens are stubs. The cloud/local split, Room, and the Keystore-backed
-credential store arrive in steps 2–4 (#194–#196).
+navigation rail on phones and a permanent navigation drawer on tablets. Steps
+1–6 are merged, so the cloud/local split, Room, and the Keystore-backed
+credential store are in the tree (#194–#198).
 
 ## Build and run
 
@@ -29,11 +29,12 @@ security config, which denies cleartext.
 Release builds read the cloud host from `releaseCloudAuthority` in
 `app/build.gradle.kts`. The release mechanism is the
 `WATTRACKER_ANDROID_CLOUD_AUTHORITY` environment secret in
-`android-code-signing`, which `.github/workflows/android-release.yml` reads and
-passes as `-PwattrackerCloudAuthority`; that job never passes
-`-PallowPlaceholderHost`, so the guard passes on its own or the release fails.
-A Gradle property or a `local.properties` `wattrackerCloudAuthority` value
-still works for a local build. The default is `cloud.wattracker.example`, so
+`android-code-signing`, which the release workflow reads and passes as
+`-PwattrackerCloudAuthority`; that job never passes `-PallowPlaceholderHost`,
+so the guard passes on its own or the release fails. That workflow is
+`.github/workflows/android-release.yml`, which #507 adds and is not yet on
+`main`. A Gradle property or a `local.properties` `wattrackerCloudAuthority`
+value still works for a local build. The default is `cloud.wattracker.example`, so
 do not ship the placeholder. `android.yml` keeps the flag for its unsigned PR
 smoke build.
 
@@ -181,10 +182,12 @@ port.
 
 ### Debug: the emulator talks to loopback
 
-The debug build's `BuildConfig` points at `10.0.2.2:8765`. The debug network
-security config permits cleartext to `localhost`, `127.0.0.1`, and `10.0.2.2`
-only. `10.0.2.2` is the emulator's NAT alias for **the host's loopback**, so a
-server on its default `127.0.0.1` bind is already reachable. The emulator path
+The local desktop server listens on port **8000** (`WATTRACKER_PORT`), so the
+debug build reaches it at `10.0.2.2:8000`. Port 8765 is the cloud dev harness,
+not the local server. The debug network security config permits cleartext to
+`localhost`, `127.0.0.1`, and `10.0.2.2` only. `10.0.2.2` is the emulator's NAT
+alias for **the host's loopback**, so a server on its default `127.0.0.1` bind
+is already reachable. The emulator path
 needs no wider bind. Only the Host allowlist needs the name:
 
 ```
@@ -201,10 +204,10 @@ A tethered device needs no wider bind and no TLS terminator. `adb reverse` maps
 the phone's own loopback to the host's:
 
 ```
-adb reverse tcp:8765 tcp:8765
+adb reverse tcp:8000 tcp:8000
 ```
 
-Then point the app at `http://localhost:8765`. The debug network security config
+Then point the app at `http://localhost:8000`. The debug network security config
 above already permits it, so nothing else changes. Set
 `WATTRACKER_PUBLIC_HOSTS=localhost` for the Host allowlist, and leave the server
 on its default `127.0.0.1` bind.
