@@ -2,8 +2,12 @@ package com.wattracker.android.cloud
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The two pure rules the backend choice rests on: what a launch reads from,
@@ -212,22 +216,29 @@ class BackendSelectionTest {
 
     @Test
     fun theLaunchObservationsReadThePairingFlagsBeforeTheHealth() {
-        // The review's finding A: the health must answer from the vault read
-        // the pairing flags trigger, not from before it. A plain
-        // `vaultHealth` argument that reports Durable would read the desktop
-        // as a seen-unpaired backend when the signer failed to build and
-        // nothing had read the vault yet.
+        // Finding A: localVaultHealth must answer from the vault read that
+        // localPaired triggers, not from before it. Finding N2: cloudVaultHealth
+        // must be read before localPaired can re-read the vault and clear
+        // Unread after a transient cloud-read failure.
         val readOrder = mutableListOf<String>()
         val observations = launchObservations(
             cloudSessionBuilt = false,
             cloudPaired = { readOrder += "cloudPaired"; false },
+            cloudVaultHealth = { readOrder += "cloudHealth"; StoreHealth.Durable },
             localPaired = { readOrder += "localPaired"; false },
-            vaultHealth = { readOrder += "health"; StoreHealth.Durable },
+            localVaultHealth = { readOrder += "localHealth"; StoreHealth.Durable },
             cloudMemberUnparsed = { readOrder += "cloudMemberUnparsed"; false },
             localMemberUnparsed = { readOrder += "localMemberUnparsed"; false },
         )
         assertEquals(
-            listOf("cloudPaired", "localPaired", "health", "cloudMemberUnparsed", "localMemberUnparsed"),
+            listOf(
+                "cloudPaired",
+                "cloudHealth",
+                "cloudMemberUnparsed",
+                "localPaired",
+                "localHealth",
+                "localMemberUnparsed",
+            ),
             readOrder,
         )
         assertEquals(BackendObservation.Unknown, observations.cloud)
@@ -236,21 +247,63 @@ class BackendSelectionTest {
 
     @Test
     fun theLaunchObservationsReportTheHealthReadAfterTheVault() {
-        // The same trap from the other side: health is read after the paired
-        // flags, so a health that reports Unread must be seen by the
-        // observation, not by a stale read.
+        // Finding A from the other side: localVaultHealth is read after
+        // localPaired, so an Unread status set by localPaired's vault read is
+        // seen by the local observation.
         val readOrder = mutableListOf<String>()
+        var currentHealth = StoreHealth.Durable
         val observations = launchObservations(
-            cloudSessionBuilt = true,
+            cloudSessionBuilt = false,
             cloudPaired = { readOrder += "cloudPaired"; false },
-            localPaired = { readOrder += "localPaired"; false },
-            vaultHealth = { readOrder += "health"; StoreHealth.Unread },
+            cloudVaultHealth = { readOrder += "cloudHealth"; currentHealth },
+            localPaired = {
+                readOrder += "localPaired"
+                currentHealth = StoreHealth.Unread
+                false
+            },
+            localVaultHealth = { readOrder += "localHealth"; currentHealth },
             cloudMemberUnparsed = { false },
             localMemberUnparsed = { false },
         )
-        assertTrue("the pairing flags were read before health", readOrder.indexOf("health") > readOrder.indexOf("localPaired"))
+        assertTrue(
+            "localPaired ran before localHealth",
+            readOrder.indexOf("localHealth") > readOrder.indexOf("localPaired"),
+        )
         assertEquals(BackendObservation.Unknown, observations.cloud)
         assertEquals(BackendObservation.Unknown, observations.local)
+    }
+
+    @Test
+    fun aTransientCloudReadThatHealsOnTheDesktopReadKeepsTheCloudOverride() {
+        // Finding N2: CloudSession read the vault in its constructor and failed
+        // (`Unread`, cached isPaired = false). When localPaired re-reads the
+        // vault and succeeds, health flips to Durable. Cloud must still be
+        // observed against the Unread health from its own read so the stored
+        // Cloud override is kept.
+        var currentHealth = StoreHealth.Unread
+        val observations = launchObservations(
+            cloudSessionBuilt = true,
+            cloudPaired = { false },
+            cloudVaultHealth = { currentHealth },
+            localPaired = {
+                currentHealth = StoreHealth.Durable
+                true
+            },
+            localVaultHealth = { currentHealth },
+            cloudMemberUnparsed = { false },
+            localMemberUnparsed = { false },
+        )
+        assertEquals(BackendObservation.Unknown, observations.cloud)
+        assertEquals(BackendObservation.Paired, observations.local)
+
+        val startup = decideStartupSelection(
+            storedName = "Cloud",
+            stored = BackendSelection.Cloud,
+            cloud = observations.cloud,
+            local = observations.local,
+        )
+        assertEquals(BackendSelection.Cloud, startup.selection)
+        assertFalse("transient cloud read must not delete a stored Cloud override", startup.deleteStoredPreference)
     }
 
     @Test
@@ -353,5 +406,103 @@ class BackendSelectionTest {
         guard.set(BackendSelection.Cloud)
         assertFalse(guard.dropIfStale(first, { }))
         assertFalse(guard.dropIfStale(second, { }))
+    }
+
+    @Test
+    fun aKeptLocalOverrideAfterStartupResolvesToLocalWhenBothArePaired() {
+        // Finding N1: startup must write the kept override into the guard
+        // itself, not only into `_selectionFlow`, so the resolve that follows
+        // picks Local rather than Automatic (-> Cloud).
+        val guard = SelectionGuard()
+        val startupSnapshot = guard.snapshot()
+        val startup = decideStartupSelection(
+            storedName = "Local",
+            stored = BackendSelection.Local,
+            cloud = BackendObservation.Paired,
+            local = BackendObservation.Paired,
+        )
+        var mirroredSelection: BackendSelection? = null
+        val appliedSnap = guard.setIfCurrent(startupSnapshot, startup.selection) {
+            mirroredSelection = it
+        }
+        assertNotNull("startup write succeeds when no Settings change landed", appliedSnap)
+        assertEquals(BackendSelection.Local, mirroredSelection)
+        assertEquals(BackendSelection.Local, guard.snapshot().second)
+
+        var resolved: DataSource? = null
+        val wrote = guard.dropIfStale(appliedSnap!!) { selection ->
+            resolved = resolveBackend(selection, cloudPaired = true, localPaired = true)
+        }
+        assertTrue(wrote)
+        assertEquals(DataSource.Local, resolved)
+    }
+
+    @Test
+    fun setIfCurrentDropsStartupWhenARiderChangeAlreadyLanded() {
+        val guard = SelectionGuard()
+        val startupSnapshot = guard.snapshot()
+        guard.set(BackendSelection.Cloud)
+
+        var sideEffectRan = false
+        val appliedSnap = guard.setIfCurrent(startupSnapshot, BackendSelection.Local) {
+            sideEffectRan = true
+        }
+        assertNull("a Settings change during init makes the startup write stale", appliedSnap)
+        assertFalse(sideEffectRan)
+        assertEquals(BackendSelection.Cloud, guard.snapshot().second)
+    }
+
+    @Test
+    fun setIfCurrentInvalidatesSnapshotsTakenBeforeStartupFinished() {
+        val guard = SelectionGuard()
+        val startupSnapshot = guard.snapshot()
+        val concurrentBeforeStartup = guard.snapshot()
+
+        assertNotNull(guard.setIfCurrent(startupSnapshot, BackendSelection.Local))
+        assertFalse(
+            "a snapshot captured before startup wrote Local must be rejected as stale",
+            guard.dropIfStale(concurrentBeforeStartup) { },
+        )
+    }
+
+    @Test
+    fun dropIfStaleHoldsTheLockAcrossItsResolveCallback() {
+        // Finding N3: checking the generation and writing `_dataSourceFlow`
+        // must happen under one lock so a concurrent `set` cannot interleave
+        // between the check and the write and get overwritten by a stale resolve.
+        val guard = SelectionGuard()
+        val snap = guard.snapshot()
+        val enteredResolve = CountDownLatch(1)
+        val releaseResolve = CountDownLatch(1)
+        val setCompleted = CountDownLatch(1)
+        val events = mutableListOf<String>()
+
+        val resolver = Thread {
+            guard.dropIfStale(snap) {
+                synchronized(events) { events += "resolve-start" }
+                enteredResolve.countDown()
+                releaseResolve.await(5, TimeUnit.SECONDS)
+                synchronized(events) { events += "resolve-end" }
+            }
+        }
+        val setter = Thread {
+            assertTrue(enteredResolve.await(5, TimeUnit.SECONDS))
+            guard.set(BackendSelection.Cloud)
+            synchronized(events) { events += "set-done" }
+            setCompleted.countDown()
+        }
+
+        resolver.start()
+        setter.start()
+        assertTrue(enteredResolve.await(5, TimeUnit.SECONDS))
+        assertFalse(
+            "set() must wait for dropIfStale's resolve callback to finish",
+            setCompleted.await(150, TimeUnit.MILLISECONDS),
+        )
+        releaseResolve.countDown()
+        resolver.join(5_000)
+        setter.join(5_000)
+        assertTrue(setCompleted.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("resolve-start", "resolve-end", "set-done"), events)
     }
 }

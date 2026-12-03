@@ -1121,4 +1121,65 @@ class KeystoreDeviceCredentialStoreTest {
             return inner.decrypt(envelope)
         }
     }
+
+    /** Fails the first decrypt transiently, then delegates to [inner]. */
+    private class FailFirstDecryptCipher(private val inner: CredentialCipher) : CredentialCipher {
+        private var failedOnce = false
+
+        override fun encrypt(plaintext: ByteArray): ByteArray = inner.encrypt(plaintext)
+
+        override fun decrypt(envelope: ByteArray): ByteArray {
+            if (!failedOnce) {
+                failedOnce = true
+                throw CredentialCipherUnavailableException("transient provider hiccup")
+            }
+            return inner.decrypt(envelope)
+        }
+    }
+
+    @Test
+    fun aFirstVaultReadFailureFollowedByASucceedingLocalReadKeepsACloudOverride() {
+        // Finding N2 against the real credential store: the vault holds both
+        // pairings. The first read (CloudSession's constructor) hits a
+        // transient cipher failure -> returns null, health becomes Unread,
+        // cache stays unset. The second read (local.isPaired) succeeds ->
+        // health clears back to Durable. Snapshotting cloud health before the
+        // local read keeps a stored Cloud override instead of deleting it.
+        val file = vaultFile("n2-transient")
+        val realCipher = AesGcmCipher(keyProvider = { key(0) }, associatedData = ASSOCIATED)
+        val writer = storeOn(file, cipher = realCipher)
+        writer.save(device)
+        writer.saveLocal(local)
+
+        val store = storeOn(file, cipher = FailFirstDecryptCipher(realCipher))
+        // Simulate CloudSession's constructor read failing transiently.
+        val cloudPairedAtInit = store.load() != null
+        assertFalse(cloudPairedAtInit)
+        assertEquals(StoreHealth.Unread, store.health)
+
+        val observations = launchObservations(
+            cloudSessionBuilt = true,
+            cloudPaired = { cloudPairedAtInit },
+            cloudVaultHealth = { store.health },
+            localPaired = { store.loadLocal() != null },
+            localVaultHealth = { store.health },
+            cloudMemberUnparsed = { store.cloudMemberUnparsed },
+            localMemberUnparsed = { store.localMemberUnparsed },
+        )
+
+        // The second read succeeded and cleared the store's health to Durable,
+        // yet the cloud observation stays Unknown and keeps the Cloud override.
+        assertEquals(StoreHealth.Durable, store.health)
+        assertEquals(BackendObservation.Unknown, observations.cloud)
+        assertEquals(BackendObservation.Paired, observations.local)
+
+        val startup = decideStartupSelection(
+            storedName = "Cloud",
+            stored = BackendSelection.Cloud,
+            cloud = observations.cloud,
+            local = observations.local,
+        )
+        assertEquals(BackendSelection.Cloud, startup.selection)
+        assertFalse(startup.deleteStoredPreference)
+    }
 }

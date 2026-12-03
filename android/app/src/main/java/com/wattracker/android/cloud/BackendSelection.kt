@@ -148,17 +148,19 @@ fun observeCloudBackend(
 /**
  * What one launch concludes about the two backends, in the right order.
  *
- * A failure is read in one direction: the pairing flags are read first and
- * the vault's health is read after them. `local.isPaired` triggers the vault's
- * first read -- the cloud session's constructor does the same on the common
- * path -- and health answers from that read, so reading health first would
- * report `Durable` for a vault whose read has not happened yet: a Keystore
- * outage that leaves both the signer and the cipher broken would then read
- * the desktop as a seen-unpaired backend and delete a stored `Local` choice.
+ * Cloud is observed before local, each against the vault read that produced
+ * its paired flag:
+ * - On the common path `CloudSession` read the vault once in its constructor
+ *   and cached `isPaired`. Its health must come from *that* read, before
+ *   [localPaired] can re-read the vault and clear `Unread` on a transient
+ *   first-read failure that heals on the second try (finding N2).
+ * - For local, [localPaired] may trigger the vault's first read (when
+ *   `CloudSession` was never built or its read failed), so [localVaultHealth]
+ *   must be read *after* [localPaired] (finding A).
  *
- * The seam takes plain booleans so the ordering is pinned by a test instead
- * of by the caller's argument list, where Kotlin's left-to-right evaluation
- * is easy to get wrong.
+ * The seam takes closures so the ordering is pinned by tests instead of by
+ * the caller's argument list, where Kotlin's left-to-right evaluation is easy
+ * to get wrong.
  */
 data class LaunchObservations(
     val cloud: BackendObservation,
@@ -168,27 +170,31 @@ data class LaunchObservations(
 fun launchObservations(
     cloudSessionBuilt: Boolean,
     cloudPaired: () -> Boolean,
+    cloudVaultHealth: () -> StoreHealth,
     localPaired: () -> Boolean,
-    vaultHealth: () -> StoreHealth,
+    localVaultHealth: () -> StoreHealth,
     cloudMemberUnparsed: () -> Boolean,
     localMemberUnparsed: () -> Boolean,
 ): LaunchObservations {
-    // Read the pairing flags first, then health. The paired closures may read
-    // the vault; health must answer from that read, not from before it.
+    // Cloud first (before localPaired can re-read the vault and clear Unread),
+    // then local (health after localPaired so it answers from that read).
     val cloudPairedValue = cloudPaired()
+    val cloudHealth = cloudVaultHealth()
+    val cloudUnparsed = cloudMemberUnparsed()
     val localPairedValue = localPaired()
-    val health = vaultHealth()
+    val localHealth = localVaultHealth()
+    val localUnparsed = localMemberUnparsed()
     return LaunchObservations(
         cloud = observeCloudBackend(
             sessionBuilt = cloudSessionBuilt,
             paired = cloudPairedValue,
-            vaultHealth = health,
-            memberUnparsed = cloudMemberUnparsed(),
+            vaultHealth = cloudHealth,
+            memberUnparsed = cloudUnparsed,
         ),
         local = observeLocalBackend(
-            vaultHealth = health,
+            vaultHealth = localHealth,
             paired = localPairedValue,
-            memberUnparsed = localMemberUnparsed(),
+            memberUnparsed = localUnparsed,
         ),
     )
 }
@@ -261,15 +267,11 @@ fun decideStartupSelection(
 /**
  * The rider's choice and the generation it was made under, one guard.
  *
- * The review's finding B was a window, not a lock: a resolve that reads the
- * generation first and the selection after can capture the pre-change
- * selection under the post-change generation, pass the check, and write the
- * backend the rider just replaced. Both reads happen together, under the lock
- * that also bumps the counter on a set, so no read can straddle a write.
- *
- * This is the pure half: [snapshot] is the read a resolve starts from,
- * [dropIfStale] is the guarded write. The Application owns the prefs side
- * and the flows; this owns only the invariant the tests pin.
+ * The guard is the single source of truth for the active [BackendSelection]
+ * (finding N1); `_selectionFlow` mirrors it from inside the guard's lock.
+ * Both [snapshot] and every guarded write ([set], [setIfCurrent], [dropIfStale])
+ * run under the same lock so no concurrent [set] can interleave between a
+ * generation check and the resulting flow update (findings B and N3).
  */
 class SelectionGuard {
     private val lock = Any()
@@ -279,21 +281,56 @@ class SelectionGuard {
     /** The generation and the selection, read together, never torn. */
     fun snapshot(): Pair<Int, BackendSelection> = synchronized(lock) { generation to current }
 
-    /** Record the rider's choice; everything snapshotted before it is stale. */
-    fun set(selection: BackendSelection) = synchronized(lock) {
+    /**
+     * Record the rider's choice; everything snapshotted before it is stale.
+     *
+     * Runs [onSet] under the same lock so flow mirrors cannot reorder against a
+     * concurrent write, and returns the post-write snapshot to resolve from.
+     */
+    fun set(
+        selection: BackendSelection,
+        onSet: (BackendSelection) -> Unit = {},
+    ): Pair<Int, BackendSelection> = synchronized(lock) {
         generation += 1
         current = selection
+        onSet(selection)
+        generation to current
     }
 
     /**
-     * The guarded write: a resolve drops its result unless the generation it
-     * snapshotted is still the one this guard holds.
+     * Record [selection] only if [snapshotted] is still the current generation.
+     *
+     * Used by startup (`doInit`) so a kept override updates [current] atomically
+     * with the staleness check (finding N1). Bumps the generation on success so
+     * any earlier snapshot is stale, runs [onApplied] under the lock, and
+     * returns the new snapshot; returns null if a newer write already won.
      */
-    fun dropIfStale(snapshotted: Pair<Int, BackendSelection>, resolve: (BackendSelection) -> Unit): Boolean {
-        synchronized(lock) {
-            if (generation != snapshotted.first) return false
-        }
-        resolve(synchronized(lock) { current })
-        return true
+    fun setIfCurrent(
+        snapshotted: Pair<Int, BackendSelection>,
+        selection: BackendSelection,
+        onApplied: (BackendSelection) -> Unit = {},
+    ): Pair<Int, BackendSelection>? = synchronized(lock) {
+        if (generation != snapshotted.first) return null
+        generation += 1
+        current = selection
+        onApplied(selection)
+        generation to current
+    }
+
+    /**
+     * The guarded write: checks [snapshotted] and runs [resolve] under one lock.
+     *
+     * Holding the lock across the check and the callback closes the window where
+     * a concurrent [set] lands between the check and the `_dataSourceFlow` write
+     * (finding N3). Passes [snapshotted]'s selection (which equals [current]
+     * while the generation holds).
+     */
+    fun dropIfStale(
+        snapshotted: Pair<Int, BackendSelection>,
+        resolve: (BackendSelection) -> Unit,
+    ): Boolean = synchronized(lock) {
+        if (generation != snapshotted.first) return false
+        resolve(snapshotted.second)
+        true
     }
 }

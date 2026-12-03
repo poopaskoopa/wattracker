@@ -179,19 +179,19 @@ object WatTrackerApp {
      * first run. Only an explicit backend is persisted.
      */
     fun setSelection(context: Context, selection: BackendSelection) {
-        // The guard bumps the generation and records the selection under one
-        // lock, the same lock [applySelection]'s snapshot reads under, so a
-        // resolve cannot capture a generation under one selection and write
-        // under the next (the #484 review's finding B).
-        selectionGuard.set(selection)
-        _selectionFlow.value = selection
+        // The guard bumps the generation, records the selection, and mirrors it
+        // to `_selectionFlow` under one lock -- the same lock [applySelection]
+        // checks and writes under -- so no resolve can capture a pre-change
+        // selection under a post-change generation or write after a newer set
+        // (findings B and N3).
+        val snap = selectionGuard.set(selection) { _selectionFlow.value = it }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (selection.isOverride) {
             prefs.edit().putString(KEY_BACKEND_OVERRIDE, selection.name).apply()
         } else {
             prefs.edit().remove(KEY_BACKEND_OVERRIDE).apply()
         }
-        applySelection()
+        applySelection(snap)
     }
 
     /**
@@ -204,8 +204,9 @@ object WatTrackerApp {
      * (`Shell/SessionGate.swift:434`).
      */
     fun refreshBackend() {
-        if (_selectionFlow.value.isOverride) return
-        applySelection()
+        val snap = selectionGuard.snapshot()
+        if (snap.second.isOverride) return
+        applySelection(snap)
     }
 
     /**
@@ -214,19 +215,17 @@ object WatTrackerApp {
      * Called from the init dispatcher, from the main thread on a Settings
      * change, and from the IO context of a pairing or removal.
      *
-     * The selection and the generation are read together, under the lock, and
-     * the generation is checked against the same lock before the write. That
-     * is what closes the window: an IO-thread resolve captures the generation
-     * and the selection it must decide from, a main-thread [setSelection]
-     * lands and bumps the counter, and the stale resolve drops its result
-     * instead of writing the selection the rider just replaced. Reading the
-     * selection outside the lock would let a resolve capture the pre-change
-     * selection under the post-change generation and pass the check.
-     * iOS guards the same window with `selectionGeneration` (the #298/#308 fix).
-     * Each write is one complete [DataSource], so no screen reads a torn value.
+     * The generation check, backend resolution, and `_dataSourceFlow` write all
+     * execute inside [SelectionGuard.dropIfStale]'s single lock (guard lock
+     * before store lock; the store never takes the guard lock). An IO-thread
+     * resolve whose generation moved under a concurrent [setSelection] drops
+     * its result instead of overwriting the choice the rider just made
+     * (findings B and N3). iOS guards the same window with `selectionGeneration`
+     * (the #298/#308 fix). Each write is one complete [DataSource], so no
+     * screen reads a torn value.
      */
-    private fun applySelection() {
-        selectionGuard.dropIfStale(selectionGuard.snapshot()) { selection ->
+    private fun applySelection(snap: Pair<Int, BackendSelection>) {
+        selectionGuard.dropIfStale(snap) { selection ->
             _dataSourceFlow.value = resolveBackend(
                 selection,
                 session?.isPaired == true,
@@ -380,6 +379,8 @@ object WatTrackerApp {
         var cloudSession: CloudSession? = null
         var cloudClient: CloudClient? = null
         var signingKey: DeviceKeyStore.DeviceKey? = null
+        var cloudHealthAtInit: StoreHealth? = null
+        var cloudUnparsedAtInit = false
         try {
             val key = openSigner()
             val client = CloudClient(
@@ -396,6 +397,12 @@ object WatTrackerApp {
                 cache = RoomSnapshotCache(db),
                 removalGate = SharedPreferencesRemovalGate(context),
             )
+            // CloudSession reads the vault once in its constructor and caches
+            // `isPaired`. Snapshot the health of *that* read before
+            // `local.isPaired` can trigger a second read and clear `Unread`
+            // after a transient failure (finding N2).
+            cloudHealthAtInit = credentials.health
+            cloudUnparsedAtInit = credentials.cloudMemberUnparsed
         } catch (t: Throwable) {
             // Cancellation is not a failure, and an `Error` is not one either:
             // an OOM or a linkage problem must not be quietly spent as "this
@@ -423,18 +430,18 @@ object WatTrackerApp {
         // than `Unpaired`: nothing saw them, so nothing proved the stored choice
         // wrong, and a bad launch must not delete a rider's pick.
         //
-        // The pairing flags are read first and the vault health after them:
-        // `local.isPaired` triggers the vault's first read, so passing
-        // `credentials.health` as a plain argument would report `Durable`
-        // from before that read, and a launch whose signer failed to build
-        // (no session, nothing read yet) would see the desktop as a seen-
-        // unpaired backend and delete a stored `Local` choice.
+        // Cloud health comes from CloudSession's constructor read (before
+        // `local.isPaired` can re-read the vault and clear `Unread`, finding N2).
+        // Local health is read *after* `local.isPaired` triggers its read
+        // (finding A, so a signer-failure launch does not read `Durable` before
+        // the vault's first read).
         val observations = launchObservations(
             cloudSessionBuilt = cloudSession != null,
             cloudPaired = { cloudSession?.isPaired == true },
+            cloudVaultHealth = { cloudHealthAtInit ?: credentials.health },
             localPaired = { local.isPaired },
-            vaultHealth = { credentials.health },
-            cloudMemberUnparsed = { credentials.cloudMemberUnparsed },
+            localVaultHealth = { credentials.health },
+            cloudMemberUnparsed = { cloudUnparsedAtInit },
             localMemberUnparsed = { credentials.localMemberUnparsed },
         )
 
@@ -450,16 +457,15 @@ object WatTrackerApp {
         // Nothing may be written over a choice the rider made after the pref
         // read above: the startup decision was computed from that read, and a
         // Settings write in between made a new choice the decision neither
-        // saw nor should override. The generation is the honest check for it
-        // -- a Settings write bumps it, and so the snapshot this decision was
-        // computed under no longer matches. The guarded write is the same one
-        // every Settings change uses, and the flow write stays consistent
-        // with the counter bump.
-        val applied = selectionGuard.dropIfStale(startupSnapshot) {
+        // saw nor should override. `setIfCurrent` updates the guard's own
+        // selection atomically with the generation check and mirrors it to
+        // `_selectionFlow` under the same lock, so [applySelection] resolves
+        // the kept startup override rather than `Automatic` (finding N1).
+        val startupSnap = selectionGuard.setIfCurrent(startupSnapshot, startup.selection) { selection ->
             if (startup.deleteStoredPreference) prefs.edit().remove(KEY_BACKEND_OVERRIDE).apply()
-            _selectionFlow.value = startup.selection
+            _selectionFlow.value = selection
         }
-        if (applied) applySelection()
+        if (startupSnap != null) applySelection(startupSnap)
     }
 
     private fun openDatabase(context: Context): WatTrackerDatabase {
