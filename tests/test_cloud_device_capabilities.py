@@ -190,6 +190,7 @@ class _RevokingBackend(MemorySecurityStateBackend):
 
 
 def test_capability_update_cannot_resurrect_concurrently_revoked_device():
+    pytest.importorskip("cryptography")
     backend = _RevokingBackend()
     registry = CredentialRegistry(b"test-server-secret-32-bytes-long", backend=backend)
     _, public = generate_signing_keypair()
@@ -206,6 +207,7 @@ def test_capability_update_cannot_resurrect_concurrently_revoked_device():
 
 
 def test_registry_memory_path_and_invalid_capability_sets():
+    pytest.importorskip("cryptography")
     registry = CredentialRegistry(b"test-server-secret-32-bytes-long")
     _, public = generate_signing_keypair()
     device = registry.register_device_for_scope("a" * 64, "scope", public)
