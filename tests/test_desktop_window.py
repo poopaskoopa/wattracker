@@ -40,17 +40,20 @@ class Backend:
 
 def _run(code):
     with tempfile.TemporaryDirectory() as data:
-        subprocess.run(
+        return subprocess.run(
             [sys.executable, "-c", _SETUP + textwrap.dedent(code)],
             env={
-                **os.environ, "QT_QPA_PLATFORM": "offscreen",
+                **os.environ,
+                "QT_QPA_PLATFORM": os.environ.get(
+                    "WATTRACKER_TEST_QPA_PLATFORM", "offscreen"
+                ),
                 "WATTRACKER_DATA_DIR": data,
                 "WATTRACKER_DB": os.path.join(data, "test.db"),
                 "WATTRACKER_HOST": "127.0.0.1", "WATTRACKER_AUTO_SCAN": "0",
                 "WATTRACKER_KEYRING": "0",
                 "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
             },
-            check=True, timeout=45,
+            check=True, capture_output=True, text=True, timeout=90,
         )
 
 
@@ -80,34 +83,94 @@ def test_backend_failure_exits_with_error():
     """)
 
 
-@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
-def test_os_signal_quits_and_gracefully_stops_server(signal_name):
-    _run(f"""
+@pytest.mark.parametrize("trigger", ["SIGTERM", "SIGINT", "APP_QUIT"])
+def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
+    result = _run("""
         import os
         import signal
         import socket
+        from PySide6.QtCore import QUrl
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         os.environ["WATTRACKER_PORT"] = str(port)
-        def signal_when_ready():
-            if backend.ready.is_set():
-                signal.raise_signal(signal.{signal_name})
-            else:
-                QTimer.singleShot(25, signal_when_ready)
 
-        class SignaledBackend(desktop.DesktopBackend):
-            def start(self):
-                super().start()
-                QTimer.singleShot(25, signal_when_ready)
+        class RideWindow(desktop._Window):
+            def _open(self, origin):
+                super()._open(origin)
+                self.view.loadFinished.disconnect(self._first_load)
+                self.view.loadFinished.connect(self._drive_ride)
+                self.test_origin = origin
+                self.register_submitted = False
+                self.ride_page_open = False
+                self.view.load(QUrl(origin.toString() + "/register"))
 
-        backend = SignaledBackend()
+            def _drive_ride(self, _ok):
+                path = self.view.url().path()
+                if path == "/register" and not self.register_submitted:
+                    self.register_submitted = True
+                    self.view.page().runJavaScript('''
+                        const form = document.querySelector('form');
+                        form.elements.username.value = 'desktop-rider';
+                        form.elements.password.value = 'password123';
+                        form.requestSubmit();
+                    ''')
+                    return
+                if not self.ride_page_open and path != "/register":
+                    from wattracker import db
+                    assert db.complete_onboarding(1)
+                    self.ride_page_open = True
+                    self.view.load(QUrl(self.test_origin.toString() + "/ride"))
+                    return
+                if self.ride_page_open and path == "/ride":
+                    self.view.loadFinished.disconnect(self._drive_ride)
+                    self.view.page().runJavaScript(
+                        "document.getElementById('simBtn').click()"
+                    )
+                    self.ride_timer = QTimer(self)
+                    self.ride_timer.timeout.connect(self._wait_for_running_ride)
+                    self.ride_timer.start(100)
+
+            def _wait_for_running_ride(self):
+                self.view.page().runJavaScript('''
+                    (() => {
+                        const status = document.getElementById('rStatus').textContent;
+                        return status === 'running' || status.startsWith('cooldown');
+                    })()
+                ''', self._ride_started)
+
+            def _ride_started(self, started):
+                if started:
+                    self.ride_timer.stop()
+                    QTimer.singleShot(2000, self._request_shutdown)
+
+            def _request_shutdown(self):
+                if "__TRIGGER__" == "APP_QUIT":
+                    QApplication.quit()
+                else:
+                    os.kill(os.getpid(), signal.__TRIGGER__)
+
+        desktop._Window = RideWindow
+        backend = desktop.DesktopBackend()
         assert desktop.run(backend) == 0, errors
         assert backend.stopped.is_set() and not backend.error
+        from wattracker import db
+        from PySide6.QtCore import QSettings
+        activities = db.list_activities(1)
+        assert activities, "the in-progress simulated ride was not saved"
+        assert activities[0]["duration_s"] > 0
+        settings = QSettings(
+            os.path.join(os.environ["WATTRACKER_DATA_DIR"], "desktop.ini"),
+            QSettings.Format.IniFormat,
+        )
+        if "__TRIGGER__" != "APP_QUIT" or os.environ["QT_QPA_PLATFORM"] == "cocoa":
+            assert settings.contains("geometry")
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", port)) != 0
-    """)
+        print("DESKTOP_CHILD_ASSERTIONS_PASSED", flush=True)
+    """.replace("__TRIGGER__", trigger))
+    assert "DESKTOP_CHILD_ASSERTIONS_PASSED" in result.stdout
 
 
 def test_render_activate_and_quit():

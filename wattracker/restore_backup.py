@@ -93,7 +93,12 @@ def _print_list(backups: List[dict]) -> None:
 
 
 def _usage() -> None:
-    prog = "python -m wattracker.restore_backup"
+    if getattr(sys, "frozen", False):
+        prog = sys.executable.replace("\\", "/").rsplit("/", 1)[-1]
+        if sys.platform == "win32" and prog.casefold() == "wattracker.exe":
+            prog += " restore"
+    else:
+        prog = "python -m wattracker.restore_backup"
     print(
         f"\nUsage:\n"
         f"  {prog}                list backups\n"

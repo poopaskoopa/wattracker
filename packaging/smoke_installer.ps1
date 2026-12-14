@@ -12,6 +12,7 @@ $DataDir = Join-Path $TempRoot "user data"
 $Sentinel = Join-Path $DataDir "keep-after-uninstall.txt"
 $Launcher = Join-Path $InstallDir "scripts\wattracker.ps1"
 $Executable = Join-Path $InstallDir "wattracker.exe"
+$RestoreExecutable = Join-Path $InstallDir "wattracker-restore.exe"
 $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\wattracker\wattracker.lnk"
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{63E9478B-5D6D-4D36-9202-E8C7941AD567}_is1"
 
@@ -51,7 +52,7 @@ $env:WATTRACKER_OPEN_BROWSER = "0"
 
 try {
     Install-Wattracker
-    foreach ($required in @($Executable, $Launcher, (Join-Path $InstallDir "_internal"))) {
+    foreach ($required in @($Executable, $RestoreExecutable, $Launcher, (Join-Path $InstallDir "_internal"))) {
         if (-not (Test-Path -LiteralPath $required)) { throw "installed payload is missing: $required" }
     }
     if (-not (Test-Path -LiteralPath $Shortcut)) { throw "Start Menu shortcut was not installed" }
@@ -60,6 +61,16 @@ try {
         throw "Start Menu shortcut must launch the desktop executable directly"
     }
     if (-not (Test-Path -LiteralPath $UninstallKey)) { throw "uninstall metadata was not registered" }
+
+    $restoreOutput = & $RestoreExecutable 2>&1
+    $restoreExitCode = $LASTEXITCODE
+    $restoreText = $restoreOutput -join "`n"
+    if ($restoreExitCode -ne 0) {
+        throw "restore executable exited with code $restoreExitCode"
+    }
+    if ($restoreText -notmatch "No backups found\.|Available backups") {
+        throw "restore executable did not print its backup list: $restoreText"
+    }
 
     & $Launcher -Action start
     $base = "http://127.0.0.1:$($env:WATTRACKER_PORT)"

@@ -85,6 +85,18 @@ def test_no_args_lists_backups_and_usage(capsys):
     assert "Usage" in out.err
 
 
+def test_frozen_windows_usage_names_console_executable(monkeypatch, capsys):
+    monkeypatch.setattr(restore_backup.sys, "platform", "win32")
+    monkeypatch.setattr(restore_backup.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(
+        restore_backup.sys,
+        "executable",
+        r"C:\Program Files\wattracker\wattracker-restore.exe",
+    )
+    restore_backup._usage()
+    assert "wattracker-restore.exe --restore N" in capsys.readouterr().err
+
+
 def test_out_of_range_index_errors(capsys):
     db.init_db()
     db.create_user("original", "hash")
