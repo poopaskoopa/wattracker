@@ -30,6 +30,8 @@ from PySide6.QtWidgets import QApplication
 print("desktop child: after Qt imports", flush=True)
 
 _desktop_run = desktop.run
+_desktop_run_code = _desktop_run.__code__
+_window_init_code = desktop._Window.__init__.__code__
 
 def _run_with_checkpoints(backend):
     print("desktop child: before desktop.run", flush=True)
@@ -39,18 +41,19 @@ def _run_with_checkpoints(backend):
 
 desktop.run = _run_with_checkpoints
 
-def _trace_desktop_run(frame, event, _arg):
+def _trace_desktop_frame(frame, event, _arg):
     if event == "line":
         source = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
-        print(f"desktop child: desktop.run:{frame.f_lineno}: {source}", flush=True)
-    return _trace_desktop_run
+        label = "desktop.run" if frame.f_code is _desktop_run_code else "_Window.__init__"
+        print(f"desktop child: {label}:{frame.f_lineno}: {source}", flush=True)
+    return _trace_desktop_frame
 
-def _trace_only_desktop_run(frame, event, _arg):
-    if frame.f_code is _desktop_run.__code__ and event == "call":
-        return _trace_desktop_run
+def _trace_desktop_startup(frame, event, _arg):
+    if event == "call" and frame.f_code in (_desktop_run_code, _window_init_code):
+        return _trace_desktop_frame
     return None
 
-sys.settrace(_trace_only_desktop_run)
+sys.settrace(_trace_desktop_startup)
 
 errors = []
 desktop.QMessageBox.critical = lambda parent, title, msg: errors.append(msg)

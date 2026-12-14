@@ -115,6 +115,49 @@ jobs:
           print(f"Cocoa probe: after app.exec -> {result}", flush=True)
           '
 
+      - name: Probe Cocoa main-window lifecycle and menu setup
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          QT_QPA_PLATFORM: cocoa
+        run: |
+          .ci-venv/bin/python -u -c '
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from PySide6.QtCore import QSettings, QTimer, Qt
+          from PySide6.QtGui import QKeySequence
+          from PySide6.QtWidgets import QApplication, QLabel, QMainWindow
+          print("QMainWindow probe: before QApplication", flush=True)
+          app = QApplication(["wattracker-window-probe"])
+          print("QMainWindow probe: after QApplication", flush=True)
+          with TemporaryDirectory() as directory:
+              window = QMainWindow()
+              print("QMainWindow probe: after construction", flush=True)
+              settings = QSettings(str(Path(directory) / "desktop.ini"), QSettings.Format.IniFormat)
+              window.setWindowTitle("Wattracker Cocoa probe")
+              window.resize(1200, 820)
+              if settings.contains("geometry"):
+                  window.restoreGeometry(settings.value("geometry"))
+              print("QMainWindow probe: after settings and geometry", flush=True)
+              label = QLabel("Starting Wattracker…")
+              label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+              window.setCentralWidget(label)
+              file_menu = window.menuBar().addMenu("&File")
+              file_menu.addAction("&Close", QKeySequence.StandardKey.Close, window.close)
+              file_menu.addAction("&Quit", QKeySequence("Ctrl+Q"), window.close)
+              print("QMainWindow probe: after menu setup", flush=True)
+              timer = QTimer(window)
+              timer.timeout.connect(lambda: None)
+              timer.start(100)
+              app.aboutToQuit.connect(lambda: settings.setValue("geometry", window.saveGeometry()))
+              print("QMainWindow probe: before show", flush=True)
+              window.show()
+              print("QMainWindow probe: after show", flush=True)
+              QTimer.singleShot(50, window.close)
+              print("QMainWindow probe: before app.exec", flush=True)
+              result = app.exec()
+              print(f"QMainWindow probe: after app.exec -> {result}", flush=True)
+          '
+
       - name: Exercise desktop shutdown on the macOS display
         env:
           PYTHONPATH: ${{ github.workspace }}
