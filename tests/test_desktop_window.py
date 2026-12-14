@@ -216,11 +216,18 @@ print('COCOA_SCREEN_PRESENT' if app.primaryScreen() else 'COCOA_SCREEN_MISSING',
         env={**os.environ, "QT_QPA_PLATFORM": "cocoa"},
         capture_output=True, text=True, timeout=20,
     )
-    if probe.returncode or "COCOA_SCREEN_PRESENT" not in probe.stdout:
+    has_screen = "COCOA_SCREEN_PRESENT" in probe.stdout
+    no_screen = "COCOA_SCREEN_MISSING" in probe.stdout
+    if probe.returncode or has_screen == no_screen:
+        pytest.fail(
+            "Cocoa screen probe failed or returned an invalid result: "
+            f"exit={probe.returncode}, stdout={probe.stdout!r}, "
+            f"stderr={probe.stderr!r}"
+        )
+    if no_screen:
         pytest.skip(
             "native Cocoa quit requires an available display; "
-            f"screen probe returned {probe.returncode}: "
-            f"stdout={probe.stdout!r}, stderr={probe.stderr!r}"
+            "QApplication.primaryScreen() returned None"
         )
     _run_active_ride_shutdown("NATIVE_QUIT")
 
