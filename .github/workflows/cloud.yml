@@ -97,11 +97,11 @@ jobs:
         # missing cache cannot silently turn UI coverage into skips.
         run: .ci-venv/bin/python -m playwright install chromium
 
-      - name: Exercise desktop shutdown on the macOS display
+      - name: Exercise desktop shutdown offscreen
         env:
           PYTHONPATH: ${{ github.workspace }}
-          QT_QPA_PLATFORM: cocoa
-          WATTRACKER_TEST_QPA_PLATFORM: cocoa
+          QT_QPA_PLATFORM: offscreen
+          WATTRACKER_TEST_QPA_PLATFORM: offscreen
         run: .ci-venv/bin/python -m pytest -q tests/test_desktop_window.py
 
       - name: Run full test suite

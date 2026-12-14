@@ -1,6 +1,7 @@
 """Exercise the native desktop event loop in a disposable process per test."""
 import importlib.util
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -22,12 +23,8 @@ def no_keyring(name):
 sys.modules["keyring"] = types.ModuleType("keyring")
 sys.modules["keyring"].__getattr__ = no_keyring
 
-from PySide6.QtCore import QTimer, QUrl, Qt
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication
-if os.environ.get("QT_QPA_PLATFORM") == "cocoa":
-    # The self-hosted macOS runner has no logged-in desktop session. Keep
-    # QMainWindow's menu bar in-window so Cocoa can exercise shutdown there.
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeMenuBar)
 
 from wattracker import desktop
 
@@ -94,8 +91,7 @@ def test_backend_failure_exits_with_error():
     """)
 
 
-@pytest.mark.parametrize("trigger", ["SIGTERM", "SIGINT", "APP_QUIT"])
-def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
+def _run_active_ride_shutdown(trigger):
     result = _run("""
         import os
         import signal
@@ -159,6 +155,24 @@ def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
             def _request_shutdown(self):
                 if "__TRIGGER__" == "APP_QUIT":
                     QApplication.quit()
+                elif "__TRIGGER__" == "WINDOW_CLOSE":
+                    self.close()
+                elif "__TRIGGER__" == "NATIVE_QUIT":
+                    import ctypes
+                    from ctypes import CFUNCTYPE, c_void_p
+                    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+                    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+                    objc.objc_getClass.restype = c_void_p
+                    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+                    objc.sel_registerName.restype = c_void_p
+                    message = ctypes.cast(objc.objc_msgSend, c_void_p).value
+                    send0 = CFUNCTYPE(c_void_p, c_void_p, c_void_p)(message)
+                    send1 = CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_void_p)(message)
+                    app = send0(
+                        objc.objc_getClass(b"NSApplication"),
+                        objc.sel_registerName(b"sharedApplication"),
+                    )
+                    send1(app, objc.sel_registerName(b"terminate:"), None)
                 else:
                     os.kill(os.getpid(), signal.__TRIGGER__)
 
@@ -175,13 +189,40 @@ def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
             os.path.join(os.environ["WATTRACKER_DATA_DIR"], "desktop.ini"),
             QSettings.Format.IniFormat,
         )
-        if "__TRIGGER__" != "APP_QUIT" or os.environ["QT_QPA_PLATFORM"] == "cocoa":
-            assert settings.contains("geometry")
+        assert settings.contains("geometry")
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", port)) != 0
         print("DESKTOP_CHILD_ASSERTIONS_PASSED", flush=True)
     """.replace("__TRIGGER__", trigger))
     assert "DESKTOP_CHILD_ASSERTIONS_PASSED" in result.stdout
+
+
+@pytest.mark.parametrize("trigger", ["SIGTERM", "SIGINT", "APP_QUIT", "WINDOW_CLOSE"])
+def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
+    _run_active_ride_shutdown(trigger)
+
+
+def test_cocoa_native_quit_saves_an_active_ride_and_runs_cleanup():
+    if os.environ.get("WATTRACKER_TEST_QPA_PLATFORM") != "cocoa":
+        pytest.skip("set WATTRACKER_TEST_QPA_PLATFORM=cocoa to run native Cocoa quit")
+    if platform.system() != "Darwin":
+        pytest.skip("native Cocoa quit requires macOS")
+    probe = subprocess.run(
+        [sys.executable, "-c", """
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+print('COCOA_SCREEN_PRESENT' if app.primaryScreen() else 'COCOA_SCREEN_MISSING', flush=True)
+"""],
+        env={**os.environ, "QT_QPA_PLATFORM": "cocoa"},
+        capture_output=True, text=True, timeout=20,
+    )
+    if probe.returncode or "COCOA_SCREEN_PRESENT" not in probe.stdout:
+        pytest.skip(
+            "native Cocoa quit requires an available display; "
+            f"screen probe returned {probe.returncode}: "
+            f"stdout={probe.stdout!r}, stderr={probe.stderr!r}"
+        )
+    _run_active_ride_shutdown("NATIVE_QUIT")
 
 
 def test_render_activate_and_quit():
