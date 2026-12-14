@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(
 
 _SETUP = """
 import sys, types
+import linecache
 from threading import Event
 
 def no_keyring(name):
@@ -37,6 +38,19 @@ def _run_with_checkpoints(backend):
     return result
 
 desktop.run = _run_with_checkpoints
+
+def _trace_desktop_run(frame, event, _arg):
+    if event == "line":
+        source = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+        print(f"desktop child: desktop.run:{frame.f_lineno}: {source}", flush=True)
+    return _trace_desktop_run
+
+def _trace_only_desktop_run(frame, event, _arg):
+    if frame.f_code is _desktop_run.__code__ and event == "call":
+        return _trace_desktop_run
+    return None
+
+sys.settrace(_trace_only_desktop_run)
 
 errors = []
 desktop.QMessageBox.critical = lambda parent, title, msg: errors.append(msg)
