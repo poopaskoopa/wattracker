@@ -37,7 +37,7 @@ rm -rf "$venv"
 "$venv/bin/python" -m pip install --disable-pip-version-check --quiet --upgrade pip
 # [package] pins PyInstaller; [ble] is what makes the frozen app able to talk to
 # a trainer at all, and [dev] provides pytest for the gate below.
-"$venv/bin/python" -m pip install --disable-pip-version-check --quiet ".[dev,ble,package]"
+"$venv/bin/python" -m pip install --disable-pip-version-check --quiet ".[dev,ble,desktop,package]"
 
 echo "==> running the test suite"
 "$venv/bin/python" -m pytest -q

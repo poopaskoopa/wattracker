@@ -55,6 +55,10 @@ try {
         if (-not (Test-Path -LiteralPath $required)) { throw "installed payload is missing: $required" }
     }
     if (-not (Test-Path -LiteralPath $Shortcut)) { throw "Start Menu shortcut was not installed" }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
+    if ($link.TargetPath -ne $Executable -or $link.Arguments) {
+        throw "Start Menu shortcut must launch the desktop executable directly"
+    }
     if (-not (Test-Path -LiteralPath $UninstallKey)) { throw "uninstall metadata was not registered" }
 
     & $Launcher -Action start

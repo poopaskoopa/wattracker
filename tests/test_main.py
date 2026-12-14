@@ -1,4 +1,12 @@
+import socket
+import sys
+import threading
+from types import SimpleNamespace
+from urllib.request import ProxyHandler, build_opener
+
 import pytest
+
+from wattracker.desktop_backend import DesktopBackend
 
 from wattracker import config, rpc
 import wattracker.__main__ as launcher
@@ -133,15 +141,18 @@ def test_ipv6_browser_url():
     assert config.browser_url("::1", 8123) == "http://[::1]:8123"
 
 
-def test_main_resolves_runtime_config_without_browser(monkeypatch):
+@pytest.mark.parametrize(("args", "setting"), [
+    ([], "0"), (["--headless"], "1"), (["--wattracker-managed=" + "a" * 32], "0"),
+])
+def test_main_resolves_runtime_config_without_browser(monkeypatch, args, setting):
     calls = {}
     monkeypatch.setenv("WATTRACKER_HOST", "localhost")
     monkeypatch.setenv("WATTRACKER_PORT", "8123")
-    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "0")
+    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", setting)
     monkeypatch.setattr("wattracker.db.init_db", lambda: calls.setdefault("db", True))
-    monkeypatch.setattr(launcher.threading, "Thread", lambda *a, **k: (_ for _ in ()).throw(AssertionError("browser thread created")))
+    monkeypatch.setitem(sys.modules, "wattracker.desktop", None)
     monkeypatch.setattr(launcher.uvicorn, "run", lambda *args, **kwargs: calls.update(args=args, kwargs=kwargs))
-    launcher.main()
+    launcher.main(args)
     assert calls["db"] is True
     assert calls["args"] == ("wattracker.server:app",)
     # proxy_headers must stay explicitly off: the app binds loopback, so
@@ -160,19 +171,86 @@ def test_main_resolves_runtime_config_without_browser(monkeypatch):
     assert rpc.MAX_FRAME_BYTES > 50 * 1024 * 1024 * 4 / 3
 
 
-def test_main_browser_thread_gets_correct_url(monkeypatch):
-    captured = {}
-    class Thread:
-        def __init__(self, target, args, daemon):
-            captured.update(target=target, args=args, daemon=daemon)
-        def start(self):
-            captured["started"] = True
-    monkeypatch.setenv("WATTRACKER_HOST", "[::1]")
-    monkeypatch.setenv("WATTRACKER_PORT", "8124")
-    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "yes")
-    monkeypatch.setattr("wattracker.db.init_db", lambda: None)
-    monkeypatch.setattr(launcher.threading, "Thread", Thread)
-    monkeypatch.setattr(launcher.uvicorn, "run", lambda *a, **k: None)
-    launcher.main()
-    assert captured["args"] == ("http://[::1]:8124",)
-    assert captured["daemon"] is True and captured["started"] is True
+@pytest.mark.parametrize("setting", [None, "yes"])
+def test_desktop_is_default(monkeypatch, setting):
+    if setting:
+        monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", setting)
+    else:
+        monkeypatch.delenv("WATTRACKER_OPEN_BROWSER", raising=False)
+
+    def run(backend):
+        assert isinstance(backend, DesktopBackend)
+        assert not backend.ready.is_set()
+        return 7
+
+    monkeypatch.setitem(sys.modules, "wattracker.desktop", SimpleNamespace(run=run))
+    assert launcher.main([]) == 7
+
+
+def test_missing_qt_gives_recovery_options(monkeypatch):
+    monkeypatch.setitem(sys.modules, "wattracker.desktop", None)
+    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "1")
+    with pytest.raises(SystemExit, match=r"wattracker\[desktop\].*--headless"):
+        launcher.main([])
+
+
+def test_desktop_port_conflict_before_db(monkeypatch):
+    db_calls = []
+    monkeypatch.setattr("wattracker.db.init_db", lambda: db_calls.append(True))
+    with socket.create_server(("127.0.0.1", 0)) as occupied:
+        monkeypatch.setenv("WATTRACKER_PORT", str(occupied.getsockname()[1]))
+        backend = DesktopBackend()
+        backend.start()
+        try:
+            assert backend.stopped.wait(5)
+            assert backend.error
+            assert not backend.ready.is_set()
+            assert db_calls == []
+        finally:
+            backend.stop()
+
+
+def test_close_during_database_startup(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def initialize():
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(config, "server_port", lambda: 0)
+    monkeypatch.setattr("wattracker.db.init_db", initialize)
+    backend = DesktopBackend()
+    backend.start()
+    try:
+        assert entered.wait(5)
+        assert not backend.ready.is_set()
+        closing = threading.Thread(target=backend.stop)
+        closing.start()
+        assert backend._closing.wait(5)
+    finally:
+        release.set()
+        backend.stop()
+    closing.join()
+    assert backend.stopped.is_set()
+    assert backend.error is None
+    assert not backend.ready.is_set()
+
+
+def test_desktop_serves_real_ui_then_releases_port(monkeypatch):
+    monkeypatch.setattr(config, "server_port", lambda: 0)
+    for _ in range(2):
+        backend = DesktopBackend()
+        backend.start()
+        try:
+            assert backend.ready.wait(15), backend.error
+            with build_opener(ProxyHandler({})).open(backend.url, timeout=5) as response:
+                assert response.status == 200
+                assert b"wattracker" in response.read().lower()
+        finally:
+            backend.stop()
+        assert backend.stopped.is_set()
+        assert backend.error is None
+        port = int(backend.url.rsplit(":", 1)[1])
+        with socket.create_server(("127.0.0.1", port)):
+            pass
+        monkeypatch.setattr(config, "server_port", lambda: port)

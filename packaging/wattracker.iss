@@ -4,6 +4,7 @@
 
 [Setup]
 AppId={{63E9478B-5D6D-4D36-9202-E8C7941AD567}
+AppMutex=WattrackerDesktop-63E9478B-5D6D-4D36-9202-E8C7941AD567
 AppName=wattracker
 AppVersion={#AppVersion}
 AppVerName=wattracker {#AppVersion}
@@ -28,7 +29,7 @@ Source: "..\dist\wattracker\*"; DestDir: "{app}"; Flags: ignoreversion recursesu
 Source: "..\scripts\wattracker.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\wattracker"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\wattracker.ps1"" -Action start -OpenBrowser"; WorkingDir: "{app}"; IconFilename: "{app}\wattracker.exe"
+Name: "{group}\wattracker"; Filename: "{app}\wattracker.exe"; WorkingDir: "{app}"
 Name: "{group}\Uninstall wattracker"; Filename: "{uninstallexe}"
 
 [Code]

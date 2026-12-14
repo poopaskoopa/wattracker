@@ -15,8 +15,8 @@ HOST="${WATTRACKER_HOST:-127.0.0.1}"
 PORT="${WATTRACKER_PORT:-8000}"
 URL="http://$HOST:$PORT"
 
-if [ ! -x "$PYTHON" ] || [ ! -f "$MARKER" ] || \
-   [ "$INSTALLER" -nt "$MARKER" ] || [ "pyproject.toml" -nt "$MARKER" ]; then
+if [ "${1:-}" != --stop ] && { [ ! -x "$PYTHON" ] || [ ! -f "$MARKER" ] || \
+   [ "$INSTALLER" -nt "$MARKER" ] || [ "pyproject.toml" -nt "$MARKER" ]; }; then
     if [ ! -x "$INSTALLER" ]; then
         echo "Missing installer: $PWD/$INSTALLER" >&2
         exit 1
@@ -47,8 +47,7 @@ process_command_is_wattracker() {
     local command_line interpreter
     command_line="$(ps -p "$1" -o command= 2>/dev/null || true)"
     case "$command_line" in
-        *"$PYTHON -m wattracker"*) return 0 ;;
-        *" -m wattracker"*) ;;
+        *" -m wattracker") ;;
         *) return 1 ;;
     esac
     interpreter="${command_line%% -m wattracker*}"
@@ -117,13 +116,32 @@ if [ -f "$PIDFILE" ]; then
     recorded="$(sed -n '1p' "$PIDFILE" 2>/dev/null || true)"
     recorded_start="$(sed -n '2p' "$PIDFILE" 2>/dev/null || true)"
     case "$recorded" in
-        ''|*[!0-9]*) recorded="" ;;
+        ''|0*|1|*[!0-9]*) recorded="" ;;
     esac
     if [ -n "$recorded" ] && kill -0 "$recorded" 2>/dev/null && \
        recorded_process_is_wattracker "$recorded" "$recorded_start" && \
-       port_is_owned_by "$recorded"; then
+       { [ "${1:-}" = --stop ] || port_is_owned_by "$recorded"; }; then
         existing="$recorded"
     fi
+fi
+
+# Never search for Python processes to stop. Desktop and connector launches
+# belong to the user and can be running alongside this headless instance.
+if [ "${1:-}" = --stop ]; then
+    if [ -z "$existing" ]; then
+        echo "No matching managed server."
+        exit 0
+    fi
+    kill -TERM "$existing"
+    for _ in $(seq 1 120); do
+        if ! recorded_process_is_wattracker "$existing" "$recorded_start"; then
+            echo "Stopped pid $existing."
+            exit 0
+        fi
+        sleep 0.5
+    done
+    echo "Server still shutting down after 60 seconds." >&2
+    exit 1
 fi
 
 if [ -n "$existing" ]; then
@@ -142,7 +160,7 @@ if port_is_listening; then
 fi
 
 LOG_OFFSET="$("$PYTHON" -c 'import os, sys; print(os.path.getsize(sys.argv[1]) if os.path.exists(sys.argv[1]) else 0)' "$LOG")"
-nohup "$PYTHON" -m wattracker >>"$LOG" 2>&1 &
+WATTRACKER_OPEN_BROWSER=0 nohup "$PYTHON" -m wattracker >>"$LOG" 2>&1 &
 pid=$!
 {
     printf '%s\n' "$pid"

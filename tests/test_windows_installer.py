@@ -74,7 +74,10 @@ def test_browser_open_is_opt_in_and_happens_after_health():
     assert "[switch]$OpenBrowser" in LAUNCHER
     assert LAUNCHER.index("if (Test-Health)") < LAUNCHER.index("Open-ReadyBrowser", LAUNCHER.index("if (Test-Health)"))
     assert '$env:WATTRACKER_OPEN_BROWSER = "0"' in LAUNCHER
-    assert "-Action start -OpenBrowser" in ISS
+    icons = ISS.split("[Icons]", 1)[1].split("[Code]", 1)[0]
+    assert r'Name: "{group}\wattracker"; Filename: "{app}\wattracker.exe"' in icons
+    assert "powershell" not in icons.lower()
+    assert "$link.TargetPath -ne $Executable" in SMOKE
 
 
 def test_launcher_prefers_override_then_frozen_then_source_virtualenv():
@@ -294,3 +297,44 @@ def test_frozen_restore_dispatch_contract_is_unchanged():
     entry = (ROOT / "packaging" / "wattracker_entry.py").read_text(encoding="utf-8")
     assert 'sys.argv[1] == "restore"' in entry
     assert "main(sys.argv[2:])" in entry
+
+
+def test_app_mutex_covers_only_the_frozen_windows_desktop(monkeypatch):
+    import ctypes
+    import ctypes.wintypes
+    import runpy
+    import sys
+    from unittest.mock import Mock
+
+    import pytest
+    from wattracker import __main__, restore_backup
+
+    mutex = re.search(r"(?m)^AppMutex=(.+)$", ISS).group(1)
+    kernel = Mock()
+    handle = 2**36
+    kernel.CreateMutexW.return_value = handle
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def launch(*args, desktop=True):
+        monkeypatch.setattr(sys, "argv", ["wattracker.exe", *args])
+        monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "1" if desktop else "0")
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(ROOT / "packaging" / "wattracker_entry.py"))
+        assert exc.value.code == 0
+
+    monkeypatch.setattr(restore_backup, "main", lambda args: 0)
+    monkeypatch.setattr(__main__, "main", lambda: 0)
+    launch("restore")
+    launch("--headless")
+    launch("--wattracker-managed=abc", desktop=False)
+    kernel.CreateMutexW.assert_not_called()
+
+    def run_desktop():
+        kernel.CreateMutexW.assert_called_once_with(None, False, mutex)
+        kernel.CloseHandle.assert_not_called()
+        return 0
+
+    monkeypatch.setattr(__main__, "main", run_desktop)
+    launch()
+    kernel.CloseHandle.assert_called_once_with(handle)

@@ -354,7 +354,7 @@ def test_ci_builds_and_smokes_the_connector_on_every_commit():
     # Both optional halves must be installed for the spec to collect them.
     # Without these the freeze still succeeds and the smoke's import check is
     # what fails - later, and further from the cause.
-    assert '".[dev,ble,package,connector,webview]"' in package_job
+    assert '".[dev,ble,desktop,package,connector,webview]"' in package_job
     # The connector is uploaded too: it is the only artifact of this branch a
     # rider can be handed, and windows-release.yml cannot hand them one.
     assert "dist/WattrackerConnector.exe" in package_job

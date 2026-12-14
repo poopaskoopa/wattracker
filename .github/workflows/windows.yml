@@ -94,7 +94,7 @@ jobs:
           # best-effort, so leaving them out here does not fail the build - it
           # produces a connector that is quietly missing the radio or the
           # window, which is exactly what the smoke below exists to catch.
-          python -m pip install --disable-pip-version-check build -e ".[dev,ble,package,connector,webview]"
+          python -m pip install --disable-pip-version-check build -e ".[dev,ble,desktop,package,connector,webview]"
       - name: Install pinned Inno Setup compiler
         shell: pwsh
         run: |

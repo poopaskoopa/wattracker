@@ -15,7 +15,7 @@ signing itself live in that document; this one is about the packaging.
 
 ## What gets built
 
-`packaging/wattracker.spec` is one spec shared by Windows and macOS (see
+`packaging/wattracker.spec` is one spec shared by Windows, Linux and macOS (see
 `docs/macos-packaging.md` for why the Analysis is deliberately common). On
 Windows it produces a PyInstaller **onedir** tree:
 
@@ -31,6 +31,7 @@ installer relies on.
 The installer packages that tree; it does not replace it. Local build:
 
 ```powershell
+python -m pip install ".[ble,desktop,package]"
 python -m PyInstaller --clean --noconfirm packaging\wattracker.spec
 $version = python packaging\_version.py
 ISCC.exe "/DAppVersion=$version" packaging\wattracker.iss
@@ -81,17 +82,11 @@ define, so the installer name and displayed version agree.
   `DisableProgramGroupPage=yes` because there is one right group name.
   `tests/test_windows_installer.py` fails if the phrase "run at startup" appears
   in the script.
-- **The shortcut does not point at `wattracker.exe`.** It runs
-  `scripts\wattracker.ps1 -Action start -OpenBrowser` through
-  `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden`, taking its
-  icon from `wattracker.exe`. That launcher is shipped by the installer as a
-  second `[Files]` entry and is what makes the frozen app usable from a
-  double-click: it starts the server hidden with stdout and stderr redirected to
-  `wattracker.log` / `wattracker-error.log` in the data directory, polls
-  `/login` and only opens the browser once it answers 200. `console=True` in the
-  spec is unchanged - running `wattracker.exe` directly still gives you a console
-  and uvicorn's logging - but a user who clicks the Start Menu entry does not get
-  a console window they must leave open.
+- The Start menu opens the windowed `wattracker.exe` directly. Closing the
+  window shuts down the local backend. Quit before upgrading or removing
+  the application. With no console attached, output goes to `desktop.log` in
+  the data directory. The PowerShell script remains available for managed
+  headless servers and stopping legacy installations.
 - `ArchitecturesAllowed=x64compatible` (and `ArchitecturesInstallIn64BitMode`
   likewise), which the pinned 6.7.3 compiler supports.
 - No firewall exception is created, ever. `docs/windows-security.md` requires

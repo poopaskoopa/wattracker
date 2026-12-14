@@ -49,26 +49,16 @@ PyInstaller is pinned in the `package` extra of `pyproject.toml`
   builds fail in a shallow checkout because its partial history cannot
   produce a comparable sequence; the wheel version itself still matches
   setuptools-scm's shallow-checkout result. CI fetches full history.
-- **`LSUIElement` is true.** wattracker runs a uvicorn server and hands the user
-  to their browser; it has no Cocoa event loop. A regular Dock-icon app that
-  never answers AppKit gets flagged "Application Not Responding" and the only
-  Dock affordance becomes a Force Quit. An agent app has no Dock icon and no
-  unresponsive-app UI, and the browser tab is the real interface. PyInstaller
-  additionally sets `LSBackgroundOnly` because the inner executable is built
-  with `console=True`.
-- `console=True` is kept for macOS as well. It is what makes
-  `dist/wattracker/wattracker` a usable CLI, and inside the `.app` macOS simply
-  discards stdout when there is no terminal. The app only prints its URL before
-  serving, so nothing depends on a readable console.
+- The bundle uses a windowed executable and a regular Dock icon. Qt WebEngine
+  displays the existing local UI inside the application window.
 - `NSBluetoothAlwaysUsageDescription` is set. Without a purpose string macOS
   terminates the process the instant CoreBluetooth is touched, so the ride page
   would kill the app rather than prompt.
 
 ### Quitting
 
-Because the app is `LSUIElement`, there is no Dock icon and no menu bar. Quit it
-from Activity Monitor, or `pkill -f wattracker.app`. This is a known rough edge;
-a proper fix is a menu-bar item or a `/quit` route, neither of which exists yet.
+Close the window or press Command-Q. Both shut down the embedded server.
+Minimizing the window keeps the server and sync running.
 
 ## Signing
 
@@ -138,7 +128,7 @@ same request, and continues into the existing weight/folder/FTP/ZwiftPower
 steps. Once an account exists nothing intercepts - `/login` signs in and
 `/register` is governed by `WATTRACKER_ALLOW_REGISTRATION` as before.
 
-**Everything the first run needs is in the browser page.** That is a packaging
+**Everything the first run needs is in the desktop window.** That is a packaging
 constraint, not a UI preference: a Finder-launched `.app` has no terminal, and
 macOS discards its stdout. Nothing printed to the console on first start can be
 assumed to have been read - not an instruction, not a warning, not a value the
@@ -234,25 +224,13 @@ and *was* fixable, has been moved off argv entirely.
   it runs on; there is no universal2 binary, so an Intel Mac needs its own
   build. Making it universal means universal2 wheels for numpy/scipy/pandas and
   a `target_arch="universal2"` EXE, which has not been attempted.
-- **No icon.** `icon=None`, so the app gets the generic macOS placeholder. It is
-  `LSUIElement`, so this is only visible in Finder and Activity Monitor.
-- **No quit affordance.** See "Quitting" above.
+- The bundle currently uses the default macOS icon.
 - **Bluetooth permission is unverified.** The purpose string is set, but the TCC
   prompt and an actual trainer connection from inside the `.app` have not been
   exercised - the smoke test only proves bleak and its CoreBluetooth backend
   import.
-- **A Finder launch has no readable console, and the smoke test hides it.**
-  `packaging/smoke_frozen_macos.py` starts the bundle with `open --stdout`,
-  which redirects exactly the output a double-click throws away - so a green
-  macOS smoke run proves nothing about what a user launching from Finder can
-  actually see. Any first-run affordance whose correctness depends on being
-  read is therefore untested by that job, which is why the first run is
-  entirely in-browser (see "First run" above).
-- **How a Finder-launched app tells the user its URL is unresolved.** With
-  stdout discarded there is currently no in-app path from a double-click to
-  "open http://127.0.0.1:8000". This predates the first-run wizard and is not
-  addressed by it; it is recorded here so it is not rediscovered as a wizard
-  bug.
+- The HTTP smoke uses headless mode. Separately check a Finder launch, the
+  setup page, file import, downloads, closing the window and reopening it.
 - **The `open --env` isolation is macOS-version dependent.** It works on current
   macOS; on an older release without that flag the LaunchServices half of the
   smoke test would run against the real `HOME`, which is why it must never be
