@@ -13,6 +13,8 @@ $Sentinel = Join-Path $DataDir "keep-after-uninstall.txt"
 $Launcher = Join-Path $InstallDir "scripts\wattracker.ps1"
 $Executable = Join-Path $InstallDir "wattracker.exe"
 $RestoreExecutable = Join-Path $InstallDir "wattracker-restore.exe"
+$RestoreStdout = Join-Path $TempRoot "restore.stdout.txt"
+$RestoreStderr = Join-Path $TempRoot "restore.stderr.txt"
 $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\wattracker\wattracker.lnk"
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{63E9478B-5D6D-4D36-9202-E8C7941AD567}_is1"
 
@@ -62,14 +64,19 @@ try {
     }
     if (-not (Test-Path -LiteralPath $UninstallKey)) { throw "uninstall metadata was not registered" }
 
-    $restoreOutput = & $RestoreExecutable 2>&1
-    $restoreExitCode = $LASTEXITCODE
-    $restoreText = $restoreOutput -join "`n"
-    if ($restoreExitCode -ne 0) {
-        throw "restore executable exited with code $restoreExitCode"
+    $restoreProcess = Start-Process -FilePath $RestoreExecutable -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $RestoreStdout -RedirectStandardError $RestoreStderr
+    $restoreOutput = if (Test-Path -LiteralPath $RestoreStdout) {
+        Get-Content -LiteralPath $RestoreStdout -Raw
+    } else { "" }
+    $restoreError = if (Test-Path -LiteralPath $RestoreStderr) {
+        Get-Content -LiteralPath $RestoreStderr -Raw
+    } else { "" }
+    if ($restoreProcess.ExitCode -ne 0) {
+        throw "restore executable exited with code $($restoreProcess.ExitCode): $restoreError"
     }
-    if ($restoreText -notmatch "No backups found\.|Available backups") {
-        throw "restore executable did not print its backup list: $restoreText"
+    if ($restoreOutput -notmatch "No backups found\.|Available backups") {
+        throw "restore executable did not print its backup list. stdout: $restoreOutput`nstderr: $restoreError"
     }
 
     & $Launcher -Action start
