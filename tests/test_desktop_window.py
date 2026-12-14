@@ -22,9 +22,21 @@ def no_keyring(name):
 sys.modules["keyring"] = types.ModuleType("keyring")
 sys.modules["keyring"].__getattr__ = no_keyring
 
+print("desktop child: before importing wattracker.desktop", flush=True)
 from wattracker import desktop
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication
+print("desktop child: after Qt imports", flush=True)
+
+_desktop_run = desktop.run
+
+def _run_with_checkpoints(backend):
+    print("desktop child: before desktop.run", flush=True)
+    result = _desktop_run(backend)
+    print(f"desktop child: after desktop.run -> {result}", flush=True)
+    return result
+
+desktop.run = _run_with_checkpoints
 
 errors = []
 desktop.QMessageBox.critical = lambda parent, title, msg: errors.append(msg)
