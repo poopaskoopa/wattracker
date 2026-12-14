@@ -14,8 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _SETUP = """
-import sys, types
-import linecache
+import os, sys, types
 from threading import Event
 
 def no_keyring(name):
@@ -23,37 +22,14 @@ def no_keyring(name):
 sys.modules["keyring"] = types.ModuleType("keyring")
 sys.modules["keyring"].__getattr__ = no_keyring
 
-print("desktop child: before importing wattracker.desktop", flush=True)
-from wattracker import desktop
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import QTimer, QUrl, Qt
 from PySide6.QtWidgets import QApplication
-print("desktop child: after Qt imports", flush=True)
+if os.environ.get("QT_QPA_PLATFORM") == "cocoa":
+    # The self-hosted macOS runner has no logged-in desktop session. Keep
+    # QMainWindow's menu bar in-window so Cocoa can exercise shutdown there.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeMenuBar)
 
-_desktop_run = desktop.run
-_desktop_run_code = _desktop_run.__code__
-_window_init_code = desktop._Window.__init__.__code__
-
-def _run_with_checkpoints(backend):
-    print("desktop child: before desktop.run", flush=True)
-    result = _desktop_run(backend)
-    print(f"desktop child: after desktop.run -> {result}", flush=True)
-    return result
-
-desktop.run = _run_with_checkpoints
-
-def _trace_desktop_frame(frame, event, _arg):
-    if event == "line":
-        source = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
-        label = "desktop.run" if frame.f_code is _desktop_run_code else "_Window.__init__"
-        print(f"desktop child: {label}:{frame.f_lineno}: {source}", flush=True)
-    return _trace_desktop_frame
-
-def _trace_desktop_startup(frame, event, _arg):
-    if event == "call" and frame.f_code in (_desktop_run_code, _window_init_code):
-        return _trace_desktop_frame
-    return None
-
-sys.settrace(_trace_desktop_startup)
+from wattracker import desktop
 
 errors = []
 desktop.QMessageBox.critical = lambda parent, title, msg: errors.append(msg)
