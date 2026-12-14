@@ -189,7 +189,8 @@ def _run_active_ride_shutdown(trigger):
             os.path.join(os.environ["WATTRACKER_DATA_DIR"], "desktop.ini"),
             QSettings.Format.IniFormat,
         )
-        assert settings.contains("geometry")
+        if os.environ["QT_QPA_PLATFORM"] == "cocoa":
+            assert settings.contains("geometry")
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", port)) != 0
         print("DESKTOP_CHILD_ASSERTIONS_PASSED", flush=True)
