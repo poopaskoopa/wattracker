@@ -1,0 +1,50 @@
+name: Linux desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Qt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xkb1 libxcb-render-util0 libnss3 libasound2t64
+      - name: Build desktop and Debian installer
+        run: packaging/build-linux.sh
+      - name: Verify installer
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum -c ./*.deb.sha256
+          dpkg-deb --info ./*.deb
+          test "$(dpkg-deb -f ./*.deb Architecture)" = amd64
+          dpkg-deb -x ./*.deb extracted
+          desktop-file-validate extracted/usr/share/applications/wattracker.desktop
+          test -x extracted/opt/wattracker/wattracker
+          test -x extracted/opt/wattracker/_internal/PySide6/Qt/libexec/QtWebEngineProcess
+          sudo apt-get install --simulate ./*.deb
+          extracted/opt/wattracker/wattracker --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wattracker-linux-amd64
+          retention-days: ${{ github.event_name == 'pull_request' && contains(github.head_ref, 'desktop') && 7 || 1 }}
+          compression-level: 0
+          path: |
+            release/*.deb
+            release/*.deb.sha256
+          if-no-files-found: error

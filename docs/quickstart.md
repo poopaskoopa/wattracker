@@ -19,8 +19,13 @@ There is not yet a public notarized macOS DMG or signed Windows installer.
 For local builds see [macOS packaging](macos-packaging.md) and the Windows
 installer definition in `packaging/wattracker.iss`.
 
-On Linux, run `packaging/build-linux.sh` from a checkout on the target
-distribution. Extract the archive from `release/` to a permanent location,
+On Ubuntu 24.04 x64, open the Wattracker `.deb` with the system package
+installer. Launch Wattracker from the application menu. Removing the package
+leaves your personal data in place.
+
+To build locally, run `packaging/build-linux.sh` from a Linux checkout.
+It creates a Debian installer when `dpkg-deb` is available and also creates
+a portable archive. For the portable option, extract the archive from `release/` to a permanent location,
 then run the included `wattracker/install-menu` once with Python 3.
 The launcher points to the extracted executable. Repeat after moving it.
 The bundle includes Python and Qt WebEngine. A graphical desktop with Qt's

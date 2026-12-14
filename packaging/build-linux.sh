@@ -12,3 +12,6 @@ mkdir -p release
 archive="wattracker-linux-$(uname -m).tar.gz"
 tar -C dist -czf "release/$archive" wattracker
 (cd release && sha256sum "$archive" > "$archive.sha256")
+if command -v dpkg-deb >/dev/null; then
+    packaging/build-deb.sh dist/wattracker "$("$venv/bin/python" packaging/_version.py)" release
+fi

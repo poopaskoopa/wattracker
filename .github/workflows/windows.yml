@@ -1,7 +1,7 @@
 name: Windows
 
 # Filtering push to `main` gives one review run per PR commit and one run after
-# merge. The post-merge run is also where the unsigned artifacts are uploaded.
+# merge. The post-merge run also hands off binaries for preview publishing.
 on:
   push:
     branches: [main]
@@ -161,6 +161,15 @@ jobs:
           $setup = "dist\wattracker-$version-windows-x64-unsigned-setup.exe"
           if (-not (Test-Path -LiteralPath $setup)) { throw "Setup compiler produced no artifact" }
           powershell -File packaging\smoke_installer.ps1 -Installer $setup
+      - name: Keep the tested installer for desktop PR review
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wattracker-windows-x64-unsigned
+          path: dist/*-unsigned-setup.exe
+          if-no-files-found: error
+          retention-days: ${{ contains(github.head_ref, 'desktop') && 7 || 1 }}
+          compression-level: 0
       # The connector is the other half of a split install: the piece that runs
       # on the machine where Zwift is, frozen onefile and windowed rather than
       # onedir. It is built here because this is the only job in the repository
