@@ -307,6 +307,7 @@ def test_frozen_windows_restore_executable_dispatches_before_desktop(monkeypatch
     import pytest
     from wattracker import __main__, restore_backup
 
+    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "0")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(
