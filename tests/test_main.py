@@ -197,13 +197,14 @@ def test_missing_qt_gives_recovery_options(monkeypatch):
 def test_desktop_port_conflict_before_db(monkeypatch):
     db_calls = []
     monkeypatch.setattr("wattracker.db.init_db", lambda: db_calls.append(True))
-    with socket.create_server(("127.0.0.1", 0)) as occupied:
+    with socket.create_server(("0.0.0.0", 0)) as occupied:
         monkeypatch.setenv("WATTRACKER_PORT", str(occupied.getsockname()[1]))
         backend = DesktopBackend()
         backend.start()
         try:
             assert backend.stopped.wait(5)
-            assert backend.error
+            assert "already using port" in backend.error
+            assert "Stop the existing Wattracker server" in backend.error
             assert not backend.ready.is_set()
             assert db_calls == []
         finally:

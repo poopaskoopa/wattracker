@@ -299,6 +299,52 @@ def test_frozen_restore_dispatch_contract_is_unchanged():
     assert "main(sys.argv[2:])" in entry
 
 
+def test_windows_restore_attaches_a_visible_console(monkeypatch):
+    import builtins
+    import ctypes
+    import io
+    import runpy
+    import sys
+    from unittest.mock import Mock
+
+    import pytest
+    from wattracker import restore_backup
+
+    kernel = Mock()
+    kernel.AttachConsole.side_effect = [True, False]
+    kernel.AllocConsole.return_value = True
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
+    original_open = builtins.open
+    output = io.StringIO()
+
+    def console_open(path, *args, **kwargs):
+        if path == "CONOUT$":
+            return output
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", console_open)
+    monkeypatch.setattr(sys, "platform", "win32")
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(sys, "argv", ["wattracker.exe", "restore"])
+    monkeypatch.setattr(
+        restore_backup, "main", lambda args: print("Available backups") or 0
+    )
+    try:
+        for _ in range(2):
+            sys.stdout = sys.stderr = None
+            with pytest.raises(SystemExit) as exc:
+                runpy.run_path(str(ROOT / "packaging" / "wattracker_entry.py"))
+            assert exc.value.code == 0
+    finally:
+        sys.stdout, sys.stderr = original_stdout, original_stderr
+    assert kernel.AttachConsole.call_count == 2
+    kernel.AttachConsole.assert_called_with(0xFFFFFFFF)
+    kernel.AllocConsole.assert_called_once_with()
+    assert output.getvalue().count("Available backups") == 2
+
+
 def test_app_mutex_covers_only_the_frozen_windows_desktop(monkeypatch):
     import ctypes
     import ctypes.wintypes

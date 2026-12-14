@@ -192,7 +192,7 @@ needs no wider bind. Only the Host allowlist needs the name:
 
 ```
 set WATTRACKER_PUBLIC_HOSTS=10.0.2.2
-python -m wattracker
+python -m wattracker --headless
 ```
 
 Never point an emulator at `127.0.0.1`. That is the emulator's own loopback.

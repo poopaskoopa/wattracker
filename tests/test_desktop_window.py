@@ -80,6 +80,36 @@ def test_backend_failure_exits_with_error():
     """)
 
 
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+def test_os_signal_quits_and_gracefully_stops_server(signal_name):
+    _run(f"""
+        import os
+        import signal
+        import socket
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        os.environ["WATTRACKER_PORT"] = str(port)
+        def signal_when_ready():
+            if backend.ready.is_set():
+                signal.raise_signal(signal.{signal_name})
+            else:
+                QTimer.singleShot(25, signal_when_ready)
+
+        class SignaledBackend(desktop.DesktopBackend):
+            def start(self):
+                super().start()
+                QTimer.singleShot(25, signal_when_ready)
+
+        backend = SignaledBackend()
+        assert desktop.run(backend) == 0, errors
+        assert backend.stopped.is_set() and not backend.error
+        with socket.socket() as probe:
+            assert probe.connect_ex(("127.0.0.1", port)) != 0
+    """)
+
+
 def test_render_activate_and_quit():
     _run("""
         import os
@@ -95,6 +125,9 @@ def test_render_activate_and_quit():
             def _first_load(self, ok):
                 super()._first_load(ok)
                 if ok:
+                    from PySide6.QtWebEngineCore import QWebEngineSettings
+                    assert self.view.page().settings().testAttribute(
+                        QWebEngineSettings.WebAttribute.FullScreenSupportEnabled)
                     self.showMinimized()
                     subprocess.run([sys.executable, "-c",
                         "from wattracker.desktop import run; raise SystemExit(run(None))"],
@@ -103,8 +136,27 @@ def test_render_activate_and_quit():
             def activate(self):
                 super().activate()
                 page = self.view.page()
+                class FullScreenRequest:
+                    def __init__(self, origin, toggle):
+                        self.origin_value, self.toggle = origin, toggle
+                        self.accepted = self.rejected = False
+                    def origin(self): return self.origin_value
+                    def toggleOn(self): return self.toggle
+                    def accept(self): self.accepted = True
+                    def reject(self): self.rejected = True
+
+                enter = FullScreenRequest(QUrl(self.backend.url), True)
+                page._full_screen_requested(enter)
+                fullscreen_ok = enter.accepted and self.isFullScreen()
+                leave = FullScreenRequest(QUrl(self.backend.url), False)
+                page._full_screen_requested(leave)
+                fullscreen_ok = fullscreen_ok and leave.accepted and not self.isFullScreen()
+                foreign = FullScreenRequest(QUrl("https://example.org/"), True)
+                page._full_screen_requested(foreign)
+                fullscreen_ok = fullscreen_ok and foreign.rejected
                 self.backend.activated = (
-                    not self.isMinimized() and self.view.url().path() == "/welcome"
+                    fullscreen_ok and not self.isMinimized()
+                    and self.view.url().path() == "/welcome"
                     and "Welcome" in self.view.title()
                     and page.local(QUrl(self.backend.url + "/settings"))
                     and not page.local(QUrl("file:///etc/hosts"))

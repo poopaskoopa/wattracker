@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import signal
 import sys
 import time
 
 from PySide6.QtCore import QLockFile, QSettings, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox,
@@ -27,10 +28,33 @@ def _web_url(url: QUrl) -> bool:
 class _Page(QWebEnginePage):
     """Keep the session inside the server we started. No native JS bridge."""
 
-    def __init__(self, origin, profile, view):
+    def __init__(self, origin, profile, view, window):
         super().__init__(profile, view)
         self.origin = origin
+        self.window = window
+        self._previous_window_state = None
         self.newWindowRequested.connect(self._popup)
+        self.fullScreenRequested.connect(self._full_screen_requested)
+        self.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True
+        )
+
+    def _full_screen_requested(self, request):
+        if not self.local(request.origin()):
+            request.reject()
+            return
+        request.accept()
+        if request.toggleOn():
+            if not self.window.isFullScreen():
+                self._previous_window_state = self.window.windowState()
+                self.window.showFullScreen()
+        elif self.window.isFullScreen():
+            previous_state = self._previous_window_state or Qt.WindowState.WindowNoState
+            if previous_state & Qt.WindowState.WindowMaximized:
+                self.window.showMaximized()
+            else:
+                self.window.showNormal()
+            self._previous_window_state = None
 
     def local(self, url):
         return (_web_url(url) and url.scheme() == self.origin.scheme()
@@ -112,7 +136,7 @@ class _Window(QMainWindow):
         profile.setPersistentStoragePath(str(self.data / "web"))
         profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
         profile.downloadRequested.connect(self._download)
-        self.view.setPage(_Page(origin, profile, self.view))
+        self.view.setPage(_Page(origin, profile, self.view, self))
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         edit = self.menuBar().addMenu("&Edit")
         for action in ("Undo", "Redo", "Cut", "Copy", "Paste", "SelectAll"):
@@ -189,12 +213,19 @@ def run(backend: DesktopBackend) -> int:
 
         listener.newConnection.connect(activate)
         window.show()
+        previous_handlers = {
+            sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
+        for sig in previous_handlers:
+            signal.signal(sig, lambda _signum, _frame: app.quit())
         try:
             backend.start()
             return app.exec()
         finally:
             listener.close()
             backend.stop()
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
             lock.unlock()
     except Exception as exc:
         QMessageBox.critical(None, "Cannot start Wattracker", str(exc))

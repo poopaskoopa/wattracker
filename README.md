@@ -442,7 +442,7 @@ Three things have to be true, and they are separate on purpose.
 **1. Bind an interface the network can reach.** Two variables, not one:
 
 ```sh
-WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker
+WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker --headless
 ```
 
 The second is deliberately separate. Every other control here — the Host
@@ -494,7 +494,7 @@ close themselves as soon as there is something to protect:
 - **At least one account** → registration is refused unless you say otherwise:
 
 ```sh
-WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker
+WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker --headless
 ```
 
 Add the second rider, then restart without it. The refusal is a page that names
@@ -557,8 +557,10 @@ normally. See [docs/calendar-feed.md](docs/calendar-feed.md).
 
 Create backups in Settings. Stop the server before running `wattracker-restore`
 or `wattracker-restore --restore 1`; a frozen bundle uses
-`wattracker.exe restore [--restore N]`. Restore safety follows the configured
-loopback port.
+`wattracker.exe restore [--restore N]`. On Windows, run that command from
+PowerShell or Command Prompt. It attaches to the current console, or opens one
+when launched from Explorer, so the backup list and restore result are visible.
+Restore safety follows the configured loopback port.
 
 CI is mixed. The suite runs on a self-hosted macOS runner (`cloud.yml`) on every
 push and pull request, while Windows-specific checks and packaging run on

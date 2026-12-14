@@ -1,6 +1,7 @@
 """The desktop window owns one Uvicorn server and waits for its shutdown."""
 from __future__ import annotations
 
+import errno
 import socket
 import threading
 
@@ -50,6 +51,8 @@ class DesktopBackend:
         try:
             host, port = config.server_host(), config.server_port()
             family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            if port and _port_has_listener(port):
+                raise RuntimeError(_port_conflict_message(port))
             # Claim the port before touching the DB. A pre-existing service
             # must never be mistaken for this window's backend.
             with socket.create_server((host, port), family=family) as sock:
@@ -73,6 +76,34 @@ class DesktopBackend:
         except SystemExit:
             self.error = "Wattracker could not start its local server."
         except Exception as exc:
-            self.error = str(exc) or type(exc).__name__
+            if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+                self.error = _port_conflict_message(config.server_port())
+            else:
+                self.error = str(exc) or type(exc).__name__
         finally:
             self.stopped.set()
+
+
+def _port_has_listener(port: int) -> bool:
+    """Catch wildcard-bound listeners that can share a port on macOS."""
+    for family, address in (
+        (socket.AF_INET, ("127.0.0.1", port)),
+        (socket.AF_INET6, ("::1", port)),
+    ):
+        probe = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.2)
+            if probe.connect_ex(address) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            probe.close()
+    return False
+
+
+def _port_conflict_message(port: int) -> str:
+    return (
+        f"A local service is already using port {port}. Stop the existing "
+        "Wattracker server or other service, then reopen Wattracker."
+    )
