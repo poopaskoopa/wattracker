@@ -40,7 +40,7 @@ class Backend:
 
 def _run(code):
     with tempfile.TemporaryDirectory() as data:
-        return subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-c", _SETUP + textwrap.dedent(code)],
             env={
                 **os.environ,
@@ -53,8 +53,14 @@ def _run(code):
                 "WATTRACKER_KEYRING": "0",
                 "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
             },
-            check=True, capture_output=True, text=True, timeout=90,
+            check=False, capture_output=True, text=True, timeout=90,
         )
+        if result.returncode:
+            pytest.fail(
+                f"desktop child exited with {result.returncode}\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
+        return result
 
 
 def test_close_while_starting():
