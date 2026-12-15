@@ -186,7 +186,7 @@ def _run_active_ride_shutdown(trigger):
         assert activities, "the in-progress simulated ride was not saved"
         assert activities[0]["duration_s"] > 0
         settings = QSettings(
-            os.path.join(os.environ["WATTRACKER_DATA_DIR"], "desktop.ini"),
+            os.path.join(os.path.realpath(os.environ["WATTRACKER_DATA_DIR"]), "desktop.ini"),
             QSettings.Format.IniFormat,
         )
         if os.environ["QT_QPA_PLATFORM"] == "cocoa":
