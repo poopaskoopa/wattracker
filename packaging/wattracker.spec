@@ -119,7 +119,8 @@ if IS_MACOS:
     app = BUNDLE(
         coll,
         name="wattracker.app",
-        icon=None,
+        # Rendered from wattracker/web/static/favicon.svg at 1x and 2x.
+        icon=str(Path(SPECPATH) / "wattracker.icns"),
         bundle_identifier="com.wattracker.wattracker",
         version=version_helper.macos_short_version(project_version),
         info_plist=_macos_info_plist(project_version, version_helper),
