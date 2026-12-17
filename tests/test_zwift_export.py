@@ -106,7 +106,7 @@ def test_plan_creation_auto_exports_to_single_player_folder(client):
     files = sorted(os.listdir(folder))
     assert len(files) == 2 * 3  # weeks * days
     assert all(f.endswith(".zwo") for f in files)
-    assert all(f[:4] == "2026" for f in files)  # date-named
+    assert all(re.match(r"\d{4}-\d{2}-\d{2}", f) for f in files)  # date-named
 
 
 def test_plan_creation_with_multiple_folders_asks_user_to_choose(client):
