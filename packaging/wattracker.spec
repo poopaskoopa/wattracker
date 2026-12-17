@@ -96,6 +96,9 @@ a = Analysis(
 if not any(Path(dest).name in ("QtWebEngineProcess", "QtWebEngineProcess.exe")
            for dest, _, _ in a.binaries + a.datas):
     raise RuntimeError("Missing Qt WebEngine helper. Install the desktop extra before freezing.")
+if not any(name == "cryptography.hazmat.primitives.asymmetric.ed25519"
+           for name, _, _ in a.pure):
+    raise RuntimeError("Missing Ed25519 cloud signing support. Install the desktop extra before freezing.")
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="wattracker", console=False)
 if IS_WINDOWS:
