@@ -241,8 +241,8 @@ def test_frozen_windows_settings_uses_embedded_restore_command(client, monkeypat
     _register(client)
     response = client.get("/settings")
     assert response.status_code == 200
-    assert "wattracker.exe restore" in response.text
-    assert "wattracker-restore" not in response.text
+    assert "wattracker-restore.exe" in response.text
+    assert "wattracker.exe restore" not in response.text
 
 
 # ------------------------------------------------------------- LLM settings

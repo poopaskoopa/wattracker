@@ -1,6 +1,7 @@
 """Exercise the native desktop event loop in a disposable process per test."""
 import importlib.util
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _SETUP = """
-import sys, types
+import os, sys, types
 from threading import Event
 
 def no_keyring(name):
@@ -22,9 +23,10 @@ def no_keyring(name):
 sys.modules["keyring"] = types.ModuleType("keyring")
 sys.modules["keyring"].__getattr__ = no_keyring
 
-from wattracker import desktop
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication
+
+from wattracker import desktop
 
 errors = []
 desktop.QMessageBox.critical = lambda parent, title, msg: errors.append(msg)
@@ -40,18 +42,27 @@ class Backend:
 
 def _run(code):
     with tempfile.TemporaryDirectory() as data:
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-c", _SETUP + textwrap.dedent(code)],
             env={
-                **os.environ, "QT_QPA_PLATFORM": "offscreen",
+                **os.environ,
+                "QT_QPA_PLATFORM": os.environ.get(
+                    "WATTRACKER_TEST_QPA_PLATFORM", "offscreen"
+                ),
                 "WATTRACKER_DATA_DIR": data,
                 "WATTRACKER_DB": os.path.join(data, "test.db"),
                 "WATTRACKER_HOST": "127.0.0.1", "WATTRACKER_AUTO_SCAN": "0",
                 "WATTRACKER_KEYRING": "0",
                 "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",
             },
-            check=True, timeout=45,
+            check=False, capture_output=True, text=True, timeout=90,
         )
+        if result.returncode:
+            pytest.fail(
+                f"desktop child exited with {result.returncode}\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
+        return result
 
 
 def test_close_while_starting():
@@ -80,34 +91,146 @@ def test_backend_failure_exits_with_error():
     """)
 
 
-@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
-def test_os_signal_quits_and_gracefully_stops_server(signal_name):
-    _run(f"""
+def _run_active_ride_shutdown(trigger):
+    result = _run("""
         import os
         import signal
         import socket
+        from PySide6.QtCore import QUrl
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         os.environ["WATTRACKER_PORT"] = str(port)
-        def signal_when_ready():
-            if backend.ready.is_set():
-                signal.raise_signal(signal.{signal_name})
-            else:
-                QTimer.singleShot(25, signal_when_ready)
 
-        class SignaledBackend(desktop.DesktopBackend):
-            def start(self):
-                super().start()
-                QTimer.singleShot(25, signal_when_ready)
+        class RideWindow(desktop._Window):
+            def _open(self, origin):
+                super()._open(origin)
+                self.view.loadFinished.disconnect(self._first_load)
+                self.view.loadFinished.connect(self._drive_ride)
+                self.test_origin = origin
+                self.register_submitted = False
+                self.ride_page_open = False
+                self.view.load(QUrl(origin.toString() + "/register"))
 
-        backend = SignaledBackend()
+            def _drive_ride(self, _ok):
+                path = self.view.url().path()
+                if path == "/register" and not self.register_submitted:
+                    self.register_submitted = True
+                    self.view.page().runJavaScript('''
+                        const form = document.querySelector('form');
+                        form.elements.username.value = 'desktop-rider';
+                        form.elements.password.value = 'password123';
+                        form.requestSubmit();
+                    ''')
+                    return
+                if not self.ride_page_open and path != "/register":
+                    from wattracker import db
+                    assert db.complete_onboarding(1)
+                    self.ride_page_open = True
+                    self.view.load(QUrl(self.test_origin.toString() + "/ride"))
+                    return
+                if self.ride_page_open and path == "/ride":
+                    self.view.loadFinished.disconnect(self._drive_ride)
+                    self.view.page().runJavaScript(
+                        "document.getElementById('simBtn').click()"
+                    )
+                    self.ride_timer = QTimer(self)
+                    self.ride_timer.timeout.connect(self._wait_for_running_ride)
+                    self.ride_timer.start(100)
+
+            def _wait_for_running_ride(self):
+                self.view.page().runJavaScript('''
+                    (() => {
+                        const status = document.getElementById('rStatus').textContent;
+                        return status === 'running' || status.startsWith('cooldown');
+                    })()
+                ''', self._ride_started)
+
+            def _ride_started(self, started):
+                if started:
+                    self.ride_timer.stop()
+                    QTimer.singleShot(2000, self._request_shutdown)
+
+            def _request_shutdown(self):
+                if "__TRIGGER__" == "APP_QUIT":
+                    QApplication.quit()
+                elif "__TRIGGER__" == "WINDOW_CLOSE":
+                    self.close()
+                elif "__TRIGGER__" == "NATIVE_QUIT":
+                    import ctypes
+                    from ctypes import CFUNCTYPE, c_void_p
+                    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+                    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+                    objc.objc_getClass.restype = c_void_p
+                    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+                    objc.sel_registerName.restype = c_void_p
+                    message = ctypes.cast(objc.objc_msgSend, c_void_p).value
+                    send0 = CFUNCTYPE(c_void_p, c_void_p, c_void_p)(message)
+                    send1 = CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_void_p)(message)
+                    app = send0(
+                        objc.objc_getClass(b"NSApplication"),
+                        objc.sel_registerName(b"sharedApplication"),
+                    )
+                    send1(app, objc.sel_registerName(b"terminate:"), None)
+                else:
+                    os.kill(os.getpid(), signal.__TRIGGER__)
+
+        desktop._Window = RideWindow
+        backend = desktop.DesktopBackend()
         assert desktop.run(backend) == 0, errors
         assert backend.stopped.is_set() and not backend.error
+        from wattracker import db
+        from PySide6.QtCore import QSettings
+        activities = db.list_activities(1)
+        assert activities, "the in-progress simulated ride was not saved"
+        assert activities[0]["duration_s"] > 0
+        settings = QSettings(
+            os.path.join(os.path.realpath(os.environ["WATTRACKER_DATA_DIR"]), "desktop.ini"),
+            QSettings.Format.IniFormat,
+        )
+        if os.environ["QT_QPA_PLATFORM"] == "cocoa":
+            assert settings.contains("geometry")
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", port)) != 0
-    """)
+        print("DESKTOP_CHILD_ASSERTIONS_PASSED", flush=True)
+    """.replace("__TRIGGER__", trigger))
+    assert "DESKTOP_CHILD_ASSERTIONS_PASSED" in result.stdout
+
+
+@pytest.mark.parametrize("trigger", ["SIGTERM", "SIGINT", "APP_QUIT", "WINDOW_CLOSE"])
+def test_shutdown_saves_an_active_ride_and_runs_cleanup(trigger):
+    _run_active_ride_shutdown(trigger)
+
+
+def test_cocoa_native_quit_saves_an_active_ride_and_runs_cleanup():
+    if os.environ.get("WATTRACKER_TEST_QPA_PLATFORM") != "cocoa":
+        pytest.skip("set WATTRACKER_TEST_QPA_PLATFORM=cocoa to run native Cocoa quit")
+    if platform.system() != "Darwin":
+        pytest.skip("native Cocoa quit requires macOS")
+    probe = subprocess.run(
+        [sys.executable, "-c", """
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+print('COCOA_SCREEN_PRESENT' if app.primaryScreen() else 'COCOA_SCREEN_MISSING', flush=True)
+"""],
+        env={**os.environ, "QT_QPA_PLATFORM": "cocoa"},
+        capture_output=True, text=True, timeout=20,
+    )
+    has_screen = "COCOA_SCREEN_PRESENT" in probe.stdout
+    no_screen = "COCOA_SCREEN_MISSING" in probe.stdout
+    if probe.returncode or has_screen == no_screen:
+        pytest.fail(
+            "Cocoa screen probe failed or returned an invalid result: "
+            f"exit={probe.returncode}, stdout={probe.stdout!r}, "
+            f"stderr={probe.stderr!r}"
+        )
+    if no_screen:
+        pytest.skip(
+            "native Cocoa quit requires an available display; "
+            "QApplication.primaryScreen() returned None"
+        )
+    _run_active_ride_shutdown("NATIVE_QUIT")
 
 
 def test_render_activate_and_quit():

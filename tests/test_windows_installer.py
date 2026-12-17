@@ -293,56 +293,54 @@ def test_preview_handoff_is_small_and_expires_after_one_day():
     assert "retention-days: 1" in windows_handoff
 
 
-def test_frozen_restore_dispatch_contract_is_unchanged():
+def test_frozen_restore_dispatch_uses_console_executable():
     entry = (ROOT / "packaging" / "wattracker_entry.py").read_text(encoding="utf-8")
-    assert 'sys.argv[1] == "restore"' in entry
-    assert "main(sys.argv[2:])" in entry
+    assert '"wattracker-restore"' in entry
+    assert "raise SystemExit(main(sys.argv[1:]))" in entry
+    assert "raise SystemExit(main(sys.argv[2:]))" in entry
 
 
-def test_windows_restore_attaches_a_visible_console(monkeypatch):
-    import builtins
-    import ctypes
-    import io
+def test_frozen_windows_restore_executable_dispatches_before_desktop(monkeypatch):
     import runpy
     import sys
-    from unittest.mock import Mock
 
     import pytest
-    from wattracker import restore_backup
+    from wattracker import __main__, restore_backup
 
-    kernel = Mock()
-    kernel.AttachConsole.side_effect = [True, False]
-    kernel.AllocConsole.return_value = True
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
-    original_open = builtins.open
-    output = io.StringIO()
-
-    def console_open(path, *args, **kwargs):
-        if path == "CONOUT$":
-            return output
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", console_open)
+    monkeypatch.setenv("WATTRACKER_OPEN_BROWSER", "0")
     monkeypatch.setattr(sys, "platform", "win32")
-    original_stdout, original_stderr = sys.stdout, sys.stderr
-    monkeypatch.setattr(sys, "stdout", None)
-    monkeypatch.setattr(sys, "stderr", None)
-    monkeypatch.setattr(sys, "argv", ["wattracker.exe", "restore"])
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(
-        restore_backup, "main", lambda args: print("Available backups") or 0
+        sys, "executable", r"C:\Program Files\wattracker\wattracker-restore.exe"
     )
-    try:
-        for _ in range(2):
-            sys.stdout = sys.stderr = None
-            with pytest.raises(SystemExit) as exc:
-                runpy.run_path(str(ROOT / "packaging" / "wattracker_entry.py"))
-            assert exc.value.code == 0
-    finally:
-        sys.stdout, sys.stderr = original_stdout, original_stderr
-    assert kernel.AttachConsole.call_count == 2
-    kernel.AttachConsole.assert_called_with(0xFFFFFFFF)
-    kernel.AllocConsole.assert_called_once_with()
-    assert output.getvalue().count("Available backups") == 2
+    monkeypatch.setattr(sys, "argv", ["wattracker-restore.exe", "--restore", "3"])
+    calls = []
+    monkeypatch.setattr(restore_backup, "main", lambda args: calls.append(args) or 0)
+    monkeypatch.setattr(__main__, "main", lambda: pytest.fail("desktop launched"))
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(ROOT / "packaging" / "wattracker_entry.py"))
+    assert exc.value.code == 0
+    assert calls == [["--restore", "3"]]
+
+
+def test_legacy_frozen_windows_restore_argument_still_dispatches(monkeypatch):
+    import runpy
+    import sys
+
+    import pytest
+    from wattracker import __main__, restore_backup
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Program Files\wattracker\wattracker.exe")
+    monkeypatch.setattr(sys, "argv", ["wattracker.exe", "restore", "--restore", "2"])
+    calls = []
+    monkeypatch.setattr(restore_backup, "main", lambda args: calls.append(args) or 0)
+    monkeypatch.setattr(__main__, "main", lambda: pytest.fail("desktop launched"))
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(ROOT / "packaging" / "wattracker_entry.py"))
+    assert exc.value.code == 0
+    assert calls == [["--restore", "2"]]
 
 
 def test_app_mutex_covers_only_the_frozen_windows_desktop(monkeypatch):

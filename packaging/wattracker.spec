@@ -98,7 +98,17 @@ if not any(Path(dest).name in ("QtWebEngineProcess", "QtWebEngineProcess.exe")
     raise RuntimeError("Missing Qt WebEngine helper. Install the desktop extra before freezing.")
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="wattracker", console=False)
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="wattracker")
+if IS_WINDOWS:
+    restore_exe = EXE(
+        pyz, a.scripts, [], exclude_binaries=True,
+        name="wattracker-restore", console=True,
+    )
+    coll = COLLECT(
+        exe, restore_exe, a.binaries, a.datas,
+        strip=False, upx=False, name="wattracker",
+    )
+else:
+    coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="wattracker")
 
 if IS_MACOS:
     version_helper = _load("_version")

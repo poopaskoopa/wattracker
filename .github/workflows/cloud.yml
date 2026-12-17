@@ -82,7 +82,7 @@ jobs:
           # no x86 std ("can't find crate for `core`"). A managed CPython is
           # native arm64 and gets prebuilt wheels.
           uv venv --python 3.12 --python-preference only-managed .ci-venv
-          uv pip install --python .ci-venv/bin/python -e ".[dev,cloud]"
+          uv pip install --python .ci-venv/bin/python -e ".[dev,cloud,desktop]"
           .ci-venv/bin/python -c "import sys; assert sys.version_info >= (3, 12), sys.version; print(sys.version)"
 
       - name: Verify cloud imports
@@ -96,6 +96,13 @@ jobs:
         # browser required by the Playwright package in the venv above so a
         # missing cache cannot silently turn UI coverage into skips.
         run: .ci-venv/bin/python -m playwright install chromium
+
+      - name: Exercise desktop shutdown offscreen
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          QT_QPA_PLATFORM: offscreen
+          WATTRACKER_TEST_QPA_PLATFORM: offscreen
+        run: .ci-venv/bin/python -m pytest -q tests/test_desktop_window.py
 
       - name: Run full test suite
         env:

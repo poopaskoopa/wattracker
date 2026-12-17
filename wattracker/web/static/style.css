@@ -368,6 +368,8 @@ th { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
 }
 
 .toolbar { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
+/* Qt WebEngine's default button font can show missing glyphs on macOS. */
+button { font-family: inherit; }
 button, .button {
     background: var(--accent); color: var(--on-accent); border: none; border-radius: var(--r-md);
     padding: 0.5rem 1rem; font-weight: 600; cursor: pointer; text-decoration: none;

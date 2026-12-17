@@ -12,6 +12,9 @@ $DataDir = Join-Path $TempRoot "user data"
 $Sentinel = Join-Path $DataDir "keep-after-uninstall.txt"
 $Launcher = Join-Path $InstallDir "scripts\wattracker.ps1"
 $Executable = Join-Path $InstallDir "wattracker.exe"
+$RestoreExecutable = Join-Path $InstallDir "wattracker-restore.exe"
+$RestoreStdout = Join-Path $TempRoot "restore.stdout.txt"
+$RestoreStderr = Join-Path $TempRoot "restore.stderr.txt"
 $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\wattracker\wattracker.lnk"
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{63E9478B-5D6D-4D36-9202-E8C7941AD567}_is1"
 
@@ -51,7 +54,7 @@ $env:WATTRACKER_OPEN_BROWSER = "0"
 
 try {
     Install-Wattracker
-    foreach ($required in @($Executable, $Launcher, (Join-Path $InstallDir "_internal"))) {
+    foreach ($required in @($Executable, $RestoreExecutable, $Launcher, (Join-Path $InstallDir "_internal"))) {
         if (-not (Test-Path -LiteralPath $required)) { throw "installed payload is missing: $required" }
     }
     if (-not (Test-Path -LiteralPath $Shortcut)) { throw "Start Menu shortcut was not installed" }
@@ -60,6 +63,21 @@ try {
         throw "Start Menu shortcut must launch the desktop executable directly"
     }
     if (-not (Test-Path -LiteralPath $UninstallKey)) { throw "uninstall metadata was not registered" }
+
+    $restoreProcess = Start-Process -FilePath $RestoreExecutable -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $RestoreStdout -RedirectStandardError $RestoreStderr
+    $restoreOutput = if (Test-Path -LiteralPath $RestoreStdout) {
+        Get-Content -LiteralPath $RestoreStdout -Raw
+    } else { "" }
+    $restoreError = if (Test-Path -LiteralPath $RestoreStderr) {
+        Get-Content -LiteralPath $RestoreStderr -Raw
+    } else { "" }
+    if ($restoreProcess.ExitCode -ne 0) {
+        throw "restore executable exited with code $($restoreProcess.ExitCode): $restoreError"
+    }
+    if ($restoreOutput -notmatch "No backups found\.|Available backups") {
+        throw "restore executable did not print its backup list. stdout: $restoreOutput`nstderr: $restoreError"
+    }
 
     & $Launcher -Action start
     $base = "http://127.0.0.1:$($env:WATTRACKER_PORT)"

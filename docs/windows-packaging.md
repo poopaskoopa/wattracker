@@ -21,6 +21,7 @@ Windows it produces a PyInstaller **onedir** tree:
 
 ```
 dist\wattracker\wattracker.exe
+dist\wattracker\wattracker-restore.exe  (console restore command)
 dist\wattracker\_internal\...      (CPython, the wheel, templates, static)
 ```
 

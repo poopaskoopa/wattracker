@@ -105,11 +105,16 @@ class _Window(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event):
-        self.settings.setValue("geometry", self.saveGeometry())
+        self.save_geometry()
         self.timer.stop()
         super().closeEvent(event)
-        # macOS keeps applications alive after their last window by default.
-        QApplication.quit()
+        # Do not call QApplication.quit() here. On macOS that re-enters
+        # NSApplication.terminate: while it is already closing this window,
+        # which can exit the process before run() reaches its cleanup.
+        QApplication.exit(0)
+
+    def save_geometry(self):
+        self.settings.setValue("geometry", self.saveGeometry())
 
     def _poll(self):
         if self.backend.stopped.is_set():
@@ -204,6 +209,7 @@ def run(backend: DesktopBackend) -> int:
         if not listener.listen(name):
             raise RuntimeError(listener.errorString())
         window = _Window(backend, data)
+        app.aboutToQuit.connect(window.save_geometry)
 
         def activate():
             # A connection can only request focus. Never read a URL or command.
@@ -213,15 +219,31 @@ def run(backend: DesktopBackend) -> int:
 
         listener.newConnection.connect(activate)
         window.show()
+        shutdown_requested = False
+
+        def request_shutdown(_signum, _frame):
+            nonlocal shutdown_requested
+            shutdown_requested = True
+
+        signal_timer = QTimer(app)
+
+        def poll_shutdown_request():
+            if shutdown_requested:
+                window.save_geometry()
+                QApplication.exit(0)
+
+        signal_timer.timeout.connect(poll_shutdown_request)
+        signal_timer.start(50)
         previous_handlers = {
             sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)
         }
         for sig in previous_handlers:
-            signal.signal(sig, lambda _signum, _frame: app.quit())
+            signal.signal(sig, request_shutdown)
         try:
             backend.start()
             return app.exec()
         finally:
+            signal_timer.stop()
             listener.close()
             backend.stop()
             for sig, handler in previous_handlers.items():

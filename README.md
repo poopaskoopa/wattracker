@@ -557,10 +557,9 @@ normally. See [docs/calendar-feed.md](docs/calendar-feed.md).
 
 Create backups in Settings. Stop the server before running `wattracker-restore`
 or `wattracker-restore --restore 1`; a frozen bundle uses
-`wattracker.exe restore [--restore N]`. On Windows, run that command from
-PowerShell or Command Prompt. It attaches to the current console, or opens one
-when launched from Explorer, so the backup list and restore result are visible.
-Restore safety follows the configured loopback port.
+`wattracker-restore.exe [--restore N]` from the install folder. The console
+executable prints the backup list and restore result in PowerShell or Command
+Prompt. Restore safety follows the configured loopback port.
 
 CI is mixed. The suite runs on a self-hosted macOS runner (`cloud.yml`) on every
 push and pull request, while Windows-specific checks and packaging run on

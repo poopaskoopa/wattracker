@@ -837,8 +837,7 @@ templates.env.globals["default_audio_cue_volume"] = DEFAULT_AUDIO_CUE_VOLUME
 def _restore_command() -> str:
     if sys.platform.startswith("win"):
         if getattr(sys, "frozen", False):
-            executable = os.path.basename(sys.executable) or "wattracker.exe"
-            return f"{executable} restore"
+            return "wattracker-restore.exe"
         return "wattracker-restore"
     return ".venv/bin/python -m wattracker.restore_backup"
 
