@@ -42,7 +42,7 @@ jobs:
           # tray's window uses. Both are collected best-effort by the spec, so
           # missing them here would produce a connector that builds and is
           # quietly missing a feature.
-          python -m pip install --disable-pip-version-check "build==1.2.2.post1" ".[dev,ble,package,connector,webview]"
+          python -m pip install --disable-pip-version-check "build==1.2.2.post1" ".[dev,ble,desktop,package,connector,webview]"
 
       - name: Verify release tag matches desktop version
         shell: bash

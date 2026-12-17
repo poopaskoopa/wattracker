@@ -329,6 +329,7 @@ def test_start_twice_reports_its_own_server_without_starting_a_duplicate(
         env = _launcher_env(tmp_path, without_lsof)
         pid = None
         try:
+            env.pop("WATTRACKER_OPEN_BROWSER")
             first = _run_start(env)
             _assert_started(first)
             pid = _state_pid(env)
@@ -337,6 +338,12 @@ def test_start_twice_reports_its_own_server_without_starting_a_duplicate(
             output = second.stdout + second.stderr
             assert second.returncode == 0, output
             assert "Already running (pid " in output, output
+            stopped = subprocess.run(
+                [str(ROOT / "stop.sh")], cwd=ROOT, env=env, check=True,
+                capture_output=True, text=True, timeout=70,
+            )
+            assert f"Stopped pid {pid}." in stopped.stdout
+            pid = None
         finally:
             if pid is not None:
                 _stop_pid(pid)

@@ -61,6 +61,17 @@ sign_developer_id() {
         codesign --force --sign "$identity" --options runtime --timestamp \
             --entitlements "$entitlements" "$nested"
     done < <(find "$target/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+    # QtWebEngineProcess.app runs Chromium's JavaScript engine. Sign it
+    # before sealing its enclosing QtWebEngineCore.framework.
+    while IFS= read -r -d '' nested; do
+        if [[ "$nested" == *.app ]]; then
+            codesign --force --sign "$identity" --options runtime --timestamp \
+                --entitlements "$here/webengine-entitlements.plist" "$nested"
+        else
+            codesign --force --sign "$identity" --options runtime --timestamp "$nested"
+        fi
+    done < <(find "$target/Contents" -depth -type d \
+        \( -name 'QtWebEngineProcess.app' -o -name '*.framework' \) -print0)
     codesign --force --sign "$identity" --options runtime --timestamp \
         --entitlements "$entitlements" "$target"
 

@@ -1,73 +1,55 @@
 # Quick start
 
-This is the all-in-one path: server, connector and screen on one machine,
-reachable from that machine only. It is the right starting point even if you
-end up elsewhere, because the other two shapes are this one taken apart:
+Open **Wattracker** from Applications on macOS, Start on Windows, or the
+application menu on Linux. The window contains the full training UI. Minimize
+to keep running. Close the window (including the red button on macOS) or
+choose Quit to stop the local server, phone access, scans and sync.
 
-- to run the server on a NAS or in a container with the Zwift machine talking
-  to it, see [Server and connector](../README.md#server-and-connector);
-- to open the app on a phone or another computer, see
-  [Reaching the server from other devices](../README.md#reaching-the-server-from-other-devices).
+If upgrading from a background server, stop it once using its original
+launcher before opening the desktop app. Your database and settings stay in
+the same data directory. An existing browser login does not transfer.
 
-## macOS or Linux
-
-Install Python 3.12 or newer and Git, then run:
-
-```sh
-git clone https://github.com/poopaskoopa/wattracker.git
-cd wattracker
-./start.sh
-```
-
-The first launch creates `.venv` inside the checkout and installs wattracker
-there. It does not use `sudo`, modify system Python, or write application data
-into the repository. Later launches reuse that environment; if `pyproject.toml`
-or the installer changes, dependencies are refreshed automatically.
-
-Open the reported local URL, normally `http://127.0.0.1:8000`. On first visit:
-
-1. Register a local account.
-2. Select your Zwift `Activities` folder or upload `.fit` files.
+1. Sign in or register a local account.
+2. Select your Zwift Activities folder or upload FIT files.
 3. Choose an estimated or manual FTP.
 
-The app stores its profile and database under `~/.wattracker` by default.
-The launcher records its PID in `~/.wattracker/server.pid`; inspect it with:
-
-```sh
-cat ~/.wattracker/server.pid
-ps -p "$(cat ~/.wattracker/server.pid)" -o pid=,command=
-```
-
-Stop that exact PID when you are finished:
-
-```sh
-kill "$(cat ~/.wattracker/server.pid)"
-```
-
-To update:
-
-```sh
-git pull
-./start.sh
-```
-
-## Windows
-
-The supported source path still requires Python 3.12 or newer and PowerShell:
-
-```powershell
-git clone https://github.com/poopaskoopa/wattracker.git
-cd wattracker
-py -m venv .venv
-.venv\Scripts\python -m pip install -e .
-.\scripts\wattracker.ps1 start -OpenBrowser
-```
-
-The repository also contains an Inno Setup definition for a packaged Windows
-build, but a signed public installer is not yet published.
-
-## Packaged downloads
+## Desktop builds
 
 There is not yet a public notarized macOS DMG or signed Windows installer.
-Those require release credentials and published GitHub Release artifacts; the
-source bootstrap above is the simplest supported path until then.
+For local builds see [macOS packaging](macos-packaging.md) and the Windows
+installer definition in `packaging/wattracker.iss`.
+
+On Ubuntu 24.04 x64, open the Wattracker `.deb` with the system package
+installer. Launch Wattracker from the application menu. Removing the package
+leaves your personal data in place.
+
+To build locally, run `packaging/build-linux.sh` from a Linux checkout.
+It creates a Debian installer when `dpkg-deb` is available and also creates
+a portable archive. For the portable option, extract the archive from `release/` to a permanent location,
+then run the included `wattracker/install-menu` once with Python 3.
+The launcher points to the extracted executable. Repeat after moving it.
+The bundle includes Python and Qt WebEngine. A graphical desktop with Qt's
+system libraries is required.
+
+## Running from source
+
+Install Python 3.12 or newer and Git. This setup does not use `sudo`.
+
+```sh
+git clone https://github.com/poopaskoopa/wattracker.git
+cd wattracker
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[desktop,ble]'
+.venv/bin/python -m wattracker
+```
+
+On Windows use `py` for the first Python command and
+`.venv\Scripts\python.exe` for the last two.
+
+## Running without a window
+
+For a dedicated server use `python -m wattracker --headless` or keep the
+existing macOS/Linux background scripts (`./start.sh` and `./stop.sh`).
+`WATTRACKER_OPEN_BROWSER=0` also selects headless mode.
+See [Server and connector](../README.md#server-and-connector) and
+[access from other devices](../README.md#reaching-the-server-from-other-devices).

@@ -58,9 +58,11 @@ def test_bundle_is_macos_only_and_declares_its_plist():
     assert "BUNDLE(" in bundle
     assert 'bundle_identifier="com.wattracker.wattracker"' in bundle
     plist_builder = spec.split("def _macos_info_plist", 1)[1].split("hidden =", 1)[0]
-    # An agent app: no Cocoa event loop, so a Dock icon would only ever be
-    # reported as not responding.
-    assert '"LSUIElement": True' in plist_builder
+    assert '"LSUIElement": False' in plist_builder
+    assert 'console=False' in spec
+    assert 'PySide6.QtWebEngineWidgets' in spec
+    for source in (MACOS_BUILD, WORKFLOW, Path(".github/workflows/windows-release.yml")):
+        assert "desktop,package" in source.read_text()
     # CoreBluetooth terminates a process that touches it without a purpose
     # string, which would kill the app from the ride page.
     assert '"NSBluetoothAlwaysUsageDescription"' in plist_builder
@@ -267,3 +269,14 @@ def test_frozen_smoke_test_cannot_touch_real_user_data():
     assert "free_loopback_port()" in smoke
     assert "WATTRACKER_PORT=str(port)" in smoke
     assert "the smoke test modified the real wattracker database" in smoke
+
+
+def test_webengine_helper_is_signed_before_its_framework():
+    import plistlib
+
+    script = Path("packaging/sign-macos.sh").read_text()
+    assert "-depth -type d" in script
+    assert "-name 'QtWebEngineProcess.app' -o -name '*.framework'" in script
+    assert '--entitlements "$here/webengine-entitlements.plist" "$nested"' in script
+    entitlements = plistlib.loads(Path("packaging/webengine-entitlements.plist").read_bytes())
+    assert entitlements == {"com.apple.security.cs.allow-jit": True}

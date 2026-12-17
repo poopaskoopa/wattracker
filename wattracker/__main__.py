@@ -1,54 +1,46 @@
-"""Launch entry point."""
+"""Launch Wattracker in its desktop window or as a standalone server."""
 from __future__ import annotations
 
-import threading
-import time
-import webbrowser
+import argparse
+import sys
 
 import uvicorn
 
-from . import config, rpc
+from . import config
+from .desktop_backend import DesktopBackend, SERVER_OPTIONS
 
 
-def _open_browser(url: str) -> None:
-    time.sleep(1.2)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="wattracker")
+    parser.add_argument("--headless", action="store_true", help="run the server without a window")
+    parser.add_argument("--wattracker-managed", help=argparse.SUPPRESS)
+    if argv is None:
+        argv = sys.argv[1:]
+    if sys.platform == "darwin":
+        argv = [arg for arg in argv if not arg.startswith("-psn_")]
+    args = parser.parse_args(argv)
+    if args.headless or not config.open_browser_enabled():
+        from . import db
+
+        host, port = config.server_host(), config.server_port()
+        db.init_db()
+        print(f"wattracker running at {config.browser_url(host, port)}")
+        # Windowed PyInstaller builds can have no standard streams.
+        options = dict(SERVER_OPTIONS)
+        if sys.stderr is None or sys.stdout is None:
+            options["log_config"] = None
+        uvicorn.run("wattracker.server:app", host=host, port=port, reload=False, **options)
+        return 0
+
     try:
-        webbrowser.open(url)
-    except Exception:
-        pass
-
-
-def main() -> None:
-    from . import db
-
-    host = config.server_host()
-    port = config.server_port()
-    url = config.browser_url(host, port)
-    db.init_db()
-    print(f"wattracker running at {url}")
-    if config.open_browser_enabled():
-        threading.Thread(target=_open_browser, args=(url,), daemon=True).start()
-    # proxy_headers=False on purpose. uvicorn defaults it to True with
-    # forwarded_allow_ips defaulting to "127.0.0.1" - and this app binds
-    # loopback, so EVERY caller is inside the trusted range. That makes
-    # X-Forwarded-For a client-controlled override of request.client.host: any
-    # local process could name itself an arbitrary address. There is no proxy
-    # in front of this app, so no forwarded header should ever be believed.
-    uvicorn.run(
-        "wattracker.server:app",
-        host=host,
-        port=port,
-        reload=False,
-        proxy_headers=False,
-        # The connector's frames carry base64 .fit files, so rpc.MAX_FRAME_BYTES
-        # is sized for MAX_UPLOAD_BYTES * 4/3 plus envelope. uvicorn's own
-        # default is 16 MiB, which silently overrode it: a .fit over ~12 MiB
-        # closed the socket with 1009 mid-activities.read, and because the file
-        # never reached scanned_files the next scan fetched and dropped it
-        # again. The codec's limit is the limit; this is what makes it so.
-        ws_max_size=rpc.MAX_FRAME_BYTES,
-    )
+        from .desktop import run
+    except ImportError as exc:
+        raise SystemExit(
+            f"Cannot load the Wattracker desktop window ({exc}). "
+            "Install wattracker[desktop] or use --headless for server mode."
+        ) from exc
+    return run(DesktopBackend())
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

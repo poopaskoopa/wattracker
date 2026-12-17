@@ -14,16 +14,12 @@ moment they come apart.
 |---|---|---|
 | **server** | the database and the web UI. Owns every decision. | exactly one |
 | **connector** | the half that must be next to Zwift: reads `.fit` files, writes `.zwo` files, talks BLE to the trainer. Dials *out* to the server. | one per account |
-| **screen** | a browser. That is all it is. | as many as you like |
+| **screen** | the desktop window or a browser on another device. | as many as you like |
 
-The third row is the one that is easy to miss. A **screen is not a machine that
-has to be installed or paired** — it is any browser that can reach the server
-and log in. The desktop the server runs on is a screen; so is a laptop in
-another room; so is **a phone propped against the bars**, which sees the live
-ride page with watts arriving from the connector in real time. Nothing is
-configured per device, and nothing identifies a device: sessions are cookies,
-so a phone that rotates its MAC address or takes a new DHCP lease every time it
-joins the wifi is of no interest to the app at all.
+The desktop window starts the local server and displays its UI. Closing
+the window stops the server, including access from other devices. Minimize
+it to keep training data available. With remote access configured, a phone
+or laptop can sign in through its browser and display the same UI.
 
 What *does* need naming is the **server's** own address — see
 [Reaching the server from other devices](#reaching-the-server-from-other-devices).
@@ -75,23 +71,21 @@ Three shapes this takes in practice:
 
 ## Run
 
-For the shortest macOS/Linux setup, see [docs/quickstart.md](docs/quickstart.md)
-or run this from the repository root:
+Open Wattracker from Applications, the Windows Start menu or the Linux
+application menu. See [Quick start](docs/quickstart.md) for installation,
+Linux bundles and upgrading from a background service.
+
+From a source checkout with Python 3.12 or newer on macOS or Linux:
 
 ```sh
-./start.sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e '.[desktop,ble]'
+python -m wattracker
 ```
 
-The first run creates the local environment and installs the app automatically.
-The manual commands below remain useful when you want to activate the virtual
-environment yourself.
-Python 3.12 or newer is required.
-
-```sh
-python -m venv .venv && . .venv/bin/activate
-pip install -e .
-python -m wattracker          # serves http://localhost:8000 and opens a browser
-```
+For a standalone server without a window, use `python -m wattracker --headless`
+or the macOS/Linux background launcher `./start.sh`. The latter installs
+its own environment and continues running until stopped with `./stop.sh`.
 
 ### Windows (native PowerShell)
 
@@ -102,7 +96,13 @@ are also available:
 
 ```powershell
 py -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[desktop,ble]"
+.venv\Scripts\python -m wattracker
+```
+
+For a separate headless server only:
+
+```powershell
 .\scripts\wattracker.ps1 start
 .\scripts\wattracker.ps1 status
 .\scripts\wattracker.ps1 restart
@@ -144,7 +144,7 @@ packaging/build-macos.sh
 The script requires Python 3.12+ and writes
 `release/wattracker-macos-<arch>.dmg` plus its `.sha256` file. Open the DMG and
 copy `wattracker.app` to Applications. Packaging uses the
-`.[dev,ble,package]` extra, which pins PyInstaller 6.16.0. The default ad-hoc
+`.[dev,ble,desktop,package]` extra, which pins PyInstaller 6.16.0. The default ad-hoc
 signing is suitable for local use but does not satisfy Gatekeeper; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
@@ -243,8 +243,8 @@ logged to the server log.
 Runtime variables include `WATTRACKER_DATA_DIR`, `WATTRACKER_DB`,
 `WATTRACKER_HOST`, `WATTRACKER_PORT`, `WATTRACKER_OPEN_BROWSER`, and
 `WATTRACKER_AUTO_SCAN`. The host is loopback-only: `127.0.0.1` (default),
-`localhost`, or `::1`; port must be 1–65535. Browser values accept
-`1/true/yes/on` and `0/false/no/off`. IPv6 URLs are bracketed correctly.
+`localhost`, or `::1`; port must be 1–65535. The legacy browser switch now selects
+the desktop window with `1/true/yes/on` or headless mode with `0/false/no/off`. IPv6 URLs are bracketed correctly.
 
 `WATTRACKER_ALLOW_REGISTRATION` (unset by default) decides whether `/register`
 may create an **additional** account. The first one is always allowed — an
@@ -442,7 +442,7 @@ Three things have to be true, and they are separate on purpose.
 **1. Bind an interface the network can reach.** Two variables, not one:
 
 ```sh
-WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker
+WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker --headless
 ```
 
 The second is deliberately separate. Every other control here — the Host
@@ -494,7 +494,7 @@ close themselves as soon as there is something to protect:
 - **At least one account** → registration is refused unless you say otherwise:
 
 ```sh
-WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker
+WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker --headless
 ```
 
 Add the second rider, then restart without it. The refusal is a page that names
@@ -557,8 +557,10 @@ normally. See [docs/calendar-feed.md](docs/calendar-feed.md).
 
 Create backups in Settings. Stop the server before running `wattracker-restore`
 or `wattracker-restore --restore 1`; a frozen bundle uses
-`wattracker.exe restore [--restore N]`. Restore safety follows the configured
-loopback port.
+`wattracker.exe restore [--restore N]`. On Windows, run that command from
+PowerShell or Command Prompt. It attaches to the current console, or opens one
+when launched from Explorer, so the backup list and restore result are visible.
+Restore safety follows the configured loopback port.
 
 CI is mixed. The suite runs on a self-hosted macOS runner (`cloud.yml`) on every
 push and pull request, while Windows-specific checks and packaging run on

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""One spec, two platforms.
+"""One spec for all desktop platforms.
 
 Analysis (entry point, datas, hidden imports) is shared: a Windows-only and a
 macOS-only spec would drift, and the thing most likely to break a frozen build
@@ -7,7 +7,7 @@ is a missing hidden import or a missing template/static tree - exactly the parts
 that must stay identical. Only what genuinely differs per OS is branched:
 
 * bleak picks its backend at runtime, so each OS needs its own collected - WinRT
-  on Windows, CoreBluetooth on macOS - and neither module exists on the other;
+  on Windows, CoreBluetooth on macOS and BlueZ on Linux;
 * macOS additionally wraps the onedir COLLECT in a BUNDLE so Finder sees a real
   wattracker.app.
 """
@@ -45,16 +45,16 @@ def _macos_info_plist(project_version: str, version_helper):
     return {
         "CFBundleShortVersionString": version_helper.macos_short_version(project_version),
         "CFBundleVersion": version_helper.macos_build_version(project_version, root=root),
-        "LSUIElement": True,
+        "LSUIElement": False,
         "NSHighResolutionCapable": True,
-        "LSMinimumSystemVersion": "11.0",
+        "LSMinimumSystemVersion": "13.0",
         "NSBluetoothAlwaysUsageDescription":
             "wattracker connects to your trainer, power meter and heart rate "
             "monitor over Bluetooth during a ride.",
     }
 
 
-hidden = ["wattracker.server"] + collect_submodules("uvicorn")
+hidden = ["wattracker.server", "PySide6.QtWebEngineWidgets"] + collect_submodules("uvicorn")
 # scipy vendors array-api-compat, whose numpy shim pulls two of its own
 # submodules through a string-built __import__ so the package stays vendorable:
 #
@@ -77,10 +77,9 @@ hidden += collect_submodules("keyring.backends")
 # it and the ride page degrades to Simulate.
 if IS_WINDOWS or IS_MACOS:
     ble_backend = "bleak.backends.winrt" if IS_WINDOWS else "bleak.backends.corebluetooth"
-    try:
-        hidden += collect_submodules(ble_backend)
-    except Exception:
-        pass
+else:
+    ble_backend = "bleak.backends.bluezdbus"
+hidden += collect_submodules(ble_backend)
 
 a = Analysis(
     [str(root / "packaging" / "wattracker_entry.py")],
@@ -92,24 +91,16 @@ a = Analysis(
     ],
     hiddenimports=hidden,
 )
+# Missing imports only generate warnings. Headless smoke checks cannot
+# detect a missing browser helper, so fail the build before shipping it.
+if not any(Path(dest).name in ("QtWebEngineProcess", "QtWebEngineProcess.exe")
+           for dest, _, _ in a.binaries + a.datas):
+    raise RuntimeError("Missing Qt WebEngine helper. Install the desktop extra before freezing.")
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="wattracker", console=True)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="wattracker", console=False)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="wattracker")
 
 if IS_MACOS:
-    # console=True above is deliberate and applies to the bundled binary too:
-    # dist/wattracker/wattracker stays a usable CLI, and inside the .app macOS
-    # simply discards stdout when Finder launches it with no terminal attached.
-    # wattracker only prints its URL and then serves, so nothing depends on a
-    # readable console.
-    #
-    # LSUIElement=True: this process runs a uvicorn server and hands the user
-    # off to their browser. It has no Cocoa event loop, so a regular Dock icon
-    # would never answer AppKit and macOS would flag it "Application Not
-    # Responding" and offer a Force Quit that is really a kill. An agent app
-    # gets no Dock icon and no unresponsive-app UI; the browser tab is the UI.
-    # The cost is that quitting means Activity Monitor (documented in
-    # docs/macos-packaging.md).
     version_helper = _load("_version")
     project_version = _project_version()
     app = BUNDLE(
