@@ -23,8 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Native desktop shell. Server and connector installs do not need Qt.
-desktop = ["PySide6>=6.8,<7"]
+# The desktop signs cloud uploads with Ed25519 without needing the Azure SDKs.
+desktop = ["PySide6>=6.8,<7", "cryptography>=42.0"]
 # playwright drives the real UI in Chromium (tests/test_dom_smoke.py). It is
 # optional: the browser binary is a ~150MB download outside pip
 # (`playwright install chromium`), so machines and CI without it simply skip

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import tomllib
 
 import pytest
 
@@ -43,6 +44,11 @@ def test_spec_shares_analysis_between_platforms():
     assert spec.count('collect_submodules("keyring.backends")') == 1
     assert spec.count('"wattracker" / "web" / "templates"') == 1
     assert spec.count('"wattracker" / "web" / "static"') == 1
+
+
+def test_desktop_extra_installs_cloud_signing_support():
+    project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+    assert "cryptography>=42.0" in project["optional-dependencies"]["desktop"]
 
 
 def test_bleak_backends_are_collected_per_platform():
