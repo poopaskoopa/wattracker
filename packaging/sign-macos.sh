@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
 # Sign and verify a frozen wattracker.app.
 #
-# Two paths, chosen by WATTRACKER_MACOS_SIGNING_IDENTITY:
+# The path is chosen by WATTRACKER_MACOS_SIGNING_IDENTITY:
 #
-#   unset  ->  ad-hoc (`codesign -s -`). The bundle gets a valid, verifiable
-#              signature bound to nothing. It is enough for the app to run on
-#              the machine that built it and to keep the code-signature
-#              validation macOS does at exec time happy, but Gatekeeper will
-#              still quarantine it after a download. This is what this
-#              repository can actually produce today.
+#   unset  ->  local build: auto-pick a stable codesigning identity from the
+#              keychain ("Developer ID Application" preferred, then "Apple
+#              Development") and sign with it, falling back to ad-hoc only when
+#              none exists. Why: macOS Keychain ACLs for ad-hoc code are bound
+#              to the binary's cdhash, which changes on every rebuild, so every
+#              new build of an ad-hoc app re-prompts for the login password
+#              ("Always Allow") when it reads its stored credentials. A
+#              certificate-backed signature gives the app a stable designated
+#              requirement and the grant sticks. An auto-picked identity that is
+#              not Developer ID is never notarized (Apple would reject it).
+#              Auto-pick is off under CI (CI is set) so a runner never signs
+#              with whatever personal identity happens to be in its keychain.
 #
-#   set    ->  Developer ID: hardened runtime, secure timestamp, entitlements,
+#   "-"    ->  force ad-hoc (`codesign -s -`). The bundle gets a valid,
+#              verifiable signature bound to nothing. It is enough for the app
+#              to run on the machine that built it and to keep the
+#              code-signature validation macOS does at exec time happy, but
+#              Gatekeeper will still quarantine it after a download, and the
+#              Keychain prompts again after every rebuild.
+#
+#   set    ->  that identity: hardened runtime, secure timestamp, entitlements,
 #              then notarization + stapling when notary credentials are also
 #              present. This is the distributable path, and it fails closed:
 #              anything set but broken aborts rather than degrading to ad-hoc,
@@ -28,6 +41,40 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 entitlements="$here/macos-entitlements.plist"
 identity="${WATTRACKER_MACOS_SIGNING_IDENTITY:-}"
+# Set when the identity came from the keychain rather than from the caller;
+# only then may notarization be skipped for a non-Developer-ID certificate.
+auto_picked_name=""
+
+# Print '<sha1> <name>' for the best local codesigning identity, or nothing.
+# The SHA-1 is what gets passed to codesign: two certificates with the same
+# common name (an expired one left beside its renewal is common) make a
+# name-based --sign ambiguous and fail.
+pick_local_identity() {
+    local listing prefix line
+    listing="$(security find-identity -v -p codesigning 2>/dev/null)" || return 0
+    for prefix in "Developer ID Application:" "Apple Development:"; do
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+\"(.*)\"$ ]] &&
+               [[ "${BASH_REMATCH[2]}" == "$prefix"* ]]; then
+                echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+                return 0
+            fi
+        done <<<"$listing"
+    done
+}
+
+if [ -z "$identity" ] && [ -z "${CI:-}" ]; then
+    picked="$(pick_local_identity)"
+    if [ -n "$picked" ]; then
+        identity="${picked%% *}"
+        auto_picked_name="${picked#* }"
+        echo "Using local signing identity: $auto_picked_name ($identity)"
+        echo "      (set WATTRACKER_MACOS_SIGNING_IDENTITY=- to force ad-hoc)"
+    fi
+fi
+if [ "$identity" = "-" ]; then
+    identity=""
+fi
 
 sign_adhoc() {
     # --deep is deprecated for signing, but a PyInstaller bundle is a tree of
@@ -50,7 +97,7 @@ sign_developer_id() {
     if [[ "$target" == *.dmg ]]; then
         codesign --force --sign "$identity" --timestamp "$target"
         codesign --verify --verbose=2 "$target"
-        echo "Developer ID signed and verified: $target"
+        echo "Signed ($identity) and verified: $target"
         notarize "$target"
         return
     fi
@@ -78,11 +125,16 @@ sign_developer_id() {
     codesign --verify --deep --strict --verbose=2 "$target"
     # A hardened-runtime flag that silently failed to apply is the classic way a
     # notarization submission gets rejected hours later; assert it now.
-    if ! codesign --display --verbose=2 "$target" 2>&1 | grep -q "flags=.*runtime"; then
+    # Captured first, never piped into `grep -q`: grep exits at the first
+    # match, codesign then dies of SIGPIPE, and under pipefail the pipeline
+    # reports failure for a bundle that really does have flags=0x10000(runtime).
+    local display
+    display="$(codesign --display --verbose=2 "$target" 2>&1)"
+    if [[ ! "$display" =~ flags=[^[:space:]]*runtime ]]; then
         echo "hardened runtime was not applied to $target" >&2
         exit 1
     fi
-    echo "Developer ID signed and verified: $target"
+    echo "Signed ($identity) and verified: $target"
     notarize "$target"
 }
 
@@ -97,6 +149,11 @@ sign_developer_id() {
 notarize() {
     local target="$1"
     local -a creds=()
+    if [ -n "$auto_picked_name" ] && [[ "$auto_picked_name" != "Developer ID Application:"* ]]; then
+        echo "NOTE: $target is signed with a local development identity and is not notarized;" >&2
+        echo "      it runs on this Mac only." >&2
+        return 0
+    fi
     if [ -n "${WATTRACKER_MACOS_NOTARY_PROFILE:-}" ]; then
         # Created out of band by `xcrun notarytool store-credentials`, which
         # prompts for the password on a tty. Preferred for local releases.
