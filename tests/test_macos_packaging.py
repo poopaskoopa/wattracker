@@ -46,6 +46,14 @@ def test_spec_shares_analysis_between_platforms():
     assert spec.count('"wattracker" / "web" / "static"') == 1
 
 
+def test_macos_bundle_uses_wattracker_icon():
+    bundle = SPEC.read_text().split("app = BUNDLE(", 1)[1]
+    assert 'icon=str(Path(SPECPATH) / "wattracker.icns")' in bundle
+    icon = SPEC.with_name("wattracker.icns").read_bytes()
+    assert icon[:4] == b"icns"
+    assert int.from_bytes(icon[4:8], "big") == len(icon)
+
+
 def test_desktop_extra_installs_cloud_signing_support():
     project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
     assert "cryptography>=42.0" in project["optional-dependencies"]["desktop"]
