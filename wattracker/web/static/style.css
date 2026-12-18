@@ -1210,3 +1210,20 @@ body.ride-chart-fullscreen-open { overflow: hidden; }
     .ride-chart-actions { width: 100%; min-width: 0; }
     .ride-chart-actions button { flex: 1 1 0; min-width: 0; white-space: normal; line-height: 1.2; }
 }
+
+/* Keep the live region mounted and empty until navigation starts. */
+#navigation-status:not(:empty) {
+    position: fixed;
+    top: var(--sp-3);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1001;
+    pointer-events: none;
+    padding: var(--sp-2) var(--sp-4);
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--on-accent);
+    box-shadow: var(--shadow-1);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+}

@@ -2388,3 +2388,36 @@ def test_the_wizard_is_gone_once_the_install_has_an_account(
     assert page.url.endswith("/login"), page.url
     assert page.locator("input[name=password]").is_visible()
     assert "has not been set up yet" not in page.content()
+
+
+def test_navigation_feedback(page, live_server):
+    """Inspect the departing page while each request is still in flight."""
+    page.goto(f"{live_server.base}/activities")
+    feedback = page.locator("#navigation-status")
+    calendar = page.locator('nav a[href="/calendar"]')
+    calendar.evaluate("a => a.addEventListener('click', e => e.preventDefault(), {once:true})")
+    calendar.click()
+    assert not feedback.is_visible()
+
+    def record_on_departure():
+        page.evaluate("""() => window.addEventListener('pagehide', () => {
+            const status = document.querySelector('#navigation-status');
+            sessionStorage.feedback = status?.offsetWidth ? status.textContent : '';
+        }, {once:true})""")
+
+    record_on_departure()
+    calendar.click()
+    page.wait_for_url("**/calendar")
+    assert page.evaluate("sessionStorage.feedback") == "Loading…"
+    assert not feedback.is_visible()
+
+    # Browser validation blocks the empty form before any submit event.
+    add = page.get_by_role("button", name="Add OOTO")
+    add.click()
+    assert not feedback.is_visible()
+    page.locator(".ooto-form [name=start_date]").fill("2040-01-01")
+    record_on_departure()
+    with page.expect_navigation():
+        add.click()
+    assert page.evaluate("sessionStorage.feedback") == "Working…"
+    assert not feedback.is_visible()

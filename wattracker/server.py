@@ -15,7 +15,7 @@ import threading
 import time as _time
 import urllib.parse as _url
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from typing import List, Optional
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile, WebSocket
@@ -1365,20 +1365,6 @@ def _username(request: Request) -> Optional[str]:
 def _ctx(request: Request, **kw) -> dict:
     kw["request"] = request
     kw.setdefault("username", _username(request))
-    uid = _uid(request)
-    if uid is not None:
-        pending = []
-        for item in db.pending_ratings(uid):
-            if item["kind"] == "plan":
-                workout = db.get_plan_workout(uid, item["id"])
-                if not importer.plan_workout_completion_verified(uid, workout or {}):
-                    continue
-            pending.append(item)
-        kw.setdefault("pending_ratings", pending)
-        # What the rider's own ratings imply for a manually-set training FTP.
-        # Only the pages that already show the FTP render it (settings,
-        # profile); it lives here so both read the same one row.
-        kw.setdefault("ftp_suggestion", db.pending_ftp_suggestion(uid))
     return kw
 
 
@@ -2150,6 +2136,9 @@ def create_app() -> FastAPI:
             "dashboard.html",
             _ctx(
                 request,
+                pending_ratings=db.pending_ratings(
+                    uid, verify_plan=importer.plan_workout_completion_verified,
+                ),
                 state=state.to_dict(),
                 banner=banner,
                 onboarding_complete=complete,
@@ -2566,17 +2555,28 @@ def create_app() -> FastAPI:
         prefill = saved or (candidates[0]["path"] if candidates else "")
         activities = db.list_activities(uid)
         merged = db.primaries_with_duplicates(uid)
+        # First link wins (plan before standalone, then lowest id). An
+        # unverified plan still blocks dropping the ride but cannot own its RPE.
+        by_id = {a["id"]: a for a in activities}
         for a in activities:
-            # A verified completed workout owns the effort rating; an unlinked
-            # activity keeps its own subjective rating. Match the detail API's
-            # verified-link semantics so the list never presents stale activity
-            # feedback for a workout-backed ride.
-            link = db.linked_workout_for_activity(uid, a["id"])
-            a["linked_workout"] = link
-            if link:
-                target = importer.resolve_rpe_target(uid, a["id"])
-                if target and target.tunes_ftp:
-                    a["rpe"] = target.current
+            a["linked_workout"] = None
+        with closing(db.connect(read_only=True)) as conn:
+            for workout in db.completed_workouts_for_ratings(conn, uid, pending_only=False):
+                ride = by_id.get(workout["completed_activity_id"])
+                if ride is None or ride["linked_workout"] is not None:
+                    continue
+                ride["linked_workout"] = {
+                    k: workout[k] for k in ("kind", "id", "name", "rpe")
+                }
+                # When either owner would display the same rating, avoid
+                # decompressing and comparing the ride's power stream.
+                if ride["rpe"] == workout["rpe"]:
+                    continue
+                if workout["kind"] != "plan" or importer.plan_workout_completion_verified(
+                    uid, workout, conn=conn,
+                ):
+                    ride["rpe"] = workout["rpe"]
+        for a in activities:
             a["duration_fmt"] = races.format_duration(a.get("duration_s"))
             a["has_duplicate"] = a["id"] in merged
         return _ctx(
@@ -2627,6 +2627,7 @@ def create_app() -> FastAPI:
             "profile.html",
             _ctx(
                 request,
+                ftp_suggestion=db.pending_ftp_suggestion(uid),
                 profile=zones.rider_profile(uid),
                 power_profile=power_profile.for_user(uid),
                 # What the rider's workout targets are actually built on, and
@@ -4309,6 +4310,9 @@ def create_app() -> FastAPI:
             "calendar.html",
             _ctx(
                 request,
+                pending_ratings=db.pending_ratings(
+                    uid, verify_plan=importer.plan_workout_completion_verified,
+                ),
                 year=y,
                 month=m,
                 month_name=data["month_name"],
@@ -4767,6 +4771,7 @@ def create_app() -> FastAPI:
         pairing_code = pairing["code"] if pairing is not None else None
         return _ctx(
             request,
+            ftp_suggestion=db.pending_ftp_suggestion(uid),
             settings=settings,
             # A rejected FTP is echoed back in the field so the rider can see and
             # correct what they typed, rather than the stored value silently

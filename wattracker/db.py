@@ -2037,21 +2037,16 @@ def update_activity_ftp_metrics(
         conn.close()
 
 
+# Keep large streams out of summary-only reads and SQLite's sort buffers.
+_ACTIVITY_SUMMARY_FIELDS = (
+    "id", "filename", "start_time", "duration_s", "distance_m", "avg_power",
+    "avg_hr", "np", "if_", "tss", "rpe", "duplicate_of",
+)
+_ACTIVITY_SUMMARY_COLUMNS = ", ".join(_ACTIVITY_SUMMARY_FIELDS)
+
+
 def _row_summary(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "filename": row["filename"],
-        "start_time": row["start_time"],
-        "duration_s": row["duration_s"],
-        "distance_m": row["distance_m"],
-        "avg_power": row["avg_power"],
-        "avg_hr": row["avg_hr"],
-        "np": row["np"],
-        "if_": row["if_"],
-        "tss": row["tss"],
-        "rpe": row["rpe"],
-        "duplicate_of": row["duplicate_of"],
-    }
+    return {field: row[field] for field in _ACTIVITY_SUMMARY_FIELDS}
 
 
 # A ride recorded twice (in-app and by Zwift) keeps both rows, but the
@@ -2099,7 +2094,8 @@ def list_activities(user_id: int, path: Optional[str] = None) -> List[dict]:
     conn = connect(path)
     try:
         rows = conn.execute(
-            f"SELECT * FROM activities WHERE user_id = ? AND {_NOT_DUPLICATE} "
+            f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities "
+            f"WHERE user_id = ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time DESC",
             (user_id,),
         ).fetchall()
@@ -2112,31 +2108,40 @@ def activities_for_month_unlinked(
     user_id: int, year: int, month: int, path: Optional[str] = None,
 ) -> List[dict]:
     """Effective activities in a month which are not completion evidence."""
-    prefix = f"{int(year):04d}-{int(month):02d}"
+    try:
+        first = _dt.date(int(year), int(month), 1)
+    except ValueError:
+        return []
+    prefix = first.isoformat()[:7]
+    # Allow the longest month (31 days) plus a day on either side for local
+    # midnight in every rider timezone. Python does the exact month check.
+    # Keep alternative ISO forms (compact and week dates) for Python to parse.
+    lower = _dt.date.fromordinal(max(1, first.toordinal() - 1))
+    upper = _dt.date.fromordinal(min(_dt.date.max.toordinal(), first.toordinal() + 31))
     conn = connect(path)
     try:
         settings = conn.execute(
             "SELECT timezone, history_start_date FROM user_settings WHERE user_id = ?",
             (user_id,),
         ).fetchone()
-        # Query candidates before local bucketing: a ride near midnight can
-        # belong to a different calendar month than its UTC date.
         rows = conn.execute(
-            "SELECT a.* FROM activities a "
+            f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities a "
             "WHERE a.user_id=? AND a.duplicate_of IS NULL "
             "AND a.start_time IS NOT NULL "
+            "AND (a.start_time NOT GLOB '????-[0-9][0-9]-*' "
+            "     OR substr(a.start_time, 1, 10) BETWEEN ? AND ?) "
             "AND NOT EXISTS (SELECT 1 FROM plan_workouts p "
             "                WHERE p.user_id=a.user_id AND p.completed_activity_id=a.id) "
             "AND NOT EXISTS (SELECT 1 FROM standalone_workouts s "
             "                WHERE s.user_id=a.user_id AND s.completed_activity_id=a.id) "
             "ORDER BY a.start_time ASC, a.id ASC",
-            (user_id,),
+            (user_id, lower.isoformat(), upper.isoformat()),
         ).fetchall()
-        visible = _visible_rows(conn, user_id, rows)
+        cutoff = settings["history_start_date"] if settings else None
         timezone = settings["timezone"] if settings else None
         return [
-            _row_summary(row) for row in visible
-            if (
+            _row_summary(row) for row in rows
+            if _activity_is_visible(row, cutoff, timezone) and (
                 (started := parse_naive(row["start_time"])) is not None
                 and to_user_timezone(started, timezone).date().isoformat()[:7]
                 == prefix
@@ -3741,19 +3746,42 @@ def standalone_workouts_in_range(
         conn.close()
 
 
-def pending_ratings(user_id: int, path: Optional[str] = None) -> List[dict]:
+def completed_workouts_for_ratings(
+    conn: sqlite3.Connection, user_id: int, *, pending_only: bool,
+) -> Iterator[dict]:
+    """Read links and plan verification inputs in bulk, plan first as in resolve_rpe_target."""
+    unrated = " AND rpe IS NULL" if pending_only else ""
+    for row in conn.execute(
+        "SELECT 'plan' AS kind, id, date AS scheduled_date, name, type, "
+        "completed_activity_id, rpe, date, completed_date, duration_s, "
+        "zwo_or_segments, export_ftp FROM plan_workouts "
+        f"WHERE user_id=? AND completed_activity_id IS NOT NULL{unrated} ORDER BY id",
+        (user_id,),
+    ):
+        yield dict(row)
+    for row in conn.execute(
+        "SELECT 'standalone' AS kind, id, scheduled_date, name, type, "
+        "completed_activity_id, rpe FROM standalone_workouts "
+        f"WHERE user_id=? AND completed_activity_id IS NOT NULL{unrated} ORDER BY id",
+        (user_id,),
+    ):
+        yield dict(row)
+
+
+def pending_ratings(
+    user_id: int, path: Optional[str] = None, *,
+    verify_plan: Optional[Callable] = None,
+) -> List[dict]:
     """Completed workouts that still require a perceived-effort rating."""
     conn = connect(path)
     try:
-        rows = conn.execute(
-            "SELECT 'plan' AS kind,id,date AS scheduled_date,name,type "
-            "FROM plan_workouts WHERE user_id=? AND completed_activity_id IS NOT NULL "
-            "AND rpe IS NULL UNION ALL "
-            "SELECT 'standalone',id,scheduled_date,name,type FROM standalone_workouts "
-            "WHERE user_id=? AND completed_activity_id IS NOT NULL AND rpe IS NULL "
-            "ORDER BY scheduled_date,id", (user_id, user_id),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        pending = []
+        for row in completed_workouts_for_ratings(conn, user_id, pending_only=True):
+            if row["kind"] == "plan" and verify_plan is not None:
+                if not verify_plan(user_id, row, conn=conn):
+                    continue
+            pending.append({k: row[k] for k in ("kind", "id", "scheduled_date", "name", "type")})
+        return sorted(pending, key=lambda item: (item["scheduled_date"], item["id"]))
     finally:
         conn.close()
 
@@ -4209,7 +4237,8 @@ def activities_on_date(
     conn = connect(path)
     try:
         rows = conn.execute(
-            f"SELECT * FROM activities WHERE user_id = ? AND {_NOT_DUPLICATE} "
+            f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities "
+            f"WHERE user_id = ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time ASC", (user_id,)
         ).fetchall()
         settings = get_user_settings(user_id, path)
@@ -4237,7 +4266,8 @@ def activities_between(
     conn = connect(path)
     try:
         rows = conn.execute(
-            f"SELECT * FROM activities WHERE user_id = ? AND {_NOT_DUPLICATE} "
+            f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities "
+            f"WHERE user_id = ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time ASC", (user_id,)
         ).fetchall()
         settings = get_user_settings(user_id, path)
