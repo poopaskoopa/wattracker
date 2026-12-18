@@ -23,6 +23,8 @@
     <script src="{{ static_url('chart-theme.js') }}"></script>
 </head>
 <body>
+    <div id="navigation-status" role="status"></div>
+    <script src="{{ static_url('navigation.js') }}" defer></script>
     <header>
         <h1><a href="/">wattracker</a></h1>
         {% if username %}
