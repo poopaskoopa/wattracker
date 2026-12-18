@@ -294,3 +294,122 @@ def test_webengine_helper_is_signed_before_its_framework():
     assert '--entitlements "$here/webengine-entitlements.plist" "$nested"' in script
     entitlements = plistlib.loads(Path("packaging/webengine-entitlements.plist").read_bytes())
     assert entitlements == {"com.apple.security.cs.allow-jit": True}
+
+
+# --- sign-macos.sh run against fake codesign/security/xcrun --------------------
+#
+# Nothing here touches a real keychain or identity: the fakes shadow the real
+# tools on PATH and only log their argv.
+
+_DEV_ID_SHA = "A" * 40
+_APPLE_DEV_SHA = "B" * 40
+_DEV_ID_LINE = f'  1) {_DEV_ID_SHA} "Developer ID Application: Rider (TEAM000001)"'
+_APPLE_DEV_LINE = f'  2) {_APPLE_DEV_SHA} "Apple Development: Rider (TEAM000002)"'
+
+
+def _run_sign_script(tmp_path, identities, extra_env=None):
+    if not Path("/bin/bash").exists():
+        pytest.skip("needs /bin/bash")
+    fakes = tmp_path / "fakebin"
+    fakes.mkdir()
+    log = tmp_path / "calls.log"
+    (fakes / "codesign").write_text(
+        textwrap.dedent(
+            f"""\
+            #!/bin/bash
+            echo "codesign $*" >> "{log}"
+            if [ "$1" = "--display" ]; then
+                # The flags line comes first and a lot follows it: a reader that
+                # stops at the first match (grep -q) makes this writer take
+                # SIGPIPE, which is exactly the false failure being guarded.
+                echo "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1" >&2
+                for i in $(seq 1 20000); do echo "Authority=filler line $i" >&2; done
+            fi
+            exit 0
+            """
+        )
+    )
+    (fakes / "security").write_text(
+        textwrap.dedent(
+            f"""\
+            #!/bin/bash
+            echo "security $*" >> "{log}"
+            cat "{tmp_path / 'identities.txt'}"
+            """
+        )
+    )
+    (fakes / "xcrun").write_text(f'#!/bin/bash\necho "xcrun $*" >> "{log}"\n')
+    for tool in fakes.iterdir():
+        tool.chmod(0o755)
+    (tmp_path / "identities.txt").write_text(
+        "\n".join(identities + [f"     {len(identities)} valid identities found"]) + "\n"
+    )
+    app = tmp_path / "wattracker.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "MacOS" / "lib.dylib").write_text("")
+    env = {"PATH": f"{fakes}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    env.update(extra_env or {})
+    result = subprocess.run(
+        ["/bin/bash", "packaging/sign-macos.sh", str(app)],
+        env=env, text=True, capture_output=True, check=False, timeout=120,
+    )
+    calls = log.read_text() if log.exists() else ""
+    return result, calls
+
+
+def test_local_build_prefers_developer_id_and_signs_by_hash(tmp_path):
+    result, calls = _run_sign_script(tmp_path, [_APPLE_DEV_LINE, _DEV_ID_LINE])
+    assert result.returncode == 0, result.stderr
+    assert f"--sign {_DEV_ID_SHA}" in calls
+    assert f"--sign {_APPLE_DEV_SHA}" not in calls
+    assert "--sign -" not in calls
+    # The runtime assertion survived a large --display output (no SIGPIPE).
+    assert "hardened runtime was not applied" not in result.stderr
+
+
+def test_local_apple_development_identity_is_used_and_never_notarized(tmp_path):
+    result, calls = _run_sign_script(
+        tmp_path,
+        [_APPLE_DEV_LINE],
+        {"WATTRACKER_MACOS_NOTARY_PROFILE": "would-be-rejected"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"--sign {_APPLE_DEV_SHA} --options runtime" in calls
+    assert "xcrun" not in calls
+    assert "not notarized" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"CI": "true"},
+        {"WATTRACKER_MACOS_SIGNING_IDENTITY": "-"},
+    ],
+    ids=["ci", "explicit-adhoc"],
+)
+def test_ci_and_explicit_dash_stay_ad_hoc_despite_local_identities(tmp_path, env):
+    result, calls = _run_sign_script(tmp_path, [_DEV_ID_LINE, _APPLE_DEV_LINE], env)
+    assert result.returncode == 0, result.stderr
+    assert "--sign -" in calls
+    assert _DEV_ID_SHA not in calls and _APPLE_DEV_SHA not in calls
+    if "CI" in env:
+        assert "security" not in calls
+
+
+def test_no_local_identity_falls_back_to_ad_hoc(tmp_path):
+    result, calls = _run_sign_script(tmp_path, [])
+    assert result.returncode == 0, result.stderr
+    assert "--sign -" in calls
+    assert "Ad-hoc signed and verified" in result.stdout
+
+
+def test_hardened_runtime_check_is_not_a_pipe_into_grep_q():
+    script = Path("packaging/sign-macos.sh").read_text()
+    assert "| grep -q" not in script
+    assert 'display="$(codesign --display --verbose=2 "$target" 2>&1)"' in script
+
+
+def test_macos_preview_build_forces_ad_hoc():
+    workflow = Path(".github/workflows/windows.yml").read_text()
+    job = workflow.split("  macos-preview:", 1)[1].split("\n  publish-preview:", 1)[0]
+    assert 'WATTRACKER_MACOS_SIGNING_IDENTITY: "-"' in job

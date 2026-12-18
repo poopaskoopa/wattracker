@@ -63,10 +63,22 @@ Minimizing the window keeps the server and sync running.
 ## Signing
 
 `packaging/sign-macos.sh <path>` accepts the frozen `wattracker.app` or the
-generated DMG. It has two signing paths, selected by
+generated DMG. Its signing path is selected by
 `WATTRACKER_MACOS_SIGNING_IDENTITY`:
 
-**Ad-hoc (the default, and all this repository can produce today).**
+**Unset, local build: a stable local identity.** The script looks in the
+keychain (`security find-identity -v -p codesigning`) for a "Developer ID
+Application" identity, then an "Apple Development" one, and signs with it by
+SHA-1 through the identity path below. This exists because Keychain access
+grants for ad-hoc code are bound to its cdhash, which changes with every build:
+an ad-hoc app asks for the login password and "Always Allow" again after every
+rebuild. A certificate-backed signature keeps a stable designated requirement,
+so one "Always Allow" survives rebuilds. An auto-picked identity that is not
+Developer ID is never notarized. With no identity in the keychain it falls back
+to ad-hoc. Auto-pick is skipped whenever `CI` is set, so a runner never signs
+with an identity that happens to be in its keychain.
+
+**Ad-hoc (`WATTRACKER_MACOS_SIGNING_IDENTITY=-`, CI, or no local identity).**
 `codesign -s -` gives the app bundle (and, when the build script signs the
 finished image, the DMG) a valid signature bound to no identity. It is enough
 for macOS's exec-time signature validation and for running the app on the
@@ -76,7 +88,8 @@ and has to clear the quarantine attribute by hand
 (`xattr -d com.apple.quarantine`). Ad-hoc is a build-integrity measure, not a
 distribution measure.
 
-**Developer ID.** Set `WATTRACKER_MACOS_SIGNING_IDENTITY` to the identity name.
+**Developer ID.** Set `WATTRACKER_MACOS_SIGNING_IDENTITY` to the identity name
+or SHA-1.
 For the app, the script signs inside-out (every nested `.dylib`/`.so` first,
 the bundle last) with `--options runtime --timestamp` and
 `packaging/macos-entitlements.plist`, verifies with
