@@ -75,8 +75,9 @@ an ad-hoc app asks for the login password and "Always Allow" again after every
 rebuild. A certificate-backed signature keeps a stable designated requirement,
 so one "Always Allow" survives rebuilds. An auto-picked identity that is not
 Developer ID is never notarized. With no identity in the keychain it falls back
-to ad-hoc. Auto-pick is skipped whenever `CI` is set, so a runner never signs
-with an identity that happens to be in its keychain.
+to ad-hoc. Auto-pick is skipped whenever `CI` is set (even to an empty
+string), so a runner never signs with an identity that happens to be in its
+keychain.
 
 **Ad-hoc (`WATTRACKER_MACOS_SIGNING_IDENTITY=-`, CI, or no local identity).**
 `codesign -s -` gives the app bundle (and, when the build script signs the
@@ -86,7 +87,10 @@ machine that built it. It does **not** satisfy Gatekeeper: a user who downloads
 the DMG gets "wattracker is damaged and can't be opened" or a quarantine block,
 and has to clear the quarantine attribute by hand
 (`xattr -d com.apple.quarantine`). Ad-hoc is a build-integrity measure, not a
-distribution measure.
+distribution measure. For that reason the script refuses to sign ad-hoc while
+any `WATTRACKER_MACOS_NOTARY_*` credential is set (that is a release, and an
+ad-hoc signature cannot be notarized), and the signed release workflow rejects
+`-` as its identity outright.
 
 **Developer ID.** Set `WATTRACKER_MACOS_SIGNING_IDENTITY` to the identity name
 or SHA-1.

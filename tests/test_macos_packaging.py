@@ -396,6 +396,85 @@ def test_ci_and_explicit_dash_stay_ad_hoc_despite_local_identities(tmp_path, env
         assert "security" not in calls
 
 
+def test_empty_ci_variable_still_disables_local_identity_auto_pick(tmp_path):
+    # CI set but empty is still CI. `${CI:-}` read it as unset and let a runner
+    # sign with whatever identity its keychain held.
+    result, calls = _run_sign_script(tmp_path, [_DEV_ID_LINE, _APPLE_DEV_LINE], {"CI": ""})
+    assert result.returncode == 0, result.stderr
+    assert "--sign -" in calls
+    assert "security" not in calls
+    assert _DEV_ID_SHA not in calls and _APPLE_DEV_SHA not in calls
+
+
+_NOTARY_ENVS = [
+    {"WATTRACKER_MACOS_NOTARY_PROFILE": "release-profile"},
+    {"WATTRACKER_MACOS_NOTARY_KEY_PATH": "/nonexistent/notary.p8"},
+    {"WATTRACKER_MACOS_NOTARY_KEY_ID": "KEYID00001"},
+    {"WATTRACKER_MACOS_NOTARY_ISSUER": "00000000-0000-0000-0000-000000000000"},
+]
+
+
+@pytest.mark.parametrize("notary", _NOTARY_ENVS, ids=lambda env: next(iter(env)))
+@pytest.mark.parametrize(
+    "identity_env",
+    [{"WATTRACKER_MACOS_SIGNING_IDENTITY": "-"}, {"CI": "true"}],
+    ids=["explicit-adhoc", "ci-no-identity"],
+)
+def test_ad_hoc_is_refused_when_notary_credentials_are_set(tmp_path, notary, identity_env):
+    # Notary credentials mean a release. `-` (or no identity at all) there
+    # would emit an un-notarizable ad-hoc build under a signed artifact's name.
+    result, calls = _run_sign_script(
+        tmp_path, [_DEV_ID_LINE], {**identity_env, **notary}
+    )
+    assert result.returncode != 0
+    assert "refusing to sign ad-hoc while notary credentials are set" in result.stderr
+    assert "codesign" not in calls
+    assert "xcrun" not in calls
+
+
+def _release_sign_step(workflow: str) -> str:
+    step = workflow.split("      - name: Sign, notarize and staple the bundle\n", 1)[1]
+    step = step.split("\n      - ", 1)[0]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+@pytest.mark.parametrize(
+    ("identity", "accepted"),
+    [("-", False), ("Developer ID Application: Rider (TEAM000001)", True)],
+    ids=["adhoc-refused", "developer-id-accepted"],
+)
+def test_release_workflow_refuses_ad_hoc_identity(tmp_path, identity, accepted):
+    if not Path("/bin/bash").exists():
+        pytest.skip("needs /bin/bash")
+    # The step's own shell, run against a stub sign-macos.sh: nothing real is
+    # signed and no keychain is touched.
+    (tmp_path / "packaging").mkdir()
+    marker = tmp_path / "signed"
+    stub = tmp_path / "packaging" / "sign-macos.sh"
+    stub.write_text(f'#!/bin/bash\ntouch "{marker}"\n')
+    stub.chmod(0o755)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "WATTRACKER_MACOS_SIGNING_IDENTITY": identity,
+        "WATTRACKER_MACOS_NOTARY_KEY_B64": "ZmFrZQ==",
+        "WATTRACKER_MACOS_NOTARY_KEY_ID": "KEYID00001",
+        "WATTRACKER_MACOS_NOTARY_ISSUER": "00000000-0000-0000-0000-000000000000",
+    }
+    result = subprocess.run(
+        ["/bin/bash", "-c", _release_sign_step(WORKFLOW.read_text())],
+        cwd=tmp_path, env=env, text=True, capture_output=True, check=False, timeout=120,
+    )
+    if accepted:
+        assert result.returncode == 0, result.stderr
+        assert marker.exists()
+    else:
+        assert result.returncode != 0
+        assert "a signed release needs a Developer ID identity" in result.stderr
+        assert not marker.exists()
+
+
 def test_no_local_identity_falls_back_to_ad_hoc(tmp_path):
     result, calls = _run_sign_script(tmp_path, [])
     assert result.returncode == 0, result.stderr

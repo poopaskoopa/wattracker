@@ -13,15 +13,18 @@
 #              certificate-backed signature gives the app a stable designated
 #              requirement and the grant sticks. An auto-picked identity that is
 #              not Developer ID is never notarized (Apple would reject it).
-#              Auto-pick is off under CI (CI is set) so a runner never signs
-#              with whatever personal identity happens to be in its keychain.
+#              Auto-pick is off under CI (CI is set, even to an empty string)
+#              so a runner never signs with whatever personal identity happens
+#              to be in its keychain.
 #
 #   "-"    ->  force ad-hoc (`codesign -s -`). The bundle gets a valid,
 #              verifiable signature bound to nothing. It is enough for the app
 #              to run on the machine that built it and to keep the
 #              code-signature validation macOS does at exec time happy, but
 #              Gatekeeper will still quarantine it after a download, and the
-#              Keychain prompts again after every rebuild.
+#              Keychain prompts again after every rebuild. Refused whenever any
+#              WATTRACKER_MACOS_NOTARY_* credential is set: that is a release,
+#              and an ad-hoc signature can never be notarized.
 #
 #   set    ->  that identity: hardened runtime, secure timestamp, entitlements,
 #              then notarization + stapling when notary credentials are also
@@ -63,7 +66,9 @@ pick_local_identity() {
     done
 }
 
-if [ -z "$identity" ] && [ -z "${CI:-}" ]; then
+# CI+x, not CI:-, so a CI variable that is set but empty still counts as CI:
+# only a caller with no CI variable at all gets a keychain identity picked.
+if [ -z "$identity" ] && [ -z "${CI+x}" ]; then
     picked="$(pick_local_identity)"
     if [ -n "$picked" ]; then
         identity="${picked%% *}"
@@ -74,6 +79,21 @@ if [ -z "$identity" ] && [ -z "${CI:-}" ]; then
 fi
 if [ "$identity" = "-" ]; then
     identity=""
+fi
+# Notary credentials mean the caller wants a distributable, notarized artifact.
+# An ad-hoc signature can never be notarized, so refuse rather than emit one
+# under a release step's name: this is what stops `-` (or a missing identity)
+# from turning the release path into an ad-hoc build that still "succeeds".
+if [ -z "$identity" ] && {
+       [ -n "${WATTRACKER_MACOS_NOTARY_PROFILE:-}" ] ||
+       [ -n "${WATTRACKER_MACOS_NOTARY_KEY_PATH:-}" ] ||
+       [ -n "${WATTRACKER_MACOS_NOTARY_KEY_ID:-}" ] ||
+       [ -n "${WATTRACKER_MACOS_NOTARY_ISSUER:-}" ]; }; then
+    echo "refusing to sign ad-hoc while notary credentials are set: an ad-hoc" >&2
+    echo "signature cannot be notarized. Set WATTRACKER_MACOS_SIGNING_IDENTITY to a" >&2
+    echo "Developer ID identity, or unset the WATTRACKER_MACOS_NOTARY_* variables" >&2
+    echo "for a local ad-hoc build." >&2
+    exit 1
 fi
 
 sign_adhoc() {

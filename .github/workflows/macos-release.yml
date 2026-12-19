@@ -140,6 +140,12 @@ jobs:
             echo "Protected signing identity is required" >&2
             exit 1
           fi
+          # "-" means ad-hoc to sign-macos.sh; it would ship an un-notarized
+          # build under the signed artifact's name.
+          if [ "$WATTRACKER_MACOS_SIGNING_IDENTITY" = "-" ]; then
+            echo "WATTRACKER_MACOS_SIGNING_IDENTITY is '-' (ad-hoc); a signed release needs a Developer ID identity" >&2
+            exit 1
+          fi
           if [ -z "${WATTRACKER_MACOS_NOTARY_KEY_B64:-}" ]; then
             echo "Notary API key is required; an un-notarized release is not shippable" >&2
             exit 1
