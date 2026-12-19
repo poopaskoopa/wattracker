@@ -555,10 +555,17 @@ def test_ride_page_end_workout_button_reuses_the_stop_path(client, monkeypatch):
     r = client.get("/ride")
     assert r.status_code == 200
     assert 'id="endWorkoutBtn"' in r.text
-    assert 'class="button-secondary ride-chart-end"' in r.text
-    assert "End workout now" in r.text
-    # Real button, in the heading rather than the aria-hidden canvas overlays.
-    assert r.text.index('id="endWorkoutBtn"') < r.text.index('class="ride-chart-canvas"')
+    assert 'class="danger ride-end"' in r.text
+    assert "End ride" in r.text
+    # A real button in the footer controls, not in the aria-hidden canvas
+    # overlays - and still inside the panel that goes full screen, because
+    # full screen hides the rest of the page and the rider must still be
+    # able to end the ride from there.
+    panel = r.text.index('id="rideChartPanel"')
+    footer = r.text.index('<div class="ride-footer">')
+    assert panel < r.text.index('<canvas id="rideChart"') < footer
+    assert footer < r.text.index('id="endWorkoutBtn"')
+    assert r.text.index('id="endWorkoutBtn"') < r.text.index('<dialog id="endRideDialog"')
     assert '<div class="ride-chart-actions">' in r.text
     # Disabled until a ride is active, exactly like #stopBtn.
     assert 'document.getElementById("endWorkoutBtn").disabled = !active;' in r.text
@@ -623,8 +630,10 @@ def test_ride_chart_end_button_styles(client):
     r = client.get("/static/style.css")
     assert r.status_code == 200
     assert ".ride-chart-actions { display: flex;" in r.text
-    assert ".ride-chart-heading .ride-chart-end { border-color: var(--alert); color: var(--alert); }" in r.text
-    assert ".ride-chart-heading .ride-chart-end:disabled" in r.text
+    # End ride is a destructive pill on the danger fill (button.danger).
+    assert "button.danger { background: var(--danger-fill);" in r.text
+    assert ".ride-end { border-radius: var(--r-pill);" in r.text
+    assert ".ride-end:disabled" in r.text
 
 
 def test_ride_chart_styles_support_live_metrics_and_fullscreen(client):
