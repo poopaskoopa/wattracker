@@ -126,8 +126,14 @@ jobs:
 
       # An App Store Connect API key, not an app-specific password: notarytool
       # would take the password only on its argv, and argv is readable by every
-      # process on the runner for the whole `--wait`. The .p8 is written 0600
-      # and removed in the same step.
+      # process on the runner for the whole `--wait`.
+      #
+      # Both signing steps below go through sign-macos-release.sh with the same
+      # environment. It refuses a missing or ad-hoc identity and missing notary
+      # credentials, writes the .p8 under a fresh 0700 directory that it removes
+      # on exit, and after signing asserts a Developer ID signature and a
+      # stapled ticket. The DMG step once ran without this environment and
+      # shipped an ad-hoc, un-notarized image under the signed name (#532).
       - name: Sign, notarize and staple the bundle
         env:
           WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
@@ -136,19 +142,7 @@ jobs:
           WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          if [ -z "${WATTRACKER_MACOS_SIGNING_IDENTITY:-}" ]; then
-            echo "Protected signing identity is required" >&2
-            exit 1
-          fi
-          if [ -z "${WATTRACKER_MACOS_NOTARY_KEY_B64:-}" ]; then
-            echo "Notary API key is required; an un-notarized release is not shippable" >&2
-            exit 1
-          fi
-          key="$RUNNER_TEMP/notary.p8"
-          (umask 077; printf '%s' "$WATTRACKER_MACOS_NOTARY_KEY_B64" | base64 --decode > "$key")
-          export WATTRACKER_MACOS_NOTARY_KEY_PATH="$key"
-          trap 'rm -f "$key"' EXIT
-          packaging/sign-macos.sh dist/wattracker.app
+          packaging/sign-macos-release.sh dist/wattracker.app
 
       # After signing, so the artifact exercised here is byte-identical to the
       # one that ships.
@@ -156,6 +150,11 @@ jobs:
         run: python3 packaging/smoke_frozen_macos.py dist/wattracker.app
 
       - name: Package verified signed artifact and checksum
+        env:
+          WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
+          WATTRACKER_MACOS_NOTARY_KEY_B64: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_B64 }}
+          WATTRACKER_MACOS_NOTARY_KEY_ID: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_ID }}
+          WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
           name="wattracker-macos-$(uname -m)-signed"
@@ -164,7 +163,7 @@ jobs:
           ln -s /Applications staging/Applications
           hdiutil create -volname wattracker -srcfolder staging -ov -format UDZO \
             -quiet "release/$name.dmg"
-          packaging/sign-macos.sh "release/$name.dmg"
+          packaging/sign-macos-release.sh "release/$name.dmg"
           shasum -a 256 "release/$name.dmg" | \
             awk -v n="$name.dmg" '{print $1 "  " n}' > "release/$name.dmg.sha256"
 

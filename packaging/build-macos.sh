@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Clean checkout -> signed, smoke-tested wattracker.app + DMG.
 #
-#   packaging/build-macos.sh                 # build in a throwaway venv
+#   packaging/build-macos.sh                 # build in a throwaway venv; signs
+#                                            # with a local identity if present
+#   WATTRACKER_MACOS_SIGNING_IDENTITY=- packaging/build-macos.sh   # force ad-hoc
 #   WATTRACKER_BUILD_PYTHON=python3.12 packaging/build-macos.sh
 #   WATTRACKER_MACOS_SIGNING_IDENTITY="Developer ID Application: ..." \
 #       packaging/build-macos.sh             # Developer ID + notarization

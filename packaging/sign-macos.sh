@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
 # Sign and verify a frozen wattracker.app.
 #
-# Two paths, chosen by WATTRACKER_MACOS_SIGNING_IDENTITY:
+# The path is chosen by WATTRACKER_MACOS_SIGNING_IDENTITY:
 #
-#   unset  ->  ad-hoc (`codesign -s -`). The bundle gets a valid, verifiable
-#              signature bound to nothing. It is enough for the app to run on
-#              the machine that built it and to keep the code-signature
-#              validation macOS does at exec time happy, but Gatekeeper will
-#              still quarantine it after a download. This is what this
-#              repository can actually produce today.
+#   unset  ->  local build: auto-pick a stable codesigning identity from the
+#              keychain ("Developer ID Application" preferred, then "Apple
+#              Development") and sign with it, falling back to ad-hoc only when
+#              none exists. Why: macOS Keychain ACLs for ad-hoc code are bound
+#              to the binary's cdhash, which changes on every rebuild, so every
+#              new build of an ad-hoc app re-prompts for the login password
+#              ("Always Allow") when it reads its stored credentials. A
+#              certificate-backed signature gives the app a stable designated
+#              requirement and the grant sticks. An auto-picked identity that is
+#              not Developer ID is never notarized (Apple would reject it).
+#              Auto-pick is off under CI (CI is set, even to an empty string)
+#              so a runner never signs with whatever personal identity happens
+#              to be in its keychain.
 #
-#   set    ->  Developer ID: hardened runtime, secure timestamp, entitlements,
+#   "-"    ->  force ad-hoc (`codesign -s -`). The bundle gets a valid,
+#              verifiable signature bound to nothing. It is enough for the app
+#              to run on the machine that built it and to keep the
+#              code-signature validation macOS does at exec time happy, but
+#              Gatekeeper will still quarantine it after a download, and the
+#              Keychain prompts again after every rebuild. Refused whenever any
+#              WATTRACKER_MACOS_NOTARY_* credential is set: that is a release,
+#              and an ad-hoc signature can never be notarized.
+#
+#   set    ->  that identity: hardened runtime, secure timestamp, entitlements,
 #              then notarization + stapling when notary credentials are also
 #              present. This is the distributable path, and it fails closed:
 #              anything set but broken aborts rather than degrading to ad-hoc,
@@ -28,6 +44,68 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 entitlements="$here/macos-entitlements.plist"
 identity="${WATTRACKER_MACOS_SIGNING_IDENTITY:-}"
+# Set when the identity came from the keychain rather than from the caller;
+# only then may notarization be skipped for a non-Developer-ID certificate.
+auto_picked_name=""
+
+# Print '<sha1> <name>' for the best local codesigning identity, or nothing.
+# The SHA-1 is what gets passed to codesign: two certificates with the same
+# common name (an expired one left beside its renewal is common) make a
+# name-based --sign ambiguous and fail.
+pick_local_identity() {
+    local listing prefix line
+    listing="$(security find-identity -v -p codesigning 2>/dev/null)" || return 0
+    for prefix in "Developer ID Application:" "Apple Development:"; do
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+\"(.*)\"$ ]] &&
+               [[ "${BASH_REMATCH[2]}" == "$prefix"* ]]; then
+                echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+                return 0
+            fi
+        done <<<"$listing"
+    done
+}
+
+# CI+x, not CI:-, so a CI variable that is set but empty still counts as CI:
+# only a caller with no CI variable at all gets a keychain identity picked.
+if [ -z "$identity" ] && [ -z "${CI+x}" ]; then
+    picked="$(pick_local_identity)"
+    if [ -n "$picked" ]; then
+        identity="${picked%% *}"
+        auto_picked_name="${picked#* }"
+        echo "Using local signing identity: $auto_picked_name ($identity)"
+        echo "      (set WATTRACKER_MACOS_SIGNING_IDENTITY=- to force ad-hoc)"
+    fi
+fi
+if [ "$identity" = "-" ]; then
+    identity=""
+fi
+
+# Print the name of every non-empty WATTRACKER_MACOS_NOTARY_* variable. The
+# list is the prefix, not a hand-kept enumeration: one once omitted
+# WATTRACKER_MACOS_NOTARY_KEY_B64, so that credential alone still let an ad-hoc
+# build through. ${!prefix@} is plain bash (3.2 included) and expands to
+# nothing when no such variable exists, which `set -u` accepts.
+notary_vars_set() {
+    local name
+    for name in ${!WATTRACKER_MACOS_NOTARY_@}; do
+        if [ -n "${!name}" ]; then
+            echo "$name"
+        fi
+    done
+}
+
+# Notary credentials mean the caller wants a distributable, notarized artifact.
+# An ad-hoc signature can never be notarized, so refuse rather than emit one
+# under a release step's name: this is what stops `-` (or a missing identity)
+# from turning the release path into an ad-hoc build that still "succeeds".
+if [ -z "$identity" ] && [ -n "$(notary_vars_set)" ]; then
+    echo "refusing to sign ad-hoc while notary credentials are set: an ad-hoc" >&2
+    echo "signature cannot be notarized. Set WATTRACKER_MACOS_SIGNING_IDENTITY to a" >&2
+    echo "Developer ID identity, or unset the WATTRACKER_MACOS_NOTARY_* variables" >&2
+    echo "for a local ad-hoc build." >&2
+    exit 1
+fi
 
 sign_adhoc() {
     # --deep is deprecated for signing, but a PyInstaller bundle is a tree of
@@ -50,7 +128,7 @@ sign_developer_id() {
     if [[ "$target" == *.dmg ]]; then
         codesign --force --sign "$identity" --timestamp "$target"
         codesign --verify --verbose=2 "$target"
-        echo "Developer ID signed and verified: $target"
+        echo "Signed ($identity) and verified: $target"
         notarize "$target"
         return
     fi
@@ -78,11 +156,16 @@ sign_developer_id() {
     codesign --verify --deep --strict --verbose=2 "$target"
     # A hardened-runtime flag that silently failed to apply is the classic way a
     # notarization submission gets rejected hours later; assert it now.
-    if ! codesign --display --verbose=2 "$target" 2>&1 | grep -q "flags=.*runtime"; then
+    # Captured first, never piped into `grep -q`: grep exits at the first
+    # match, codesign then dies of SIGPIPE, and under pipefail the pipeline
+    # reports failure for a bundle that really does have flags=0x10000(runtime).
+    local display
+    display="$(codesign --display --verbose=2 "$target" 2>&1)"
+    if [[ ! "$display" =~ flags=[^[:space:]]*runtime ]]; then
         echo "hardened runtime was not applied to $target" >&2
         exit 1
     fi
-    echo "Developer ID signed and verified: $target"
+    echo "Signed ($identity) and verified: $target"
     notarize "$target"
 }
 
@@ -97,6 +180,11 @@ sign_developer_id() {
 notarize() {
     local target="$1"
     local -a creds=()
+    if [ -n "$auto_picked_name" ] && [[ "$auto_picked_name" != "Developer ID Application:"* ]]; then
+        echo "NOTE: $target is signed with a local development identity and is not notarized;" >&2
+        echo "      it runs on this Mac only." >&2
+        return 0
+    fi
     if [ -n "${WATTRACKER_MACOS_NOTARY_PROFILE:-}" ]; then
         # Created out of band by `xcrun notarytool store-credentials`, which
         # prompts for the password on a tty. Preferred for local releases.
@@ -115,6 +203,13 @@ notarize() {
         creds=(--key "$WATTRACKER_MACOS_NOTARY_KEY_PATH"
                --key-id "$WATTRACKER_MACOS_NOTARY_KEY_ID"
                --issuer "$WATTRACKER_MACOS_NOTARY_ISSUER")
+    elif [ -n "$(notary_vars_set)" ]; then
+        # Some notary variable is set but neither complete form is: the caller
+        # asked for notarization and would silently get none. Fail closed.
+        echo "incomplete notary credentials (set: $(notary_vars_set | tr '\n' ' ')):" >&2
+        echo "set WATTRACKER_MACOS_NOTARY_PROFILE, or all of WATTRACKER_MACOS_NOTARY_KEY_PATH," >&2
+        echo "WATTRACKER_MACOS_NOTARY_KEY_ID and WATTRACKER_MACOS_NOTARY_ISSUER." >&2
+        exit 1
     else
         echo "NOTE: no notary credentials set; $target is signed but NOT notarized." >&2
         echo "      Gatekeeper will still refuse it on another Mac." >&2
@@ -124,7 +219,10 @@ notarize() {
         xcrun notarytool submit "$target" "${creds[@]}" --wait
         xcrun stapler staple "$target"
         xcrun stapler validate "$target"
-        spctl --assess --type open --verbose=2 "$target"
+        # A disk image is assessed by its own signature: without
+        # --context context:primary-signature spctl rejects every DMG,
+        # notarized or not, with "Insufficient Context".
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$target"
         echo "Notarized and stapled: $target"
         return
     fi
