@@ -152,7 +152,8 @@ function renderLegend(containerId, unitsFactory) {
             : ' <span class="legend-value num">' + (Math.round(latest * 10) / 10) + "</span>";
         item.innerHTML =
             '<span class="legend-swatch" style="background:' +
-            cssVar(unit.token, "#999") + '"></span>' + unit.label + valueHtml;
+            cssVar(unit.token, "#999") + '"></span><span class="legend-label">' +
+            unit.label + "</span>" + valueHtml;
         const activate = (additive) => {
             applyLegendUnits(units, unit, additive);
             renderLegend(containerId, unitsFactory);
@@ -298,12 +299,19 @@ function buildMainChart(load, ftpSeries) {
         data: {
             labels,
             datasets: [
+                // CTL is the headline (fitness), so it carries the weight and
+                // the soft fill; ATL and TSB are read against it. All three
+                // are exponentially weighted averages - continuous by
+                // construction - so monotone smoothing invents nothing.
                 { label: "CTL", data: alignedFrom(labels, load, "ctl"),
-                  borderColor: cssVar("--s-1"), spanGaps: true },
+                  ...primaryLine("--s-1", { fillAlpha: 0.18, fill: "origin" }),
+                  cubicInterpolationMode: "monotone", spanGaps: true },
                 { label: "ATL", data: alignedFrom(labels, load, "atl"),
-                  borderColor: cssVar("--s-2"), spanGaps: true },
+                  borderColor: cssVar("--s-2"), borderWidth: 1.75,
+                  cubicInterpolationMode: "monotone", spanGaps: true },
                 { label: "TSB", data: alignedFrom(labels, load, "tsb"),
-                  borderColor: cssVar("--s-3"), spanGaps: true },
+                  borderColor: cssVar("--s-3"), borderWidth: 1.75,
+                  cubicInterpolationMode: "monotone", spanGaps: true },
             ],
         },
         options: {
@@ -331,11 +339,12 @@ function buildMainChart(load, ftpSeries) {
             labels,
             datasets: [
                 { label: "Training FTP (est)", data: interpolatedFrom(labels, est, "ftp"),
-                  borderColor: ftpColor, spanGaps: true, borderDash: [4, 3] },
+                  borderColor: ftpColor, spanGaps: true, borderDash: [4, 4] },
                 { label: "Training FTP (recorded)",
                   data: alignedFrom(labels, recorded, "ftp_watts"),
                   borderColor: ftpColor, backgroundColor: ftpColor,
-                  showLine: false, pointRadius: 4, pointHitRadius: 8, spanGaps: true },
+                  pointBorderColor: cssVar("--panel"), pointBorderWidth: 2,
+                  showLine: false, pointRadius: 4.5, pointHitRadius: 8, spanGaps: true },
             ],
         },
         options: {
@@ -502,10 +511,18 @@ async function renderCurveChart() {
             type: "scatter",
             data: {
                 datasets: [
-                    ...series.map((s) => ({ label: s.label, data: s.points,
-                      borderColor: cssVar(s.token), backgroundColor: cssVar(s.token),
+                    // The 90-day curve is the one the chart is opened for, so
+                    // it is the primary line (heavier, soft fill); the others
+                    // are references drawn lighter over it.
+                    ...series.map((s, i) => ({ label: s.label, data: s.points,
+                      ...(i === 0
+                          ? primaryLine(s.token, { fillAlpha: 0.12 })
+                          : { borderColor: cssVar(s.token), backgroundColor: cssVar(s.token),
+                              borderWidth: 1.75 }),
+                      cubicInterpolationMode: "monotone",
                       showLine: true, pointRadius: 0, pointHitRadius: 8 })),
                     { label: "CP/W' model", data: model, borderColor: cssVar("--s-1"),
+                      borderWidth: 1.5, borderDash: [5, 4],
                       showLine: true, pointRadius: 0, pointHitRadius: 8 },
                 ],
             },
@@ -567,11 +584,11 @@ function renderDashboard(ftp) {
 // All available streams share one timeline and canvas. Each measured series
 // still has its own y axis, so crossings do not imply equal values or units.
 const DETAIL_SERIES = [
-    { key: "power", label: "Power (W)", token: "--s-2",
+    { key: "power", label: "Power (W)", token: "--s-power",
       axisId: "yPower", axis: "Power (W)", position: "left" },
     { key: "heartrate", label: "Heart rate (bpm)", token: "--s-hr",
       axisId: "yHr", axis: "HR (bpm)", position: "right" },
-    { key: "cadence", label: "Cadence (rpm)", token: "--s-3",
+    { key: "cadence", label: "Cadence (rpm)", token: "--s-cadence",
       axisId: "yCadence", axis: "Cadence (rpm)", position: "right", offset: true },
 ];
 const DETAIL_X_TICKS = 10;
@@ -791,8 +808,8 @@ async function renderActivityDetail(activityId) {
     if (have.altitude) {
         datasets.push({
             label: "Elevation (m)", data: data.altitude,
-            borderColor: tokenAlpha("--s-context", 0.5),
-            backgroundColor: tokenAlpha("--s-context", 0.18),
+            borderColor: tokenAlpha("--s-context", 0.35),
+            backgroundColor: tokenAlpha("--s-context", 0.12),
             yAxisID: "yAlt", fill: "start", pointRadius: 0, borderWidth: 1,
             order: 10, spanGaps: true,
         });
@@ -802,16 +819,25 @@ async function renderActivityDetail(activityId) {
         };
     }
     present.forEach((spec) => {
+        // Power is the primary trace (heavier, soft fill); heart rate and
+        // cadence are read against it. Each axis's ticks take its series'
+        // colour, so three scales on one plot still say which is which.
+        const primary = spec.key === "power";
         datasets.push({
-            label: spec.label, data: data[spec.key], borderColor: cssVar(spec.token),
-            yAxisID: spec.axisId, pointRadius: 0, borderWidth: 1.5,
-            spanGaps: true, order: 1,
+            label: spec.label, data: data[spec.key],
+            ...(primary
+                ? primaryLine(spec.token, { fillAlpha: 0.14 })
+                : { borderColor: cssVar(spec.token), borderWidth: 1.5 }),
+            ...(primary ? { borderWidth: 1.75 } : {}),
+            yAxisID: spec.axisId, pointRadius: 0,
+            spanGaps: true, order: primary ? 2 : 1,
         });
         scales[spec.axisId] = {
             position: spec.position,
             offset: !!spec.offset,
             beginAtZero: true,
-            title: { display: true, text: spec.axis },
+            title: { display: true, text: spec.axis, color: cssVar(spec.token) },
+            ticks: { color: cssVar(spec.token), maxTicksLimit: 6 },
             grid: { drawOnChartArea: spec.key === "power" || !have.power },
         };
     });

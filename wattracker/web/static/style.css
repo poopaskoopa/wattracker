@@ -66,6 +66,18 @@
        power curve's last ride, --s-hr is the ride and activity streams. */
     --s-hr: #ff4d4d;  /* heart rate                              */
     --s-context: #8a94a0; /* elevation band, non-series context  */
+    /* Ride streams (live ride chart and activity detail). Power is the
+       series the rider reads against the prescription, so it is the
+       brightest ink on the plot; cadence is a light blue that separates from
+       heart-rate red under every common CVD simulation. */
+    --s-power: #f4f6fa;    /* measured power                        */
+    --s-cadence: #5cc8ff;  /* cadence                               */
+    /* Chart chrome. One hairline grid colour for every chart, and the two
+       greys of the prescribed-workout blocks: done (lifted) and still to
+       come (barely off the panel). The block being ridden uses --accent. */
+    --chart-grid: #222836;
+    --chart-block: #232834;
+    --chart-block-past: #3a4150;
     /* Gridlines must be visible on the dark panel but stay well behind the
        data; the axis line itself is the one rule the eye should find. */
     --grid: rgba(255, 255, 255, .07);
@@ -210,12 +222,22 @@ main a:hover { color: var(--accent); text-decoration: underline; }
 .range-controls .custom-range { display: inline-flex; align-items: center; gap: 0.3rem; }
 .range-controls .custom-range input { width: 70px; padding: 0.15rem 0.3rem; }
 
-.chart-legend { display: flex; gap: 1rem; flex-wrap: wrap; margin: 0.5rem 0; }
-.legend-item { cursor: pointer; user-select: none; font-size: 0.85rem;
-    display: inline-flex; align-items: center; gap: 0.35rem; }
-.legend-item.off { opacity: 0.4; text-decoration: line-through; }
-.legend-swatch { width: 10px; height: 10px; border-radius: var(--r-pill); display: inline-block; }
-.legend-value { color: var(--accent); font-weight: 600; }
+/* Legend chips: a pill per series - short colour bar, label, latest value.
+   Off chips fade rather than strike through; the bar keeps its hue so the
+   key still reads while the series is hidden. */
+.chart-legend { display: flex; gap: 0.4rem; flex-wrap: wrap; margin: 0.6rem 0; }
+.legend-item { cursor: pointer; user-select: none; font-size: var(--fs-sm); font-weight: 600;
+    display: inline-flex; align-items: center; gap: 0.5rem; color: var(--text);
+    background: var(--surface-2); border-radius: var(--r-pill); padding: 0.3rem 0.75rem;
+    transition: background var(--dur) var(--ease), opacity var(--dur) var(--ease); }
+.legend-item:hover { background: var(--surface-3); }
+.legend-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.legend-item.off { opacity: 0.45; }
+.legend-item.off .legend-label { color: var(--muted); }
+.legend-swatch { width: 14px; height: 3px; border-radius: var(--r-pill); display: inline-block;
+    flex: none; }
+.legend-value { color: var(--text-bright); font-weight: 700; font-variant-numeric: tabular-nums; }
+.legend-value .legend-unit { color: var(--muted); font-weight: 600; margin-left: 0.15rem; }
 
 .alerts ul { list-style: none; padding: 0; }
 .alert {
@@ -854,7 +876,7 @@ button.danger.link-btn { background: none; border: none; color: var(--alert); }
 .profile-wrap[hidden] { display: none; }
 #wmTable[hidden], #wmError[hidden] { display: none; }
 .profile-svg { display: block; width: 100%; height: auto; }
-.profile-svg .pf-grid { stroke: var(--surface-border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.profile-svg .pf-grid { stroke: var(--chart-grid); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .profile-svg .pf-area { fill: var(--accent); fill-opacity: .18; stroke: none; }
 .profile-svg .pf-zone-1 { fill-opacity: .08; }
 .profile-svg .pf-zone-2 { fill-opacity: .13; }
@@ -1034,6 +1056,7 @@ button.danger.link-btn { background: none; border: none; color: var(--alert); }
    keeps the old height and a wide desktop stops before the chart eats the fold.
    The full-screen rule below overrides this with a viewport height. */
 .ride-chart-canvas { position: relative; height: clamp(260px, 28vw, 400px); min-height: 0; }
+.ride-chart-legend { margin: 0.25rem 0 0.5rem; }
 .ride-chart-block canvas { width: 100% !important; height: 100% !important; position: relative;
     z-index: 1; }
 .ride-chart-metrics { position: absolute; z-index: 2; top: 20%; left: 50%;
@@ -1045,8 +1068,8 @@ button.danger.link-btn { background: none; border: none; color: var(--alert); }
 .ride-chart-metrics strong { font-size: 28px; line-height: 1; font-variant-numeric: tabular-nums;
     color: inherit; }
 .ride-chart-metrics small { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; }
-.ride-chart-metrics .metric-power { color: var(--s-2); }
-.ride-chart-metrics .metric-cadence { color: var(--s-3); }
+.ride-chart-metrics .metric-power { color: var(--s-power); }
+.ride-chart-metrics .metric-cadence { color: var(--s-cadence); }
 .ride-chart-metrics .metric-heart-rate { color: var(--s-hr); }
 /* Countdown overlay: a small readable surface over the chart, rather than a
    full-width layer that competes with the traces. */
@@ -1111,14 +1134,14 @@ button.danger.link-btn { background: none; border: none; color: var(--alert); }
     letter-spacing: 0; }
 /* Each role borrows its metric's accent; the trainer takes the ERG green,
    since ERG is what the trainer link buys you. */
-.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-2);
-    --device-glow: color-mix(in srgb, var(--s-2) 70%, transparent); }
+.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-power);
+    --device-glow: color-mix(in srgb, var(--s-power) 70%, transparent); }
 .ride-chart-devices .device-chip[data-role="hr"] { --device-color: var(--s-hr);
     --device-glow: color-mix(in srgb, var(--s-hr) 70%, transparent); }
 .ride-chart-devices .device-chip[data-role="trainer"] { --device-color: var(--ok);
     --device-glow: color-mix(in srgb, var(--ok) 70%, transparent); }
-.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-3);
-    --device-glow: color-mix(in srgb, var(--s-3) 70%, transparent); }
+.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-cadence);
+    --device-glow: color-mix(in srgb, var(--s-cadence) 70%, transparent); }
 .ride-chart-devices .device-chip.device-lit { opacity: 1;
     border-color: var(--device-color); color: var(--device-color);
     box-shadow: 0 0 10px var(--device-glow); }
