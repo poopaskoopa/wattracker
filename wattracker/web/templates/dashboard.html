@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Dashboard &mdash; wattracker{% endblock %}
 {% block content %}
-<h2>Dashboard</h2>
+<div class="dash-head">
+    <h2>Dashboard</h2>
+    <a class="button dash-start" href="/ride">Start ride</a>
+</div>
 
 {% if not onboarding_complete %}
 {% include "_setup_wizard.html" %}
@@ -10,30 +13,11 @@
 {% set rating_next = '/' %}
 {% include "_pending_ratings.html" %}
 
-<section class="cards">
-    <div class="card" title="Training FTP — your inactivity-adjusted FTP estimate; it drives workout targets and training zones.">
-        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span></div>
-    <div class="card" title="Critical Power — the power you could theoretically hold indefinitely; the asymptote of your power–duration curve.">
-        <span class="label">CP</span><span class="value">{{ state.cp if state.cp is not none else '&mdash;'|safe }} W</span></div>
-    <div class="card" title="W-prime — your finite anaerobic work capacity (in joules) available above Critical Power before exhaustion.">
-        <span class="label">W'</span><span class="value">{{ state.wprime if state.wprime is not none else '&mdash;'|safe }} J</span></div>
-    <div class="card" title="Chronic Training Load — a 42-day exponentially-weighted average of training stress; your long-term 'fitness'.">
-        <span class="label">CTL (Fitness)</span><span class="value">{{ state.ctl }}</span></div>
-    <div class="card" title="Acute Training Load — a 7-day exponentially-weighted average of training stress; your recent 'fatigue'.">
-        <span class="label">ATL (Fatigue)</span><span class="value">{{ state.atl }}</span></div>
-    <div class="card" title="Training Stress Balance — CTL minus ATL; your 'form'. Positive means fresh, strongly negative means fatigued.">
-        <span class="label">TSB (Form)</span><span class="value">{{ state.tsb }}</span></div>
-    <div class="card" title="Readiness — a 0–100 score blending form, fatigue and decoupling; higher means more ready to train hard.">
-        <span class="label">Readiness</span><span class="value">{{ state.readiness }}/100</span></div>
-    <div class="card" title="Aerobic decoupling — the % drift of heart-rate-to-power from the first to second half of a long steady ride; lower is more aerobically durable.">
-        <span class="label">Decoupling</span><span class="value">{{ state.decoupling if state.decoupling is not none else '&mdash;'|safe }}%</span></div>
-    {% if body_weight %}
-    <div class="card" title="Body weight — the latest weigh-in known on or before today (your own log, a Zwift ride's recorded weight, a profile sync, or your profile setting). W/kg labels divide each record by the weight of that record's date.">
-        <span class="label">Body Weight</span><span class="value">{{ '%.1f'|format(body_weight.weight_kg) }} kg</span></div>
-    {% endif %}
-</section>
-
-<section class="status-banner status-{{ banner.level }}" role="status">
+{# Hero row: the status banner (its ok/warn/danger level is the inset bar,
+   the icon/headline colour and a faint level tint) beside the readiness
+   ring. Readiness lives only here, not again in the tiles below. #}
+<div class="dash-hero">
+<section class="status-banner status-{{ banner.level }} dash-banner" role="status">
     <span class="status-icon" aria-hidden="true">
         {% if banner.level == 'ok' %}
         <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor"
@@ -69,13 +53,55 @@
     </span>
 </section>
 
-<section class="chart-block">
+{# The ring's arc is readiness/100 of the circumference (r=52). The code has
+   no readiness bands, so the arc is the accent colour, not a level colour. #}
+{% set ring_circ = 326.73 %}
+{% set ring_dash = ((state.readiness|float) / 100 * ring_circ) %}
+<section class="card dash-readiness" title="Readiness — a 0–100 score blending form, fatigue and decoupling; higher means more ready to train hard.">
+    <span class="label">Readiness</span>
+    <div class="readiness-ring-wrap">
+        <svg id="readinessRing" class="readiness-ring" viewBox="0 0 120 120" role="img"
+             aria-label="Readiness {{ state.readiness }} out of 100">
+            <circle class="readiness-track" cx="60" cy="60" r="52"></circle>
+            <circle class="readiness-arc" cx="60" cy="60" r="52"
+                    stroke-dasharray="{{ '%.2f'|format(ring_dash) }} {{ ring_circ }}"
+                    transform="rotate(-90 60 60)"></circle>
+        </svg>
+        <span class="readiness-value" aria-hidden="true"><span class="value">{{ state.readiness }}</span><span class="unit">/100</span></span>
+    </div>
+</section>
+</div>
+
+<section class="cards dash-tiles">
+    <div class="card dash-tile-ftp" title="Training FTP — your inactivity-adjusted FTP estimate; it drives workout targets and training zones.">
+        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span></div>
+    <div class="card" title="Critical Power — the power you could theoretically hold indefinitely; the asymptote of your power–duration curve.">
+        <span class="label">CP</span><span class="value">{{ state.cp if state.cp is not none else '&mdash;'|safe }} W</span></div>
+    <div class="card" title="W-prime — your finite anaerobic work capacity (in joules) available above Critical Power before exhaustion.">
+        <span class="label">W'</span><span class="value">{{ state.wprime if state.wprime is not none else '&mdash;'|safe }} J</span></div>
+    <div class="card" title="Chronic Training Load — a 42-day exponentially-weighted average of training stress; your long-term 'fitness'.">
+        <span class="label">CTL (Fitness)</span><span class="value">{{ state.ctl }}</span></div>
+    <div class="card" title="Acute Training Load — a 7-day exponentially-weighted average of training stress; your recent 'fatigue'.">
+        <span class="label">ATL (Fatigue)</span><span class="value">{{ state.atl }}</span></div>
+    <div class="card" title="Training Stress Balance — CTL minus ATL; your 'form'. Positive means fresh, strongly negative means fatigued.">
+        <span class="label">TSB (Form)</span><span class="value">{{ state.tsb }}</span></div>
+    <div class="card" title="Aerobic decoupling — the % drift of heart-rate-to-power from the first to second half of a long steady ride; lower is more aerobically durable.">
+        <span class="label">Decoupling</span><span class="value">{{ state.decoupling if state.decoupling is not none else '&mdash;'|safe }}%</span></div>
+    {% if body_weight %}
+    <div class="card" title="Body weight — the latest weigh-in known on or before today (your own log, a Zwift ride's recorded weight, a profile sync, or your profile setting). W/kg labels divide each record by the weight of that record's date.">
+        <span class="label">Body Weight</span><span class="value">{{ '%.1f'|format(body_weight.weight_kg) }} kg</span></div>
+    {% endif %}
+</section>
+
+<section class="chart-block dash-chart">
     <div class="chart-head">
         <h3>Fitness / Fatigue / Form &amp; Training FTP</h3>
-        <div class="range-controls">
-            <button type="button" class="range-btn active" data-months="1">1 month</button>
-            <button type="button" class="range-btn" data-months="12">1 year</button>
-            <button type="button" class="range-btn" data-months="0">All</button>
+        <div class="range-controls dash-range">
+            <div class="range-seg" role="group" aria-label="Chart range">
+                <button type="button" class="range-btn active" data-months="1">1 month</button>
+                <button type="button" class="range-btn" data-months="12">1 year</button>
+                <button type="button" class="range-btn" data-months="0">All</button>
+            </div>
             <label class="custom-range">Custom
                 <input type="number" id="customMonths" min="1" max="120" step="1"
                        placeholder="months">
@@ -95,7 +121,7 @@
     <p class="hint">Tip: drag horizontally across the chart to zoom into a date range. Click a legend item to isolate it; Ctrl/Cmd-click to toggle it.</p>
 </section>
 
-<section class="chart-block">
+<section class="chart-block dash-chart">
     <div class="chart-head">
         <h3>Power&ndash;Duration Curve</h3>
     </div>

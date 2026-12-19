@@ -521,6 +521,55 @@ def test_dashboard_charts_render_without_console_errors(page, live_server,
     _assert_clean(console_errors, "dashboard")
 
 
+def test_dashboard_hero_shows_readiness_once_as_a_ring_beside_the_banner(
+        page, live_server, console_errors):
+    """Readiness moved out of the tiles into the hero ring, so the ring must
+    carry the real score - in its accessible name and in the arc length - and
+    the tiles must not repeat it. The banner keeps its level class, and the
+    charts below still paint."""
+    want = httpx.get(
+        f"{live_server.base}/api/state",
+        cookies={"wattracker_session": live_server.session_cookie},
+    ).json()["readiness"]
+    page.goto(f"{live_server.base}/")
+    _wait_for_charts(page, "mainChart", "curveChart")
+
+    ring = page.evaluate("""() => {
+        const svg = document.querySelector('.dash-hero #readinessRing');
+        if (!svg) return null;
+        const arc = svg.querySelector('.readiness-arc');
+        const r = Number(arc.getAttribute('r'));
+        const dash = (arc.getAttribute('stroke-dasharray') || '').split(/[ ,]+/).map(Number);
+        const box = svg.getBoundingClientRect();
+        return {role: svg.getAttribute('role'), label: svg.getAttribute('aria-label'),
+                dash: dash, circ: 2 * Math.PI * r, w: box.width,
+                text: document.querySelector('.dash-readiness .readiness-value').innerText};
+    }""")
+    assert ring, "no readiness ring in the dashboard hero"
+    assert ring["role"] == "img"
+    assert ring["label"] == f"Readiness {want} out of 100", ring
+    assert ring["dash"][0] == pytest.approx(want / 100 * ring["circ"], abs=0.05), ring
+    assert ring["dash"][1] == pytest.approx(ring["circ"], abs=0.05), ring
+    assert ring["w"] > 60, ring
+    assert ring["text"].replace("\n", "") == f"{want}/100", ring
+
+    tile_labels = page.locator(".dash-tiles .card .label").all_inner_texts()
+    assert "Training FTP" in tile_labels and "TSB (Form)" in tile_labels
+    assert not any("Readiness" in t for t in tile_labels), tile_labels
+    assert page.locator("text=/100").count() == 1
+
+    level = page.evaluate("""() => {
+        const b = document.querySelector('.dash-hero .status-banner');
+        return b ? [...b.classList].filter((c) => /^status-(ok|warn|danger)$/.test(c)) : [];
+    }""")
+    assert len(level) == 1, level
+
+    for canvas_id in ("mainChart", "curveChart"):
+        state = _canvas_is_painted(page, canvas_id)
+        assert state["ok"], f"#{canvas_id} did not render: {state}"
+    _assert_clean(console_errors, "dashboard hero")
+
+
 def test_dashboard_curve_series_toggle_independently(page, live_server,
                                                      console_errors):
     page.goto(f"{live_server.base}/")
