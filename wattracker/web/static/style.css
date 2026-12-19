@@ -1,34 +1,56 @@
+/* Manrope, vendored (OFL 1.1, see vendor/fonts/OFL.txt) so the desktop app
+   renders the same type offline. One variable file covers weights 200-800.
+   The latin subset only: unicode-range hands every other code point (CJK,
+   arrows, the sort triangles) straight to the system fallback stack. */
+@font-face {
+    font-family: "Manrope";
+    font-style: normal;
+    font-weight: 200 800;
+    font-display: swap;
+    src: url("vendor/fonts/manrope-latin-variable.woff2") format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+        U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191,
+        U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 /* Design tokens. Every value the rest of the file (and chart-theme.js) is
    allowed to use lives here; a literal anywhere else is a bug waiting to
-   drift. Names are the shared contract - see docs/ui-refresh.md Part 2. */
+   drift. Names are the shared contract - see docs/ui-refresh.md Part 2.
+   "Soft glass" refresh: surfaces are separated by fill, not outline, so the
+   border token is a hairline used sparingly (table rules, dividers). */
 :root {
     /* ---- surfaces ---- */
-    --bg: #0f1419;
-    --panel: #1a2028;
+    --bg: #0b0d12;
+    --panel: #151922;
     /* Raised one step off --panel: table zebra, hovered rows, chips. */
-    --surface-2: #212934;
+    --surface-2: #1e2330;
+    /* Raised two steps: secondary buttons, the active nav pill. */
+    --surface-3: #262c38;
     /* Recessed below --panel: inputs, <pre>, progress tracks, chart chips. */
-    --surface-inset: #10161d;
-    /* The panel edge. Panels sit on a --bg only ~7% darker than themselves,
-       so without this border they have no readable edge at all. */
-    --surface-border: #2a333d;
-    /* Two-part elevation: a tight contact shadow plus a soft ambient one. */
-    --shadow-1: 0 1px 2px rgba(0, 0, 0, .35), 0 2px 8px rgba(0, 0, 0, .22);
+    --surface-inset: #0f1218;
+    /* Hairline. Cards no longer carry it - their fill is the edge. */
+    --surface-border: #222836;
+    /* Soft ambient elevation; no hard contact line. */
+    --shadow-1: 0 1px 0 rgba(255, 255, 255, .03) inset, 0 8px 24px rgba(0, 0, 0, .28);
 
     /* ---- ink ---- */
-    --text: #e6e6e6;
+    /* #eef1f6 on --panel 15.5:1; --muted #9aa3b2 on --panel 6.9:1, on
+       --surface-3 5.5:1, on --bg 7.6:1 - all above 4.5:1. */
+    --text: #eef1f6;
     /* Chart tick labels only: brighter than body text so the numbers stay
        readable at a glance from the bike, without lifting the whole page. */
-    --text-bright: #f5f7fa;
-    --muted: #8a94a0;
+    --text-bright: #f8fafc;
+    --muted: #9aa3b2;
 
     /* ---- brand / status (UI chrome only - never a series colour) ---- */
-    --accent: #f2a900;
-    /* Ink for anything sitting ON an accent/ok/alert fill. White on this gold
-       is ~1.9:1 and unreadable; near-black is ~11:1. */
-    --on-accent: #1a1a1a;
-    --ok: #4caf7d;
-    --alert: #e05252;
+    --accent: #ffb13d;
+    /* Ink for anything sitting ON an accent/ok fill: 10.2:1 on --accent. */
+    --on-accent: #1a1306;
+    --ok: #4ade80;
+    --alert: #ff5a5f;
+    /* Fill for destructive buttons. --alert itself only reaches 3.05:1 under
+       white text, so the filled button steps down to 4.54:1. --alert stays the
+       colour for alert text and rules (5.8:1 on --panel). */
+    --danger-fill: #d93a40;
 
     /* ---- series palette (charts only) ----
        Validated against the #1a2028 panel: all five dataviz checks pass, worst
@@ -39,7 +61,10 @@
     --s-2: #c98500;   /* ATL / fatigue / TSS / power             */
     --s-3: #3987e5;   /* TSB / form / distance / cadence         */
     --s-4: #e05a5a;   /* FTP / calories                          */
-    --s-hr: #d55181;  /* heart rate                              */
+    /* Heart rate is red by rider convention (owner request). --s-4 is also a
+       red, but the two never share a chart: --s-4 is dashboard FTP and the
+       power curve's last ride, --s-hr is the ride and activity streams. */
+    --s-hr: #ff4d4d;  /* heart rate                              */
     --s-context: #8a94a0; /* elevation band, non-series context  */
     /* Gridlines must be visible on the dark panel but stay well behind the
        data; the axis line itself is the one rule the eye should find. */
@@ -55,12 +80,15 @@
     --sp-4: 1rem;   --sp-5: 1.5rem; --sp-6: 2rem;
 
     /* ---- radius ---- */
-    --r-sm: 4px; --r-md: 8px; --r-lg: 12px; --r-pill: 999px;
+    /* sm: tags and chips; md: inputs; lg: inner panels; xl: cards. */
+    --r-sm: 6px; --r-md: 12px; --r-lg: 18px; --r-xl: 24px; --r-pill: 999px;
 
     /* ---- type scale ---- */
     --fs-xs: .72rem; --fs-sm: .8rem;  --fs-base: .9375rem;
     --fs-md: 1.05rem; --fs-lg: 1.3rem; --fs-xl: 1.6rem; --fs-2xl: 2rem;
     --lh-tight: 1.2; --lh-base: 1.5;
+    --font-sans: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI",
+        Roboto, Helvetica, Arial, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
     /* ---- motion ---- */
@@ -81,40 +109,51 @@
 .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
 body {
     margin: 0;
-    font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    font-family: var(--font-sans);
+    /* Tabular figures everywhere: this app is mostly numbers in columns and
+       live readouts, and proportional digits make both jitter. */
+    font-feature-settings: "tnum";
+    font-variant-numeric: tabular-nums;
+    font-size: var(--fs-base);
+    line-height: var(--lh-base);
+    -webkit-font-smoothing: antialiased;
     background: var(--bg);
     color: var(--text);
 }
+h1, h2, h3, h4 { letter-spacing: -0.015em; line-height: var(--lh-tight); }
+h1, h2 { font-weight: 800; }
+h3, h4 { font-weight: 700; }
 header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0.75rem 1.5rem; background: var(--panel);
-    border-bottom: 2px solid var(--accent);
+    gap: 1rem; padding: 0.9rem 1.5rem; background: var(--bg);
 }
-header h1 { font-size: 1.3rem; margin: 0; }
+header h1 { font-size: 1.25rem; margin: 0; letter-spacing: -0.03em; }
 header h1 a { color: var(--accent); text-decoration: none; }
+/* The nav is one pill group: a --panel track holding pill links, the active
+   one raised onto --surface-3. The user name and logout sit outside it. */
+nav { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+nav .nav-links { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px;
+    background: var(--panel); border-radius: var(--r-pill); }
 nav a {
-    color: var(--text); text-decoration: none; margin-left: 1.25rem;
-    font-weight: 500;
+    color: var(--muted); text-decoration: none; font-weight: 600;
+    font-size: 0.88rem; padding: 0.4rem 0.9rem; border-radius: var(--r-pill);
+    transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease);
 }
-nav a:hover { color: var(--accent); }
-/* Active page. The 2px rule is drawn with a shadow rather than a border so it
-   costs no layout: a real border-bottom would make the active link 2px taller
-   than its siblings and nudge the header row. `aria-current` is set in
-   base.html, so the indicator and the accessibility state are one fact. */
-nav a[aria-current="page"] { color: var(--accent); box-shadow: 0 2px 0 var(--accent); }
-nav .user { margin-left: 1.5rem; color: var(--accent); font-weight: 600; }
-nav a.logout { margin-left: 0.75rem; color: var(--muted); }
-/* Logout is a POST form; the button is styled to read like the old nav link. */
-nav .logout-form { display: inline; margin-left: 0.75rem; }
+nav a:hover { color: var(--text); background: var(--surface-2); }
+/* Active page. `aria-current` is set in base.html, so the indicator and the
+   accessibility state are one fact. */
+nav a[aria-current="page"] { color: var(--text); background: var(--surface-3); }
+nav .user { color: var(--accent); font-weight: 700; font-size: 0.88rem; }
+/* Logout is a POST form; the button is styled to read like a nav link. */
+nav .logout-form { display: inline; }
 nav button.logout {
-    background: none; border: none; padding: 0; cursor: pointer;
-    color: var(--muted); font: inherit; font-weight: 500;
+    background: none; border: none; padding: 0.4rem 0.75rem; cursor: pointer;
+    color: var(--muted); font: inherit; font-weight: 600; font-size: 0.88rem;
 }
-nav button.logout:hover { color: var(--accent); }
+nav button.logout:hover { color: var(--text); background: var(--surface-2); filter: none; }
 @media (max-width: 900px) {
     header { flex-wrap: wrap; gap: 0.5rem 1rem; }
-    header nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; width: 100%; }
-    nav a, nav .user, nav a.logout, nav .logout-form { margin-left: 0; }
+    header nav { width: 100%; }
 }
 .auth-form { max-width: 360px; }
 .auth-form input { width: 100%; margin-top: 0.25rem; }
@@ -128,7 +167,8 @@ main { max-width: 1440px; margin: 1.5rem auto; padding: 0 1.5rem; }
 main.wide { max-width: none; margin: 1.5rem 0; padding: 0 1rem; }
 footer { text-align: center; color: var(--muted); padding: 2rem 0; }
 
-h2 { border-bottom: 1px solid var(--surface-border); padding-bottom: 0.4rem; }
+h2 { padding-bottom: 0.2rem; margin-top: 2rem; }
+main > h2:first-child, main > :first-child h2:first-child { margin-top: 0.5rem; }
 
 /* Content links (tables, prose): readable light blue on the dark theme.
    Without this, links fall back to the browser default dark blue and are
@@ -139,28 +179,22 @@ main a:hover { color: var(--accent); text-decoration: underline; }
 
 .cards { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 1rem 0; }
 .card {
-    background: var(--panel); border-radius: var(--r-md); padding: 0.75rem 1rem;
-    min-width: 120px; display: flex; flex-direction: column;
+    background: var(--panel); border-radius: var(--r-xl); padding: 1rem 1.25rem;
+    min-width: 140px; display: flex; flex-direction: column; gap: 0.2rem;
 }
-.card .label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; }
-.card .value { font-size: 1.4rem; font-weight: 600; color: var(--accent); }
-.card .sub { margin-top: 0.2rem; font-size: 0.72rem; color: var(--muted); }
+.card .label { color: var(--muted); font-size: 0.75rem; font-weight: 600;
+    letter-spacing: 0.02em; }
+.card .value { font-size: 1.6rem; font-weight: 800; letter-spacing: -0.03em;
+    line-height: 1.15; color: var(--text); }
+.card .sub { margin-top: 0.1rem; font-size: 0.72rem; color: var(--muted); }
 .card[title] { cursor: help; }
-.card[title]:hover { outline: 1px solid var(--accent); }
+.card[title]:hover { background: var(--surface-2); }
 
-/* Shared surface definition. Every panel used to be a borderless fill on a --bg
-   only ~7% darker, so the page read as one undifferentiated dark field. One
-   hairline plus one shadow gives each panel an edge.
-
-   Cost, measured rather than assumed: +2px height on every panel, and 2px off
-   each one's inner content box. `box-sizing: border-box` absorbs the border for
-   anything with a set size - so a `.card` sitting at its `min-width: 120px`
-   floor stays 120px - but a flex item sized by its own content has no set size
-   to absorb it into, so exactly the content-sized card in each row grows 2px
-   wide. Nothing re-wraps at 1600/1280/900px. `.ooto-panel` and `.modal-box`
-   already carried this treatment by hand and are left where they are. */
+/* Shared surface definition. Surfaces are set apart from --bg by fill alone
+   (#151922 on #0b0d12); the outline these used to carry is gone, and a soft
+   ambient shadow does the lifting instead. */
 .card, .chart-block, .profile-section, .zone-summary, .scan-panel, .ride-preview {
-    border: 1px solid var(--surface-border);
+    border: 0;
     box-shadow: var(--shadow-1);
 }
 
@@ -168,10 +202,11 @@ main a:hover { color: var(--accent); text-decoration: underline; }
     flex-wrap: wrap; gap: 0.5rem; }
 .range-controls { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
 .range-controls button, .range-controls .custom-range {
-    background: var(--surface-inset); color: var(--text); border: 1px solid var(--surface-border);
-    border-radius: var(--r-md); padding: 0.3rem 0.6rem; font-size: 0.8rem; cursor: pointer;
+    background: var(--surface-2); color: var(--muted); border: 0;
+    border-radius: var(--r-pill); padding: 0.32rem 0.8rem; font-size: 0.8rem; font-weight: 600; cursor: pointer;
 }
-.range-controls button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.range-controls button:hover { color: var(--text); background: var(--surface-3); filter: none; }
+.range-controls button.active { background: var(--accent); color: var(--on-accent); }
 .range-controls .custom-range { display: inline-flex; align-items: center; gap: 0.3rem; }
 .range-controls .custom-range input { width: 70px; padding: 0.15rem 0.3rem; }
 
@@ -179,25 +214,26 @@ main a:hover { color: var(--accent); text-decoration: underline; }
 .legend-item { cursor: pointer; user-select: none; font-size: 0.85rem;
     display: inline-flex; align-items: center; gap: 0.35rem; }
 .legend-item.off { opacity: 0.4; text-decoration: line-through; }
-.legend-swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+.legend-swatch { width: 10px; height: 10px; border-radius: var(--r-pill); display: inline-block; }
 .legend-value { color: var(--accent); font-weight: 600; }
 
 .alerts ul { list-style: none; padding: 0; }
 .alert {
-    background: rgba(224,82,82,0.12); border-left: 3px solid var(--alert);
-    padding: 0.5rem 0.75rem; margin: 0.4rem 0; border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--alert) 12%, var(--panel));
+    box-shadow: inset 3px 0 0 var(--alert);
+    padding: 0.6rem 0.9rem; margin: 0.4rem 0; border-radius: var(--r-md);
 }
 .ok { color: var(--ok); }
 .muted { color: var(--muted); }
 .hint { color: var(--muted); font-size: 0.85rem; }
-.scan-panel { background: var(--panel); border-radius: var(--r-md); padding: 1rem; margin: 1rem 0; }
+.scan-panel { background: var(--panel); border-radius: var(--r-xl); padding: 1.25rem; margin: 1rem 0; }
 .scan-form { display: flex; gap: 0.75rem; align-items: flex-end; flex-wrap: wrap; }
 .scan-form label { flex: 1; min-width: 260px; margin: 0; }
 .scan-form input { width: 100%; margin-top: 0.25rem; }
 
-.setup-wizard { background: var(--panel); border: 1px solid var(--surface-border);
-    border-left: 4px solid var(--accent); border-radius: var(--r-md); padding: 1rem;
-    margin: 1rem 0 1.5rem; box-shadow: var(--shadow-1); }
+.setup-wizard { background: var(--panel); border: 0;
+    box-shadow: inset 4px 0 0 var(--accent), var(--shadow-1); border-radius: var(--r-xl); padding: 1.25rem 1.5rem;
+    margin: 1rem 0 1.5rem; }
 .setup-intro h3 { margin-top: 0; }
 .setup-step { border-top: 1px solid var(--surface-border); padding: 1rem 0 0.25rem;
     margin-top: 1rem; }
@@ -217,9 +253,9 @@ main a:hover { color: var(--accent); text-decoration: underline; }
 .setup-candidates .ok, .setup-candidates .muted { margin-left: 0.35rem; }
 .button-link { background: none; border: 0; color: #7cc0ff; padding: 0 0.25rem; cursor: pointer; }
 .button-link:hover { color: var(--accent); text-decoration: underline; }
-.setup-zwift-fields { padding: 0.35rem 0.75rem; border-left: 2px solid var(--surface-border); }
+.setup-zwift-fields { padding: 0.35rem 0.75rem; border-left: 2px solid var(--surface-3); }
 .setup-finish { margin-top: 1rem; font-size: 1rem; }
-.setup-complete { border: 1px solid var(--ok); border-radius: var(--r-md); padding: 0.8rem; }
+.setup-complete { background: color-mix(in srgb, var(--ok) 10%, var(--panel)); border-radius: var(--r-lg); padding: 0.9rem 1rem; }
 .setup-complete .button { display: inline-block; margin: 0.2rem 0.35rem 0.2rem 0; }
 @media (max-width: 600px) {
     .setup-wizard { padding: 0.75rem; }
@@ -229,7 +265,7 @@ main a:hover { color: var(--accent); text-decoration: underline; }
     .setup-candidates .button-link { justify-self: start; padding-left: 0; }
 }
 
-.chart-block { background: var(--panel); border-radius: var(--r-md); padding: 1rem; margin: 1.25rem 0; }
+.chart-block { background: var(--panel); border-radius: var(--r-xl); padding: 1.25rem; margin: 1.25rem 0; }
 /* Two stacked canvases that read as one plot with a shared x axis: `block`
    kills the inline-baseline gap that would otherwise open a ~4px seam between
    the panels and separate them visually. */
@@ -260,8 +296,8 @@ main a:hover { color: var(--accent); text-decoration: underline; }
    nothing, so it gets no hover, no focus ring and no button affordance. Gold
    on the inset surface measures 9.05:1, which carries it at this size; the
    pill encodes no series, which is why chrome gold is allowed to be here. */
-.summary-period { background: var(--surface-inset); color: var(--accent);
-    border: 1px solid var(--surface-border); border-radius: var(--r-pill);
+.summary-period { background: var(--surface-2); color: var(--accent);
+    border: 0; border-radius: var(--r-pill);
     padding: var(--sp-1) var(--sp-3); font-size: var(--fs-xs);
     font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
 /* Sits under the head and above the row it explains, close enough to read as
@@ -282,7 +318,7 @@ main a:hover { color: var(--accent); text-decoration: underline; }
    every tile so switching metric does not reflow the row. */
 .metric-tile::after { content: ""; display: block; flex: none; height: 3px; margin-top: 0.5rem;
     border-radius: var(--r-pill); background: transparent; }
-.metric-tile[aria-pressed="true"] { border-color: var(--accent); }
+.metric-tile[aria-pressed="true"] { background: var(--surface-2); }
 .metric-tile[aria-pressed="true"]::after { background: var(--accent); }
 /* The sparkline is the shape behind the tile's number, so it is sized as a
    strip - wide enough to read a trend, short enough not to compete with the
@@ -290,7 +326,7 @@ main a:hover { color: var(--accent); text-decoration: underline; }
    on the SVG means the viewBox does not fight this. */
 .metric-tile .sparkline { display: block; width: 100%; height: 30px;
     margin: 0.4rem 0 0.15rem; overflow: visible; }
-.profile-section, .zone-summary { background: var(--panel); border-radius: var(--r-md); padding: 1rem; margin: 1.25rem 0; }
+.profile-section, .zone-summary { background: var(--panel); border-radius: var(--r-xl); padding: 1.25rem; margin: 1.25rem 0; }
 .profile-section h3, .zone-summary h3, .zone-panel h4 { margin-top: 0; }
 .power-profile-layout { display: grid; grid-template-columns: minmax(280px, 520px) minmax(220px, 1fr);
     gap: 1rem; align-items: center; }
@@ -309,10 +345,11 @@ main a:hover { color: var(--accent); text-decoration: underline; }
 .hrmax-form { display: flex; align-items: end; gap: 0.65rem; flex-wrap: wrap; margin-top: 1rem; }
 .hrmax-form label { width: 100%; margin-bottom: 0; }
 .hrmax-form input { width: 150px; }
-.button-secondary { background: var(--surface-border); color: var(--text); }
+.button-secondary { background: var(--surface-3); color: var(--text); }
+.button-secondary:hover { background: color-mix(in srgb, var(--surface-3) 88%, white); filter: none; }
 .table-scroll { overflow: auto; max-height: 70vh; }
 .zone-summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.zone-panel { min-width: 0; border: 1px solid var(--surface-border); border-radius: var(--r-md); padding: 0.8rem; }
+.zone-panel { min-width: 0; background: var(--surface-inset); border-radius: var(--r-lg); padding: 0.9rem 1rem; }
 .zone-time-table { margin-bottom: 0.5rem; }
 .zone-time-table th, .zone-time-table td { padding: 0.35rem 0.4rem; white-space: nowrap; }
 .zone-duration { font-weight: 600; }
@@ -336,9 +373,18 @@ main a:hover { color: var(--accent); text-decoration: underline; }
     .power-radar-wrap { height: 340px; }
 }
 
-table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-th, td { text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--surface-border); }
-th { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
+/* `separate` with zero spacing looks identical to `collapse` but, unlike it,
+   lets cells take a border-radius - which the rounded zebra rows below need.
+   The calendar keeps `collapse`: its cells are boxed on all four sides and
+   would double their rules otherwise. */
+table { width: 100%; border-collapse: separate; border-spacing: 0; margin: 1rem 0; }
+th, td { text-align: left; padding: 0.55rem 0.7rem; border-bottom: 1px solid var(--surface-border); }
+th { color: var(--muted); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em;
+    text-transform: uppercase; }
+/* Zebra and hover cells round their row's outer corners, so a highlighted row
+   reads as one soft bar rather than a strip of boxes. */
+tbody > tr > :first-child { border-top-left-radius: var(--r-md); border-bottom-left-radius: var(--r-md); }
+tbody > tr > :last-child { border-top-right-radius: var(--r-md); border-bottom-right-radius: var(--r-md); }
 .data-table .num { text-align: right; }
 .data-table tbody > tr > *,
 .power-profile-table tbody > tr > *,
@@ -352,10 +398,15 @@ th { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
 .plan-workouts tbody > tr.row-alt > * {
     background: var(--surface-2);
 }
+/* Zebra rows already separate themselves; the hairline under each would just
+   be noise on top of the fill. */
+.data-table tbody > tr > *,
+.power-profile-table tbody > tr > *,
+.profile-section .zone-table tbody > tr > * { border-bottom-color: transparent; }
 .data-table tbody > tr:not(.wk-graph-row):hover > *,
 .power-profile-table tbody > tr:hover > *,
 .profile-section .zone-table tbody > tr:hover > * {
-    background: var(--surface-border);
+    background: var(--surface-3);
 }
 .data-table tbody > tr.correction-target > :first-child {
     box-shadow: inset 3px 0 var(--alert);
@@ -370,13 +421,22 @@ th { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
 .toolbar { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
 /* Qt WebEngine's default button font can show missing glyphs on macOS. */
 button { font-family: inherit; }
+/* Buttons are borderless pills. Primary is the amber fill; .button-secondary
+   and .danger/.danger-btn are the other two kinds. */
 button, .button {
-    background: var(--accent); color: var(--on-accent); border: none; border-radius: var(--r-md);
-    padding: 0.5rem 1rem; font-weight: 600; cursor: pointer; text-decoration: none;
-    display: inline-block;
+    background: var(--accent); color: var(--on-accent); border: none; border-radius: var(--r-pill);
+    padding: 0.55rem 1.15rem; font-weight: 700; font-size: 0.875rem; line-height: 1.2;
+    cursor: pointer; text-decoration: none; display: inline-block;
+    transition: filter var(--dur) var(--ease), background-color var(--dur) var(--ease),
+        transform var(--dur) var(--ease);
 }
-button:hover, .button:hover { filter: brightness(1.1); }
-.button.small { padding: 0.2rem 0.55rem; font-size: 0.78rem; }
+button:hover, .button:hover { filter: brightness(1.08); }
+button:active, .button:active { transform: translateY(1px); filter: brightness(0.95); }
+button:focus-visible, .button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; transform: none; }
+main a.button, main a.button:hover { color: var(--on-accent); text-decoration: none; }
+main a.button.button-secondary, main a.button.button-secondary:hover { color: var(--text); }
+.button.small { padding: 0.25rem 0.7rem; font-size: 0.78rem; }
 td.nowrap, th.nowrap { white-space: nowrap; }
 .race-table { width: 100%; }
 .race-table td, .race-table th { white-space: nowrap; }
@@ -388,10 +448,26 @@ th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--accent); }
 th.sortable.sort-asc::after { content: " \25B2"; font-size: 0.7em; color: var(--accent); }
 th.sortable.sort-desc::after { content: " \25BC"; font-size: 0.7em; color: var(--accent); }
-input, select {
+input, select, textarea {
+    /* The one place the hairline stays: an empty inset field on a panel is
+       otherwise only ~4 channel values away from it and reads as nothing. */
     background: var(--surface-inset); color: var(--text); border: 1px solid var(--surface-border);
-    border-radius: var(--r-md); padding: 0.45rem 0.6rem;
+    border-radius: var(--r-md); padding: 0.5rem 0.75rem; font: inherit; font-size: 0.9rem;
+    transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease);
 }
+input:hover, select:hover, textarea:hover { border-color: var(--surface-3); }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+input:disabled, select:disabled, textarea:disabled { opacity: 0.5; cursor: not-allowed; }
+input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color: var(--accent); }
+input[type="checkbox"], input[type="radio"] { padding: 0; }
+input[type="file"] { background: transparent; padding-left: 0; }
+input[type="file"]::file-selector-button { background: var(--surface-3); color: var(--text); border: 0;
+    border-radius: var(--r-pill); padding: 0.4rem 0.9rem; margin-right: 0.6rem; font: inherit;
+    font-weight: 600; cursor: pointer; }
+fieldset { border: 0; background: var(--surface-inset); border-radius: var(--r-lg);
+    padding: 0.75rem 1rem; }
+legend { padding: 0 0.25rem; font-weight: 600; }
 label { display: block; margin: 0.6rem 0; }
 .settings-form label, .generate-form label { max-width: 520px; }
 .settings-form input, .generate-form input { width: 100%; margin-top: 0.25rem; }
@@ -414,8 +490,9 @@ label { display: block; margin: 0.6rem 0; }
 
 .settings-save-bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
-    background: var(--panel); border-top: 1px solid var(--surface-border);
-    box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.35);
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
     padding: 0.75rem 1.5rem;
     /* Clear the home indicator on a phone; 0 everywhere else. */
     padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
@@ -447,10 +524,10 @@ main.has-save-bar ~ footer { padding-bottom: calc(2rem + var(--save-bar-h)); }
 }
 
 pre {
-    background: #0b0f14; padding: 1rem; border-radius: var(--r-md); overflow-x: auto;
+    background: var(--surface-inset); padding: 1rem; border-radius: var(--r-md); overflow-x: auto;
     font-size: 0.8rem; line-height: 1.4;
 }
-details summary { cursor: pointer; color: var(--accent); margin: 0.5rem 0; }
+details summary { cursor: pointer; color: var(--accent); font-weight: 600; margin: 0.5rem 0; }
 
 /* Calendar-feed setup guide. Prose width rather than the full panel: these are
    instructions to read, not a table to scan. */
@@ -459,7 +536,7 @@ details summary { cursor: pointer; color: var(--accent); margin: 0.5rem 0; }
     font-family: var(--font-mono); font-size: 0.92em;
 }
 .calendar-setup code {
-    background: var(--surface-inset); border: 1px solid var(--surface-border);
+    background: var(--surface-inset); border: 0;
     border-radius: var(--r-sm); padding: 0 0.3em;
 }
 .calendar-steps { padding-left: 1.2rem; }
@@ -472,17 +549,18 @@ details summary { cursor: pointer; color: var(--accent); margin: 0.5rem 0; }
 .mode-toggle { display: flex; gap: 1.5rem; margin: 0.5rem 0 1rem; }
 .mode-toggle label { display: inline-flex; align-items: center; gap: 0.4rem; margin: 0; cursor: pointer; }
 .mode-panel { border-top: 1px solid var(--surface-border); padding-top: 1rem; }
+.mode-toggle label:has(input:checked) { color: var(--accent); font-weight: 600; }
 .plan-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; }
 .plan-form label { margin: 0; }
 .plan-form input[type=text], .plan-form input[type=number], .plan-form input[type=date] { width: 100%; margin-top: 0.25rem; }
-.days-picker { grid-column: 1 / -1; border: 1px solid var(--surface-border); border-radius: var(--r-md); padding: 0.5rem; }
+.days-picker { grid-column: 1 / -1; border: 0; background: var(--surface-inset); border-radius: var(--r-lg); padding: 0.75rem 1rem; }
 .days-picker legend { color: var(--muted); font-size: 0.8rem; }
 .day-check { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0 0.9rem 0 0; }
 .day-check label { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0; }
 .day-check .hard-toggle { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
 .day-check .hard-toggle:has(input:checked) { color: var(--alert); }
 .day-check .hard-toggle input:disabled { opacity: 0.4; }
-.model-picker { grid-column: 1 / -1; border: 1px solid var(--surface-border); border-radius: var(--r-md); padding: 0.5rem; }
+.model-picker { grid-column: 1 / -1; border: 0; background: var(--surface-inset); border-radius: var(--r-lg); padding: 0.75rem 1rem; }
 .model-picker legend { color: var(--muted); font-size: 0.8rem; }
 .model-option { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.3rem 0; cursor: pointer; }
 .model-option span { font-size: 0.82rem; }
@@ -490,14 +568,14 @@ details summary { cursor: pointer; color: var(--accent); margin: 0.5rem 0; }
 /* The goal picker sits above the model picker and reuses its option styling:
    goal and model are separate, orthogonal choices, so they read as two lists of
    the same kind of thing. */
-.goal-picker { grid-column: 1 / -1; border: 1px solid var(--surface-border); border-radius: var(--r-md); padding: 0.5rem; }
+.goal-picker { grid-column: 1 / -1; border: 0; background: var(--surface-inset); border-radius: var(--r-lg); padding: 0.75rem 1rem; }
 .goal-picker legend { color: var(--muted); font-size: 0.8rem; }
 /* How well-founded a recommendation is, shown next to the number itself so a
    coaching convention is never mistaken for an evidence-backed figure. */
 .basis { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.03em;
     border-radius: var(--r-sm); padding: 0 4px; }
 .basis-literature { background: var(--ok); color: var(--on-accent); }
-.basis-convention { background: #3a4450; color: var(--muted); }
+.basis-convention { background: var(--surface-3); color: var(--muted); }
 .plan-goal { margin: 0.6rem 0; }
 .phase-blocks { list-style: none; padding: 0; margin: 0.3rem 0; font-size: 0.85rem; }
 .phase-blocks li { display: inline-block; margin-right: 0.8rem; }
@@ -523,13 +601,13 @@ details summary { cursor: pointer; color: var(--accent); margin: 0.5rem 0; }
 .weekly-table .recovery-week { color: var(--ok); }
 .link-btn { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; }
 /* Dark ink on the gold fill: white here was ~1.9:1 and unreadable. */
-.badge { background: var(--accent); color: var(--on-accent); border-radius: var(--r-sm); padding: 0 0.35rem; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.03em; }
+.badge { background: var(--accent); color: var(--on-accent); border-radius: var(--r-pill); padding: 0.05rem 0.5rem; font-weight: 700; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.03em; }
 .plan-list { list-style: none; padding: 0; margin: 0.3rem 0 0.8rem; font-size: 0.85rem; color: var(--muted); }
 .plan-list li { margin: 0.15rem 0; }
 
 /* Calendar */
 .cal-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); }
-table.calendar { table-layout: fixed; }
+table.calendar { table-layout: fixed; border-collapse: collapse; }
 table.calendar th { text-align: center; }
 .cal-cell { height: 110px; vertical-align: top; border: 1px solid var(--surface-border);
     padding: calc(var(--sp-1) * .75); }
@@ -580,10 +658,10 @@ table.calendar th { text-align: center; }
 .rpe-section { border-top: 1px solid var(--surface-border); margin-top: 0.75rem; padding-top: 0.5rem; }
 .rpe-section h4 { margin: 0 0 0.25rem; }
 .rpe-buttons { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.4rem 0; }
-.rpe-btn { min-width: 2rem; padding: 0.3rem 0; border: 1px solid var(--surface-border);
-    background: var(--panel); color: var(--text); border-radius: var(--r-sm); cursor: pointer; }
-.rpe-btn:hover { border-color: var(--accent); }
-.rpe-btn.rpe-on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+.rpe-btn { min-width: 2.2rem; padding: 0.35rem 0; border: 0;
+    background: var(--surface-3); color: var(--text); border-radius: var(--r-pill); cursor: pointer; }
+.rpe-btn:hover { background: color-mix(in srgb, var(--surface-3) 88%, white); filter: none; }
+.rpe-btn.rpe-on { background: var(--accent); color: var(--on-accent); font-weight: 700; }
 .cal-workout.cal-skipped { opacity: 0.6; text-decoration: line-through;
     text-decoration-color: var(--alert); text-decoration-thickness: 2px;
     border-left-color: var(--alert); }
@@ -645,8 +723,8 @@ table.calendar th { text-align: center; }
     gap: var(--sp-4); align-items: start; }
 @media (max-width: 820px) { .cal-layout { grid-template-columns: 1fr; } }
 .cal-main { min-width: 0; overflow-x: auto; }
-.ooto-panel { background: var(--panel); border: 1px solid var(--surface-border);
-    border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4);
+.ooto-panel { background: var(--panel); border: 0; box-shadow: var(--shadow-1);
+    border-radius: var(--r-xl); padding: var(--sp-4) var(--sp-5);
     position: sticky; top: var(--sp-4); }
 .ooto-panel h3 { margin-top: 0.2rem; }
 .ooto-form { display: flex; flex-direction: column; gap: 0.4rem; margin: 0.5rem 0; }
@@ -655,17 +733,17 @@ table.calendar th { text-align: center; }
 .ooto-form input { width: 150px; }
 .ooto-list { list-style: none; padding: 0; margin: 0.5rem 0 0; }
 .ooto-list li { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
-    padding: 0.35rem 0; border-top: 1px solid var(--surface-border); font-size: 0.85rem; }
+    padding: 0.45rem 0; border-top: 1px solid var(--surface-border); font-size: 0.85rem; }
 
 /* Adaptive training status banner */
 .status-banner {
     display: flex; align-items: flex-start; gap: 0.9rem;
-    border-radius: var(--r-lg); padding: 0.9rem 1.1rem; margin: 1rem 0;
-    border: 1px solid; border-left-width: 5px;
+    border-radius: var(--r-xl); padding: 1rem 1.25rem; margin: 1rem 0;
+    border: 0;
 }
 .status-banner .status-icon { display: inline-flex; margin-top: 0.1rem; }
 .status-banner .status-body { display: flex; flex-direction: column; gap: 0.15rem; }
-.status-banner .status-headline { font-size: 1.05rem; letter-spacing: 0.01em; }
+.status-banner .status-headline { font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; }
 .status-banner .status-detail { font-size: 0.88rem; }
 .status-banner .status-detail.muted { color: var(--muted); }
 .status-banner .status-adaptation { font-size: 0.85rem; margin-top: 0.25rem;
@@ -678,18 +756,21 @@ table.calendar th { text-align: center; }
     margin-top: 0.55rem; }
 .rpe-queue-item select { margin-left: 0.4rem; }
 .status-ok {
-    background: rgba(76, 175, 125, 0.12); border-color: rgba(76, 175, 125, 0.55);
-    color: #bfe8d2;
+    background: color-mix(in srgb, var(--ok) 11%, var(--panel));
+    box-shadow: inset 4px 0 0 var(--ok);
+    color: #c9f2d8;
 }
 .status-ok .status-icon, .status-ok .status-headline { color: var(--ok); }
 .status-warn {
-    background: rgba(242, 169, 0, 0.10); border-color: rgba(242, 169, 0, 0.55);
-    color: #f3ddae;
+    background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+    box-shadow: inset 4px 0 0 var(--accent);
+    color: #f6e1bb;
 }
 .status-warn .status-icon, .status-warn .status-headline { color: var(--accent); }
 .status-danger {
-    background: rgba(224, 82, 82, 0.12); border-color: rgba(224, 82, 82, 0.6);
-    color: #f0c4c4;
+    background: color-mix(in srgb, var(--alert) 12%, var(--panel));
+    box-shadow: inset 4px 0 0 var(--alert);
+    color: #f6caca;
 }
 .status-danger .status-icon, .status-danger .status-headline { color: var(--alert); }
 
@@ -707,57 +788,60 @@ table.calendar th { text-align: center; }
     font-size: 1.05rem; }
 .unit-toggle { display: flex; align-items: center; gap: 0.5rem; margin: 0.75rem 0;
     flex-wrap: wrap; }
-.unit-btn { background: var(--surface-inset); color: var(--text); border: 1px solid var(--surface-border);
-    border-radius: var(--r-md); padding: 0.25rem 0.7rem; font-size: 0.85rem; font-weight: 600; }
-.unit-btn.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.unit-btn { background: var(--surface-2); color: var(--muted); border: 0;
+    border-radius: var(--r-pill); padding: 0.3rem 0.85rem; font-size: 0.85rem; font-weight: 600; }
+.unit-btn:hover { color: var(--text); background: var(--surface-3); filter: none; }
+.unit-btn.active { background: var(--accent); color: var(--on-accent); }
 .unit-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* Settings: Zwift player-folder picker */
-.zwift-picker { border: 1px solid var(--surface-border); border-radius: var(--r-md); padding: 0.5rem 0.75rem;
+.zwift-picker { border: 0; background: var(--surface-inset); border-radius: var(--r-lg); padding: 0.75rem 1rem;
     max-width: 520px; margin: 0.6rem 0; }
 .zwift-picker legend { color: var(--muted); font-size: 0.8rem; }
 .zwift-candidate { display: flex; align-items: center; gap: 0.4rem; margin: 0.3rem 0; }
 .zwift-candidate input { width: auto; margin: 0; }
-.zwift-account { border: 1px solid var(--surface-border); border-radius: var(--r-md);
-    padding: 0.5rem 0.75rem; max-width: 520px; margin: 0.6rem 0; }
+.zwift-account { border: 0; background: var(--surface-inset); border-radius: var(--r-lg);
+    padding: 0.75rem 1rem; max-width: 520px; margin: 0.6rem 0; }
 .zwift-account legend { color: var(--muted); font-size: 0.8rem; }
-.audio-settings { border: 1px solid var(--surface-border); border-radius: var(--r-md);
-    padding: 0.5rem 0.75rem; max-width: 520px; margin: 0.6rem 0; }
+.audio-settings { border: 0; background: var(--surface-inset); border-radius: var(--r-lg);
+    padding: 0.75rem 1rem; max-width: 520px; margin: 0.6rem 0; }
 .audio-settings legend { color: var(--muted); font-size: 0.8rem; }
 .audio-settings output { color: var(--accent); font-weight: 600; }
 .clear-creds-form { margin-top: 0.5rem; }
-.danger-btn { background: none; border: 1px solid var(--alert); color: var(--alert); }
-.danger-btn:hover { background: rgba(224, 82, 82, 0.15); filter: none; }
+.danger-btn { background: var(--danger-fill); border: 0; color: #fff; }
+.danger-btn:hover { filter: brightness(1.1); }
 
 /* Plan management section */
 .plan-mgmt { margin-bottom: 1rem; }
-.plan-mgmt .current-plan { border: 1px solid var(--accent); border-radius: var(--r-md);
-    padding: 0.6rem 0.9rem; max-width: 620px; }
-.plan-mgmt .current-plan.not-in-effect { border-color: var(--surface-border); }
+.plan-mgmt .current-plan { background: var(--panel); box-shadow: inset 3px 0 0 var(--accent);
+    border-radius: var(--r-lg); padding: 0.85rem 1.1rem; max-width: 620px; }
+.plan-mgmt .current-plan.not-in-effect { box-shadow: inset 3px 0 0 var(--surface-3); }
 .plan-mgmt table.other-plans { margin-top: 0.5rem; }
 .flash { font-weight: 600; }
-button.danger { background: none; border: 1px solid var(--alert); color: var(--alert); }
-button.danger:hover { background: rgba(224, 82, 82, 0.15); filter: none; }
-button.danger.link-btn { border: none; color: var(--alert); }
+button.danger { background: var(--danger-fill); border: 0; color: #fff; }
+button.danger:hover { filter: brightness(1.1); }
+button.danger.link-btn { background: none; border: none; color: var(--alert); }
 
 /* Calendar workout-detail modal */
 .modal-overlay {
-    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6);
+    position: fixed; inset: 0; background: rgba(5, 6, 9, 0.6);
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
     display: flex; align-items: flex-start; justify-content: center;
     padding: 3rem 1rem; z-index: 100; overflow-y: auto;
 }
 .modal-overlay[hidden] { display: none; }
 .modal-box {
-    background: var(--panel); border: 1px solid var(--surface-border); border-radius: var(--r-md);
-    padding: 1rem 1.25rem; max-width: 640px; width: 100%; position: relative;
+    background: var(--panel); border: 0; border-radius: var(--r-xl);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+    padding: 1.25rem 1.5rem; max-width: 640px; width: 100%; position: relative;
 }
 .modal-box h3 { margin-top: 0.25rem; padding-right: 2rem; }
 .modal-close {
     position: absolute; top: 0.5rem; right: 0.5rem; background: none;
     border: none; color: var(--muted); font-size: 1.3rem; cursor: pointer;
-    padding: 0.1rem 0.4rem; line-height: 1;
+    padding: 0.2rem 0.5rem; line-height: 1;
 }
-.modal-close:hover { color: var(--text); filter: none; }
+.modal-close:hover { color: var(--text); background: var(--surface-2); filter: none; }
 /* The cap is back, deliberately. WP-5 lifted it on the theory that
    `vector-effect: non-scaling-stroke` plus CSS-driven label sizing let the
    graph adapt to any width - but vector-effect governs STROKES only. SVG text
@@ -765,7 +849,7 @@ button.danger.link-btn { border: none; color: var(--alert); }
    constant against a scaling viewBox. Uncapped in a 1440px main the 560-unit
    viewBox scales 2.45x and the axis labels render at 28px against 16px body
    text. Capping the box is the only lever there is. */
-.profile-wrap { background: var(--surface-inset); border: 1px solid var(--surface-border); border-radius: var(--r-md);
+.profile-wrap { background: var(--surface-inset); border: 0; border-radius: var(--r-lg);
     padding: 0.5rem; margin: 0.75rem 0; max-width: 760px; }
 .profile-wrap[hidden] { display: none; }
 #wmTable[hidden], #wmError[hidden] { display: none; }
@@ -877,8 +961,8 @@ button.danger.link-btn { border: none; color: var(--alert); }
 .device-address { display: block; color: var(--muted); overflow-wrap: anywhere; }
 .device-role { display: inline-block; margin: 0.15rem 0.7rem 0.15rem 0; white-space: nowrap; }
 .device-role input { padding: 0; }
-.connection-badge { display: inline-block; margin-top: 0.25rem; padding: 0.1rem 0.4rem;
-    border-radius: var(--r-pill); background: var(--surface-border); color: var(--muted); font-size: 0.72rem; }
+.connection-badge { display: inline-block; margin-top: 0.25rem; padding: 0.1rem 0.55rem;
+    border-radius: var(--r-pill); background: var(--surface-3); color: var(--muted); font-size: 0.72rem; font-weight: 600; }
 .connection-badge:empty { display: none; }
 /* The tokens below are opaque hex, so a translucent wash has to be mixed
    rather than written as an rgba() literal; if color-mix() were unsupported
@@ -935,9 +1019,9 @@ button.danger.link-btn { border: none; color: var(--alert); }
 /* In-page end-of-ride confirmation. Replaces window.confirm(), which browsers
    can suppress - leaving both Stop buttons dead with a rider still riding. */
 .ride-confirm { background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--surface-border); border-radius: 8px;
+    border: 0; border-radius: var(--r-xl); box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
     padding: 1.25rem; max-width: 26rem; width: calc(100% - 2rem); }
-.ride-confirm::backdrop { background: rgba(0, 0, 0, 0.6); }
+.ride-confirm::backdrop { background: rgba(5, 6, 9, 0.6); backdrop-filter: blur(6px); }
 .ride-confirm h3 { margin: 0 0 0.5rem; }
 .ride-confirm p { margin: 0 0 1rem; color: var(--muted); }
 .ride-confirm-actions { justify-content: flex-end; }
@@ -1118,9 +1202,9 @@ body.ride-chart-fullscreen-open { overflow: hidden; }
     .ride-chart-devices .device-glyph { font-size: 0.7rem; }
 }
 .ride-live { margin-top: 1rem; }
-.progress-wrap { background: var(--surface-inset); border: 1px solid var(--surface-border); border-radius: var(--r-md);
+.progress-wrap { background: var(--surface-inset); border: 0; border-radius: var(--r-pill);
     height: 16px; overflow: hidden; margin: 0.75rem 0; }
-.progress-bar { height: 100%; width: 0; background: var(--accent); transition: width 0.2s linear; }
+.progress-bar { height: 100%; width: 0; background: var(--accent); border-radius: var(--r-pill); transition: width 0.2s linear; }
 
 /* Ride + activities refresh. These page-scoped rules add hierarchy without
    changing the existing controls, hooks, or data presentation. */

@@ -109,6 +109,8 @@ wattracker = [
     "web/static/*.ico",
     "web/static/*.png",
     "web/static/vendor/*.js",
+    "web/static/vendor/fonts/*.woff2",
+    "web/static/vendor/fonts/*.txt",
 ]
 
 [tool.pytest.ini_options]
