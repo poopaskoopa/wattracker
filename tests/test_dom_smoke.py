@@ -1311,7 +1311,7 @@ def test_ride_sensor_setup_failures_render_a_dismissible_notice(
     geometry = page.evaluate(
         """() => {
             const notice = document.getElementById('sensorNotice');
-            const cards = document.querySelector('.ride-live .cards');
+            const cards = document.getElementById('rideReadouts');
             // Hit-testing only answers for points inside the viewport.
             notice.scrollIntoView({block: 'center'});
             const n = notice.getBoundingClientRect();
@@ -2459,3 +2459,132 @@ def test_ride_preview_paints_the_prescribed_blocks_on_first_draw(
     )
     assert filled > 0.5, f"prescribed blocks not painted on first draw ({filled:.0%} of row)"
     _assert_clean(console_errors, "/ride just-ride preview blocks")
+
+
+# Holds the simulated ride open on a synthetic frame stream: the server's own
+# simulation streams a fixed wattage with no cadence or heart rate and finishes
+# in about a second, which leaves nothing live to assert on. Frames up to the
+# workout handshake pass through; after that only window.__deliver() speaks.
+_HOLD_RIDE_OPEN_JS = """
+(() => {
+    const Native = window.WebSocket;
+    function Held(url, protocols) {
+        const socket = protocols === undefined
+            ? new Native(url) : new Native(url, protocols);
+        let handler = null, held = false;
+        socket.addEventListener('message', (event) => {
+            let frame;
+            try { frame = JSON.parse(event.data); } catch (e) { return; }
+            if (held || !handler) return;
+            if (frame.status === 'workout' || frame.status === 'connected') {
+                held = true;
+                window.__workout = frame.workout;
+            }
+            handler(event);
+        });
+        Object.defineProperty(socket, 'onmessage', {configurable: true,
+            get() { return handler; }, set(fn) { handler = fn; }});
+        Object.defineProperty(socket, 'readyState',
+            {configurable: true, get: () => Native.OPEN});
+        Object.defineProperty(socket, 'onclose', {configurable: true,
+            get() { return null; }, set(fn) {}});
+        window.__deliver = (frame) => handler({data: JSON.stringify(frame)});
+        return socket;
+    }
+    Held.prototype = Native.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Held[k] = Native[k]; });
+    window.WebSocket = Held;
+})();
+"""
+
+
+def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
+    page, live_server, console_errors
+):
+    """The hero and tiles carry the live numbers; the chart overlay repeats
+    them only in full screen, which hides everything outside the chart panel.
+
+    Windowed, a second copy of power/cadence/HR and the three clocks drawn
+    over the traces is clutter the readouts already answer. In full screen
+    those overlays are the only place the rider can read them, so they must
+    come back there.
+    """
+    page.add_init_script(_HOLD_RIDE_OPEN_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => !!window.__workout", timeout=_RIDE_WAIT_TIMEOUT)
+
+    # Mid-way through the second block of the default 45-minute endurance
+    # workout, with every sensor reporting.
+    page.evaluate(
+        """() => {
+            const w = window.__workout;
+            const block = w.profile[1];
+            const t = block.start + 120;
+            for (let s = 0; s <= t; s += 30) {
+                window.__deliver({status: 'running', elapsed: s, total: w.duration_s,
+                    power: 213, cadence: 91, hr: 147, target_watts: block.watts_start,
+                    target_free: false, segment_index: 1,
+                    segment_count: w.profile.length, progress: s / w.duration_s,
+                    intensity_bias: 1});
+            }
+            window.__expect = {
+                block: block.end - t, left: w.duration_s - t, elapsed: t,
+                segments: w.profile.length,
+            };
+        }"""
+    )
+    expect = page.evaluate("window.__expect")
+
+    def hms(sec):
+        h, rem = divmod(int(sec), 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+    readouts = {
+        "#rPower": "213",
+        "#rCad": "91",
+        "#rHr": "147",
+        "#rBlockLeft": hms(expect["block"]),
+        "#rWorkoutLeft": hms(expect["left"]),
+        "#rElapsed": f"{expect['elapsed'] // 60}:{expect['elapsed'] % 60:02d}",
+        "#rSeg": "2",
+        "#rSegCount": str(expect["segments"]),
+    }
+    for selector, want in readouts.items():
+        assert page.locator(selector).is_visible(), f"{selector} is not shown"
+        assert page.inner_text(selector).strip() == want, (
+            selector, page.inner_text(selector))
+    # The hero number is the big one on the page.
+    hero = page.evaluate(
+        "() => parseFloat(getComputedStyle("
+        "document.querySelector('.ride-hero-value')).fontSize)")
+    assert hero >= 72, f"hero power is not at-a-glance size: {hero}px"
+    assert "next" in page.inner_text("#rNextBlock")
+
+    # Windowed: the overlay copies are not drawn over the chart.
+    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
+        assert not page.locator(overlay).is_visible(), f"{overlay} shown windowed"
+
+    page.click("#chartFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+                         ".getAttribute('aria-pressed') === 'true'")
+    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
+        assert page.locator(overlay).is_visible(), f"{overlay} hidden in full screen"
+    assert page.inner_text("#chartPowerValue") == "213"
+    assert page.inner_text("#chartCadenceValue") == "91"
+    assert page.inner_text("#chartHrValue") == "147"
+    assert page.inner_text("#clockBlock") == hms(expect["block"])
+    assert page.inner_text("#clockTotal") == hms(expect["left"])
+    # The rider can still end the ride and toggle ERG from full screen.
+    assert page.locator("#endWorkoutBtn").is_visible()
+    assert page.locator("#endWorkoutBtn").is_enabled()
+    assert page.locator("#ergBtn").is_visible()
+
+    page.keyboard.press("Escape")
+    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+                         ".getAttribute('aria-pressed') === 'false'")
+    assert not page.locator(".ride-chart-metrics").is_visible()
+    _assert_clean(console_errors, "/ride readouts")

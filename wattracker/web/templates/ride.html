@@ -100,30 +100,55 @@
 </section>
 
 <section class="ride-live" aria-labelledby="rideLiveTitle">
-    <div class="section-kicker" id="rideLiveTitle">Live ride</div>
+    <div class="ride-live-head">
+        <div class="section-kicker" id="rideLiveTitle">Live ride</div>
+        <span class="ride-status-pill"><span class="ride-status-label">Status</span>
+            <span id="rStatus">idle</span></span>
+    </div>
     <div id="workoutDetails" class="ride-workout" aria-live="polite">
         Select Connect selected sensors to load the workout.
     </div>
-    <div class="ride-live-controls" aria-label="Trainer controls">
-        <button type="button" id="ergBtn" class="button-secondary erg-toggle" aria-pressed="false"
-                aria-describedby="ergStatus" disabled>ERG mode unavailable</button>
-        <span id="ergStatus" class="hint" role="status" aria-live="polite">
-            Connect a controllable trainer to use ERG mode.
-        </span>
+    <!-- The at-a-glance readouts. Big numbers first: power against its
+         target, then the block clock, then the smaller tiles. The chart's
+         own overlay numbers repeat these only in full screen, which hides
+         everything outside the chart panel. -->
+    <div id="rideReadouts" class="ride-readouts">
+        <div class="ride-hero">
+            <div class="ride-hero-card ride-hero-power">
+                <div class="ride-hero-main">
+                    <span class="label">Power</span>
+                    <span class="ride-hero-value"><span id="rPower">0</span><span class="unit">W</span></span>
+                </div>
+                <div class="ride-hero-side">
+                    <span class="ride-hero-target"><span class="label">Target</span>
+                        <span class="ride-hero-target-value"><span id="rTarget">0</span><span class="unit" id="rTargetUnit"> W</span></span></span>
+                    <span id="rIntensityBias" class="intensity-badge" hidden></span>
+                    <div class="ride-target-meter" aria-hidden="true">
+                        <div id="rTargetMeter" class="ride-target-meter-bar"></div>
+                    </div>
+                </div>
+            </div>
+            <div class="ride-hero-card ride-hero-block">
+                <span class="label">Block left</span>
+                <span class="ride-block-value" id="rBlockLeft">0:00</span>
+                <span class="ride-block-sub">Segment <span id="rSeg">0</span> of <span id="rSegCount">0</span><span id="rNextBlock"></span></span>
+                <div class="progress-wrap" title="Workout progress"><div id="rProgress" class="progress-bar"></div></div>
+            </div>
+        </div>
+        <div class="cards ride-tiles">
+            <div class="card ride-tile ride-tile-cadence"><span class="label">Cadence</span><span class="value"><span id="rCad">&mdash;</span><span class="unit">rpm</span></span></div>
+            <div class="card ride-tile ride-tile-hr"><span class="label">Heart rate</span><span class="value"><span id="rHr">&mdash;</span><span class="unit">bpm</span></span></div>
+            <div class="card ride-tile"><span class="label">Elapsed</span><span class="value" id="rElapsed">0:00</span></div>
+            <div class="card ride-tile"><span class="label">Workout left</span><span class="value" id="rWorkoutLeft">0:00</span></div>
+        </div>
     </div>
-    <div class="cards">
-        <div class="card"><span class="label">Status</span><span class="value" id="rStatus">idle</span></div>
-        <div class="card"><span class="label">Target</span><span class="value"><span id="rTarget">0</span><span class="unit" id="rTargetUnit"> W</span><span id="rIntensityBias" class="intensity-badge" hidden></span></span></div>
-        <div class="card"><span class="label">Power</span><span class="value"><span id="rPower">0</span> W</span></div>
-        <div class="card"><span class="label">Cadence</span><span class="value"><span id="rCad">&mdash;</span> rpm</span></div>
-        <div class="card"><span class="label">HR</span><span class="value"><span id="rHr">&mdash;</span> bpm</span></div>
-        <div class="card"><span class="label">Elapsed</span><span class="value" id="rElapsed">0:00</span></div>
-    </div>
-    <div class="progress-wrap"><div id="rProgress" class="progress-bar"></div></div>
-    <p class="hint">Segment <span id="rSeg">0</span>/<span id="rSegCount">0</span>.
-       Hold positive power for 3 seconds to start. The clock pauses after 3 seconds
+    <p class="hint">Hold positive power for 3 seconds to start. The clock pauses after 3 seconds
        without power and resumes when you pedal.</p>
+    <!-- The panel is what goes full screen, so the footer controls (ERG and
+         End ride) live inside it: full screen hides the rest of the page and
+         the rider still has to be able to end the ride from there. -->
     <div id="rideChartPanel" class="ride-chart-block">
+        <div class="ride-chart-card">
         <div class="ride-chart-heading">
             <h3 id="rideChartTitle">Workout metrics</h3>
             <div class="ride-chart-actions">
@@ -131,16 +156,14 @@
                         aria-controls="rideChartPanel" aria-pressed="false">
                     View chart full screen
                 </button>
-                <button type="button" id="endWorkoutBtn" class="button-secondary ride-chart-end"
-                        disabled>
-                    End workout now
-                </button>
             </div>
         </div>
         <!-- Series key and toggles. Built by the page script once the chart
              exists: one chip per series, each carrying its live value. -->
         <div id="rideLegend" class="chart-legend ride-chart-legend"></div>
         <div class="ride-chart-canvas">
+            <!-- Full screen only: the windowed page shows these numbers in
+                 the readouts above. -->
             <div class="ride-chart-clocks" aria-hidden="true">
                 <span><strong id="clockElapsed">0:00</strong><small>Elapsed</small></span>
                 <span><strong id="clockBlock">0:00</strong><small>Block left</small></span>
@@ -179,6 +202,19 @@
                     aria-label="Target and measured power, cadence, and heart rate over workout time"></canvas>
         </div>
         <p id="rideChartSummary" class="sr-only" aria-live="polite"></p>
+        </div>
+        <div class="ride-footer">
+            <div class="ride-live-controls" role="group" aria-label="Trainer controls">
+                <button type="button" id="ergBtn" class="button-secondary erg-toggle" aria-pressed="false"
+                        aria-describedby="ergStatus" disabled>ERG mode unavailable</button>
+                <span id="ergStatus" class="hint" role="status" aria-live="polite">
+                    Connect a controllable trainer to use ERG mode.
+                </span>
+            </div>
+            <button type="button" id="endWorkoutBtn" class="danger ride-end" disabled>
+                End ride
+            </button>
+        </div>
     </div>
 </section>
 
@@ -645,7 +681,7 @@
         document.getElementById("chartHrValue").textContent = metricText(st.hr);
     }
     // The rider's intensity nudge. Shown twice because full screen hides the
-    // cards row: the card badge sits by the target, the chip rides the chart.
+    // readouts: the badge sits by the hero target, the chip rides the chart.
     // Hidden at 0% - "riding it as written" is the absence of a badge.
     var intensityBias = 1;
     var intensityNoteTimer = null;
@@ -704,10 +740,43 @@
         }
         return 0;
     }
+    // What comes after the block being ridden, for the line under the block
+    // clock. Read from the same profile the chart draws, so the two agree.
+    function nextBlockText(elapsed) {
+        for (var i = 0; i < workoutProfile.length; i++) {
+            var block = workoutProfile[i];
+            var start = Number(block.start) || 0, end = Number(block.end) || 0;
+            if (elapsed < start || elapsed >= end) continue;
+            var next = workoutProfile[i + 1];
+            if (!next) return " · last block";
+            var ws = Math.round(Number(next.watts_start) || 0);
+            var we = Math.round(Number(next.watts_end) || 0);
+            var power = next.free ? "max effort"
+                : (ws === we ? ws + " W" : ws + "–" + we + " W");
+            var length = fmtHms((Number(next.end) || 0) - (Number(next.start) || 0));
+            return " · next " + power + " for " + length;
+        }
+        return "";
+    }
+    // Two sets of clocks: the readout tiles on the page, and the overlay on
+    // the chart that only full screen shows (it hides the tiles).
     function setChartClocks(elapsed, total) {
+        var block = fmtHms(blockRemaining(elapsed)), left = fmtHms(total - elapsed);
         document.getElementById("clockElapsed").textContent = fmtHms(elapsed);
-        document.getElementById("clockBlock").textContent = fmtHms(blockRemaining(elapsed));
-        document.getElementById("clockTotal").textContent = fmtHms(total - elapsed);
+        document.getElementById("clockBlock").textContent = block;
+        document.getElementById("clockTotal").textContent = left;
+        document.getElementById("rBlockLeft").textContent = block;
+        document.getElementById("rWorkoutLeft").textContent = left;
+        document.getElementById("rNextBlock").textContent = nextBlockText(elapsed);
+    }
+    // The thin bar under the target: measured power as a share of the
+    // target, full at or above it. A max-effort block has no target to fill.
+    function renderTargetMeter(st) {
+        var bar = document.getElementById("rTargetMeter");
+        var target = finiteNumber(st.target_watts), power = finiteNumber(st.power);
+        var ratio = !st.target_free && target > 0 && power != null ? power / target : 0;
+        bar.style.width = (Math.max(0, Math.min(ratio, 1)) * 100) + "%";
+        bar.parentNode.hidden = !!st.target_free;
     }
     // Rolling means are maintained incrementally: the traces run to thousands of
     // points over a long workout and this recomputes on every 1 Hz sample, so
@@ -1431,6 +1500,7 @@
             st.target_free ? "MAX" : st.target_watts;
         document.getElementById("rTargetUnit").hidden = !!st.target_free;
         renderIntensityBias(st.intensity_bias);
+        renderTargetMeter(st);
         document.getElementById("rPower").textContent = st.power;
         document.getElementById("rCad").textContent = st.cadence == null ? "—" : st.cadence;
         document.getElementById("rHr").textContent = st.hr == null ? "—" : st.hr;
@@ -1762,7 +1832,7 @@
             return typeof text === "string" && text.trim() !== "";
         });
         if (!messages.length) return false;
-        var cards = document.querySelector(".ride-live .cards");
+        var cards = document.getElementById("rideReadouts");
         if (!cards) return false;
 
         var notice = document.createElement("div");
