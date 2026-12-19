@@ -493,6 +493,22 @@
     var rideElapsed = 0;
     var WORKOUT_BLOCKS_PLUGIN = {
         id: "workoutBlocks",
+        // Colours are resolved here, before the constructor's first draw:
+        // with animation off Chart.js paints synchronously inside `new
+        // Chart`, so anything assigned after it returns is too late and the
+        // preview opened blank. Read once per chart, not per frame -
+        // getComputedStyle forces a style resolution and the blocks repaint
+        // on every 1 Hz sample.
+        beforeInit: function (chart) {
+            chart.$blockColors = {
+                past: cssVar("--chart-block-past"),
+                future: cssVar("--chart-block"),
+                current: tokenAlpha("--accent", 0.14),
+                currentEdge: cssVar("--accent"),
+                free: tokenAlpha("--chart-block-past", 0.45),
+                freeCurrent: tokenAlpha("--accent", 0.16)
+            };
+        },
         beforeDatasetsDraw: function (chart) {
             var colors = chart.$blockColors;
             var xs = chart.scales.x, ys = chart.scales.y, area = chart.chartArea;
@@ -801,16 +817,6 @@
                     tension: 0.25, order: 2}
             ]}, options: chartOptions(workoutDuration, peakTarget),
             plugins: [WORKOUT_BLOCKS_PLUGIN]});
-        // Read once per ride, not per frame: getComputedStyle forces a style
-        // resolution and the blocks repaint on every 1 Hz sample.
-        rideChart.$blockColors = {
-            past: cssVar("--chart-block-past"),
-            future: cssVar("--chart-block"),
-            current: tokenAlpha("--accent", 0.14),
-            currentEdge: cssVar("--accent"),
-            free: tokenAlpha("--chart-block-past", 0.45),
-            freeCurrent: tokenAlpha("--accent", 0.16)
-        };
         renderRideLegend();
     }
     function appendOrReplace(points, point) {

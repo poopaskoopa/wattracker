@@ -2421,3 +2421,41 @@ def test_navigation_feedback(page, live_server):
         add.click()
     assert page.evaluate("sessionStorage.feedback") == "Working…"
     assert not feedback.is_visible()
+
+
+def test_ride_preview_paints_the_prescribed_blocks_on_first_draw(
+    page, live_server, console_errors
+):
+    """The prescription must be on the plot the moment the chart exists.
+
+    The blocks behind the ride chart's traces are painted by a canvas plugin
+    that needs its colours resolved. With animation off, Chart.js draws
+    synchronously inside ``new Chart(...)``, so colours assigned after the
+    constructor returned arrived too late: the Just ride preview opened as an
+    empty plot, and stayed empty until a sample or a resize forced a redraw.
+    Nothing here triggers either - the pixels come from the first draw.
+    """
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click('[data-ride-mode="just"]')
+    page.wait_for_function(
+        "() => { const c = window.Chart && Chart.getChart('rideChart');"
+        " return !!(c && c.chartArea && c.data.datasets[0].data.length); }",
+        timeout=10_000,
+    )
+    filled = page.evaluate(
+        """() => {
+            const c = Chart.getChart('rideChart');
+            const a = c.chartArea, r = c.currentDevicePixelRatio || 1;
+            // One row just above the zero line: every targeted block covers
+            // it, and no gridline or trace does.
+            const y = Math.round((a.bottom - 4) * r);
+            const x0 = Math.round(a.left * r), w = Math.round((a.right - a.left) * r);
+            const px = c.ctx.getImageData(x0, y, w, 1).data;
+            let n = 0;
+            for (let i = 3; i < px.length; i += 4) if (px[i] > 0) n++;
+            return n / w;
+        }"""
+    )
+    assert filled > 0.5, f"prescribed blocks not painted on first draw ({filled:.0%} of row)"
+    _assert_clean(console_errors, "/ride just-ride preview blocks")
