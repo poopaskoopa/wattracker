@@ -214,7 +214,7 @@ function datasetsFor(spec, lo, hi) {
         {
             label: "Weekly",
             data: dense.slice(lo, hi + 1).map((w) => w[spec.key]),
-            backgroundColor: tokenAlpha(spec.token, 0.45),
+            backgroundColor: tokenAlpha(spec.token, 0.4),
             borderWidth: 0,
             order: 2,
             pointStyle: "rect",
@@ -225,7 +225,7 @@ function datasetsFor(spec, lo, hi) {
             data: (means[spec.key] || []).slice(lo, hi + 1),
             borderColor: color,
             backgroundColor: color,
-            borderWidth: 2,
+            borderWidth: 2.5,
             tension: 0.3,
             pointRadius: 0,
             pointHoverRadius: 4,

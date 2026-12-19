@@ -31,7 +31,8 @@
             actualWkg: values(wkg),
             backgroundColor: color,
             borderColor: color,
-            borderWidth: 2,
+            borderWidth: 0,
+            borderRadius: 6,
             barPercentage: 0.78,
             categoryPercentage: 0.76
         };
@@ -110,6 +111,10 @@
                 x: {
                     beginAtZero: true,
                     max: 120,
+                    // The percent scale is this chart's value axis, and it
+                    // runs horizontally: keep its gridlines, which the theme
+                    // drops for index axes only.
+                    grid: {display: true},
                     ticks: {
                         callback: function (value) {
                             return value <= 100 ? value + "%" : "";

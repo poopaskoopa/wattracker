@@ -313,7 +313,8 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'state === "connecting" || !bleAvailable' in r.text
     assert "if (!resp.ok)" in r.text
     assert "Wake or spin the device" in r.text
-    assert 'text: "Workout time"' in r.text
+    # The mm:ss ticks name the time axis; the soft-glass chart drops the title.
+    assert 'text: "Workout time"' not in r.text
     assert "min: 0, max: duration" in r.text
     # The axis reads as a clock (mm:ss, h:mm:ss past the hour), not decimal minutes.
     assert "callback: fmtAxisTime" in r.text
@@ -334,17 +335,15 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     # only as a faint point-less ghost behind it.
     assert '{label: "Measured power (" + POWER_SMOOTH_S + "s)", data: smoothPower, yAxisID: "y"' in r.text
     assert '{label: "Measured power (raw)", data: livePower, yAxisID: "y"' in r.text
-    assert 'borderColor: tokenAlpha("--s-2", 0.40), pointRadius: 0' in r.text
+    assert 'borderColor: tokenAlpha("--s-power", 0.22), pointRadius: 0' in r.text
     assert "var POWER_SMOOTH_S = 3, METRIC_SMOOTH_S = 5;" in r.text
     assert "function smoothedValue(state, x, y)" in r.text
-    # The live traces are full-opacity. The 0.7 they used to carry was tuned
-    # to take the glare off the old near-white brights; against the darker
-    # series tokens it only cost contrast, putting heart rate under the 3:1
-    # floor on the panel that gets read from the bike.
-    assert 'borderColor: cssVar("--s-2")' in r.text
-    assert 'borderColor: cssVar("--s-3")' in r.text
+    # The live traces are full-opacity: power is white (the primary trace,
+    # with a soft fill), heart rate red, cadence light blue.
+    assert 'primaryLine("--s-power", {fillAlpha: 0.18})' in r.text
+    assert 'borderColor: cssVar("--s-cadence")' in r.text
     assert 'borderColor: cssVar("--s-hr")' in r.text
-    assert 'tokenAlpha("--s-3"' not in r.text
+    assert 'tokenAlpha("--s-cadence"' not in r.text
     assert 'tokenAlpha("--s-hr"' not in r.text
     assert 'id="rideChartTitle"' in r.text
     assert 'workout.name || "Workout metrics"' in r.text
@@ -360,29 +359,37 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'id="clockElapsed"' in r.text
     assert 'id="clockBlock"' in r.text
     assert 'id="clockTotal"' in r.text
-    # Intermediate gridlines exist only as intermediate ticks in Chart.js v4.
-    assert "grid: {drawTicks: true, tickLength: 8, tickColor: tickMark, color: gridLine}" in r.text
+    # One faint horizontal grid, from the power axis only.
+    assert "grid: {color: gridLine}" in r.text
     assert "function timeStepSize(duration)" in r.text
     assert "stepSize: timeStepSize(duration)" in r.text
     # A fixed watt step would give an easy 110 W ride three gridlines, so the
     # step is chosen from the live range once the data limits are known.
     assert "function powerStepSize(max)" in r.text
     assert "scale.options.ticks.stepSize = powerStepSize(scale.max);" in r.text
-    assert "stepSize: 50, maxTicksLimit: 14" in r.text
-    # With no cadence or HR sensor the right-hand axis has no data and would
-    # otherwise collapse to a 0-1 scale.
-    assert 'metrics: {beginAtZero: true, position: "right", suggestedMax: 200,' in r.text
+    assert "stepSize: 50, maxTicksLimit: 8" in r.text
+    # Heart rate and cadence each have their own right-hand scale; without a
+    # sensor neither collapses to a 0-1 range.
+    assert 'yHr: {position: "right", suggestedMin: 50, suggestedMax: 190,' in r.text
+    assert 'yCadence: {position: "right", beginAtZero: true, suggestedMax: 240,' in r.text
     # setupWorkout is destructive, so a preview response that arrives after the
     # rider changed mode or duration again must be discarded.
     assert "var previewToken = 0;" in r.text
     assert "var token = ++previewToken;" in r.text
     assert "if (token !== previewToken || !justRide()) return;" in r.text
-    assert "grid: {drawOnChartArea: false, drawTicks: true, tickLength: 8," in r.text
-    assert "borderDash: [8, 4]" in r.text
-    assert '{label: "Cadence", data: smoothCadence, yAxisID: "metrics"' in r.text
-    assert '{label: "Heart rate", data: smoothHr, yAxisID: "metrics"' in r.text
-    assert 'metrics: {beginAtZero: true, position: "right"' in r.text
-    assert 'text: "Cadence (rpm) / Heart rate (bpm)"' in r.text
+    assert r.text.count("grid: {drawOnChartArea: false}") == 2
+    assert '{label: "Cadence", data: smoothCadence, yAxisID: "yCadence"' in r.text
+    assert '{label: "Heart rate", data: smoothHr, yAxisID: "yHr"' in r.text
+    assert 'yAxisID: "metrics"' not in r.text
+    # The prescription is drawn as blocks behind the traces (past / future /
+    # current block), and the legend chips toggle every series.
+    assert "var WORKOUT_BLOCKS_PLUGIN = {" in r.text
+    assert "plugins: [WORKOUT_BLOCKS_PLUGIN]" in r.text
+    assert 'past: cssVar("--chart-block-past")' in r.text
+    assert 'future: cssVar("--chart-block")' in r.text
+    assert 'id="rideLegend"' in r.text
+    assert "function renderRideLegend()" in r.text
+    assert "legend: {display: false}" in r.text
     assert "appendSmoothed(liveHr" in r.text
     assert "if (rideChart) {" in r.text
     assert "rideChart.destroy();" in r.text
@@ -390,8 +397,7 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "pointRadius: 2.5" not in r.text
     assert "pointHoverRadius: 4" in r.text
     # The target is a prescription of steps and ramps: it must not be rounded.
-    assert "borderDash: [8, 4], tension: 0, order: 0" in r.text
-    assert "borderWidth: 3" in r.text
+    assert "showLine: false, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,\n                    tension: 0, order: 5" in r.text
     assert 'id="chartFullscreenBtn"' in r.text
     assert 'aria-controls="rideChartPanel"' in r.text
     assert "panel.requestFullscreen || panel.webkitRequestFullscreen" in r.text
@@ -626,8 +632,8 @@ def test_ride_chart_styles_support_live_metrics_and_fullscreen(client):
     assert r.status_code == 200
     assert ".ride-chart-metrics strong" in r.text
     assert "font-size: 28px" in r.text
-    assert ".ride-chart-metrics .metric-power { color: var(--s-2); }" in r.text
-    assert ".ride-chart-metrics .metric-cadence { color: var(--s-3); }" in r.text
+    assert ".ride-chart-metrics .metric-power { color: var(--s-power); }" in r.text
+    assert ".ride-chart-metrics .metric-cadence { color: var(--s-cadence); }" in r.text
     assert ".ride-chart-metrics .metric-heart-rate { color: var(--s-hr); }" in r.text
     assert ".ride-chart-block:fullscreen" in r.text
     assert ".ride-chart-fullscreen-fallback" in r.text
@@ -672,10 +678,10 @@ def test_ride_chart_device_indicator_styles(client):
     assert r.status_code == 200
     assert ".ride-chart-devices { position: absolute; z-index: 2; right: 0.35rem;" in r.text
     assert "pointer-events: none" in r.text
-    assert '.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-2);' in r.text
+    assert '.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-power);' in r.text
     assert '.ride-chart-devices .device-chip[data-role="hr"] { --device-color: var(--s-hr);' in r.text
     assert '.ride-chart-devices .device-chip[data-role="trainer"] { --device-color: var(--ok);' in r.text
-    assert '.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-3);' in r.text
+    assert '.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-cadence);' in r.text
     assert ".ride-chart-devices .device-chip.device-lit" in r.text
     assert ".ride-chart-chip.erg-dark, .ride-chart-chip.device-dark" in r.text
     assert ".ride-chart-devices .device-chip[hidden] { display: none; }" in r.text

@@ -258,42 +258,64 @@ function schedulePanelAlign(charts) {
 
     var d = Chart.defaults;
 
-    var TEXT = cssVar("--text", "#e6e6e6");
-    var TEXT_BRIGHT = cssVar("--text-bright", "#f5f7fa");
-    var MUTED = cssVar("--muted", "#8a94a0");
-    var PANEL = cssVar("--panel", "#1a2028");
-    var BORDER = cssVar("--surface-border", "#2a333d");
-    var GRID = cssVar("--grid", "rgba(255,255,255,.07)");
+    var TEXT = cssVar("--text", "#eef1f6");
+    var TEXT_BRIGHT = cssVar("--text-bright", "#f8fafc");
+    var MUTED = cssVar("--muted", "#9aa3b2");
+    // Tooltips sit one step above the panel they float over, with no outline:
+    // the fill step is the edge, the same rule the soft-glass cards follow.
+    var RAISED = cssVar("--surface-2", "#1e2330");
+    var GRID = cssVar("--chart-grid", "#222836");
     var AXIS = cssVar("--axis", "rgba(255,255,255,.20)");
-    // Tooltip corner: same step as the small chrome radius so the tooltip reads
-    // as part of the UI, not as a Chart.js artifact. parseInt drops the "px".
-    var R_SM = parseInt(cssVar("--r-sm", "4px"), 10) || 4;
+    var R_MD = parseInt(cssVar("--r-md", "12px"), 10) || 12;
+    var FONT = cssVar("--font-sans",
+        "Manrope, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif")
+        // The token is written across two lines in style.css; a canvas font
+        // string wants it on one.
+        .replace(/\s+/g, " ");
 
     // ---------------------------------------------------------------- type
-    // Match the body stack exactly: a chart label in the browser's default
-    // Helvetica next to page text in -apple-system is the loudest "this widget
-    // is not part of the page" signal there is. 12px is one step under body
-    // text - chart labels are reference, not content.
-    d.font.family = "-apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif";
-    d.font.size = 12;
+    // Same stack as the page (Manrope first), so chart labels are visibly the
+    // same type as the text around them. 11px: ticks are reference, not
+    // content, and the soft-glass look keeps them small and quiet.
+    d.font.family = FONT;
+    d.font.size = 11;
 
-    // Chart.js ships `color: #666`, chosen for a white page: on --panel it is
-    // barely legible. --muted is the default ink for everything Chart.js draws
-    // that we do not override below (ticks, radial point labels, legend text
-    // before the legend block re-raises it).
+    // Muted ink for everything Chart.js draws that is not overridden below.
     d.color = MUTED;
 
+    // ------------------------------------------------------------- motion
+    // Charts only ever animate as decoration, so a rider who asked the OS for
+    // less motion gets none at all. Everyone else gets a short ease-out
+    // rather than the stock one-second bounce.
+    var reduceMotion = false;
+    try {
+        reduceMotion = window.matchMedia &&
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch (e) { /* very old engine: animate */ }
+    if (reduceMotion) {
+        d.animation = false;
+        d.transitions.active.animation.duration = 0;
+        d.transitions.resize.animation.duration = 0;
+    } else {
+        d.animation.duration = 450;
+        d.animation.easing = "easeOutQuart";
+    }
+    window.chartReducedMotion = reduceMotion;
+
     // ------------------------------------------------------------- scales
-    // Stock grid is rgba(0,0,0,0.1) - invisible on a dark panel, which is why
-    // three of the four existing charts had no readable y grid at all. The axis
-    // line is deliberately ~3x stronger than the grid: one line frames the
-    // plot, the rest sit behind the data.
+    // Soft-glass chart chrome: a few faint horizontal gridlines, no axis
+    // lines, no frame. The data is the only thing on the plot with weight.
+    // Ticks are small and muted; axis titles are quieter still.
     function applyScaleDefaults(scale) {
         if (!scale) return;
-        scale.grid = Object.assign({}, scale.grid, { color: GRID });
-        scale.border = Object.assign({}, scale.border, { color: AXIS });
-        scale.ticks = Object.assign({}, scale.ticks, { color: MUTED });
-        scale.title = Object.assign({}, scale.title, { color: TEXT });
+        scale.grid = Object.assign({}, scale.grid, {
+            color: GRID, drawTicks: false, tickLength: 0,
+        });
+        scale.border = Object.assign({}, scale.border, { display: false });
+        scale.ticks = Object.assign({}, scale.ticks, { color: MUTED, padding: 8 });
+        scale.title = Object.assign({}, scale.title, {
+            color: MUTED, font: { size: 11, weight: "600" }, padding: { top: 6, bottom: 2 },
+        });
     }
     // `defaults.scale` is the root every scale type falls back to, but each
     // registered type (linear, logarithmic, category, time, radialLinear, ...)
@@ -304,58 +326,137 @@ function schedulePanelAlign(charts) {
         applyScaleDefaults(d.scales[type]);
     });
 
+    // No vertical gridlines. Chart.js merges `overrides[chartType].scales`
+    // into every scale it builds - keyed `_index_` for the axis the data is
+    // laid out along (x for a line or column chart, y for a horizontal bar),
+    // or by axis id where the type does not use the index key (scatter). The
+    // merge only fills keys a chart left unset, so a chart that wants its
+    // index grid back says `grid: {display: true}`.
+    ["line", "bar", "scatter", "bubble"].forEach(function (type) {
+        var o = Chart.overrides[type];
+        if (!o) return;
+        o.scales = o.scales || {};
+        var key = o.scales._index_ ? "_index_" : "x";
+        o.scales[key] = o.scales[key] || {};
+        o.scales[key].grid = Object.assign({}, o.scales[key].grid, { display: false });
+    });
+
     // ----------------------------------------------------------- geometry
-    // Stock line width is 3, which at these chart heights (120-200px) is a
-    // blobby ribbon that hides its own detail; 2 still reads at a glance from
-    // the bike. tension 0 because a spline literally invents values between
-    // samples - on daily CTL/ATL that is a fabricated curve.
+    // 2px with rounded joins and caps for secondary series; a chart's primary
+    // series sets 2.5 itself (see `primaryLine`). tension stays 0 by default
+    // because a spline invents values between samples; series that are
+    // continuous by nature opt in with monotone interpolation, which bends
+    // between points but never overshoots them.
     d.elements.line.borderWidth = 2;
     d.elements.line.tension = 0;
-    // Dense time series: a dot per sample is noise. Radius 0 draws the line
-    // only; hoverRadius 4 brings the dot back under the cursor so the hovered
-    // sample is still identifiable. A chart that genuinely plots discrete
-    // observations (e.g. recorded FTP points) sets pointRadius itself.
+    d.elements.line.borderJoinStyle = "round";
+    d.elements.line.borderCapStyle = "round";
+    // No dot per sample; the hovered sample gets one, ringed in the panel
+    // colour so it lifts off the line.
     d.elements.point.radius = 0;
     d.elements.point.hoverRadius = 4;
-    // Bars get a soft top only: rounding the seated end would lift the bar off
-    // its baseline and break the length encoding.
-    d.elements.bar.borderRadius = 4;
-    d.elements.bar.borderSkipped = "bottom";
+    d.elements.point.hoverBorderWidth = 2;
+    d.elements.point.hoverBorderColor = cssVar("--panel", "#151922");
+    // Bars: rounded at the value end only. `start` is the base side in either
+    // orientation; rounding the seated end would lift the bar off its baseline
+    // and break the length encoding.
+    d.elements.bar.borderRadius = 6;
+    d.elements.bar.borderSkipped = "start";
+    d.elements.bar.borderWidth = 0;
 
     // ------------------------------------------------------------ tooltip
-    // The stock tooltip is a white box with black text and 40px colour
-    // rectangles - a light-theme widget dropped on a dark page. Rebuild it as a
-    // panel: same fill, same hairline and same radius as every other surface.
-    d.plugins.tooltip.backgroundColor = PANEL;
-    d.plugins.tooltip.borderColor = BORDER;
-    d.plugins.tooltip.borderWidth = 1;
+    // A raised soft-glass card: one step above the panel, 12px corners, no
+    // outline, page type.
+    d.plugins.tooltip.backgroundColor = RAISED;
+    d.plugins.tooltip.borderColor = "rgba(0,0,0,0)";
+    d.plugins.tooltip.borderWidth = 0;
     d.plugins.tooltip.titleColor = TEXT_BRIGHT;
     d.plugins.tooltip.bodyColor = TEXT;
     d.plugins.tooltip.footerColor = MUTED;
-    d.plugins.tooltip.padding = 10;
-    d.plugins.tooltip.cornerRadius = R_SM;
+    d.plugins.tooltip.titleFont = { family: FONT, size: 12, weight: "700" };
+    d.plugins.tooltip.bodyFont = { family: FONT, size: 12, weight: "500" };
+    d.plugins.tooltip.footerFont = { family: FONT, size: 11, weight: "500" };
+    d.plugins.tooltip.padding = { x: 12, y: 10 };
+    d.plugins.tooltip.cornerRadius = R_MD;
+    d.plugins.tooltip.caretSize = 0;
+    d.plugins.tooltip.caretPadding = 10;
+    d.plugins.tooltip.titleMarginBottom = 6;
+    d.plugins.tooltip.boxPadding = 6;
     // Keep the colour key - with several series in one index-mode tooltip you
-    // cannot tell the rows apart without it - but as an 8px dot matching the
-    // series, not the stock 40x40 slab that dominates the row it labels.
+    // cannot tell the rows apart without it - as an 8px dot matching the
+    // series, not the stock 40x40 slab.
     d.plugins.tooltip.displayColors = true;
     d.plugins.tooltip.usePointStyle = true;
     d.plugins.tooltip.boxWidth = 8;
     d.plugins.tooltip.boxHeight = 8;
 
     // ------------------------------------------------------------- legend
-    // Deliberately NOT `display: false`. Charts that have not yet been migrated
-    // to the HTML `.chart-legend` still rely on the built-in legend, and turning
-    // it off globally would silently strip their only series key. Style it
-    // instead: same 8px dot as the tooltip, and legend text back up to --text
-    // (it inherits d.color = --muted otherwise, which is too quiet for a
-    // control you are meant to click).
+    // Deliberately NOT `display: false`. Charts that still use the built-in
+    // legend (the volume page) rely on it as their only series key. Style it
+    // to match the HTML `.chart-legend` chips as closely as canvas allows.
     d.plugins.legend.labels.usePointStyle = true;
     d.plugins.legend.labels.boxWidth = 8;
     d.plugins.legend.labels.boxHeight = 8;
+    d.plugins.legend.labels.padding = 14;
     d.plugins.legend.labels.color = TEXT;
+    d.plugins.legend.labels.font = { family: FONT, size: 12, weight: "600" };
 
     // Titles that are drawn by Chart.js (not by our HTML) use full-strength ink.
     d.plugins.title.color = TEXT;
+
+    // Charts are usually built before the Manrope webfont finishes loading,
+    // and a canvas does not re-render itself when it does - its labels would
+    // stay in the fallback face. One redraw once the page's fonts are in.
+    if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(function () {
+            Object.keys(Chart.instances || {}).forEach(function (id) {
+                var c = Chart.instances[id];
+                try { if (c && c.ctx) c.update("none"); } catch (e) { /* torn down */ }
+            });
+        });
+    }
+
+    // ---------------------------------------------------- series helpers
+    // Soft vertical gradient under a series: the token at `alpha` along the
+    // top of the plot fading to transparent at the bottom. Returned as a
+    // scriptable `backgroundColor`, because the gradient has to be built
+    // against the chart area, which only exists after layout (and moves on
+    // every resize). Cached per chart-area height so it is not rebuilt on
+    // every frame.
+    function gradientFill(token, alpha) {
+        var top = alpha == null ? 0.2 : alpha;
+        var cache = { key: null, value: null };
+        return function (context) {
+            var chart = context.chart;
+            var area = chart.chartArea;
+            if (!area) return tokenAlpha(token, top * 0.5);
+            var key = area.top + ":" + area.bottom;
+            if (cache.key === key) return cache.value;
+            var g = chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
+            g.addColorStop(0, tokenAlpha(token, top));
+            g.addColorStop(1, tokenAlpha(token, 0));
+            cache.key = key;
+            cache.value = g;
+            return g;
+        };
+    }
+
+    // Styling for a chart's one primary line series: heavier stroke, soft
+    // gradient fill to the axis floor. Spread into the dataset - per-chart
+    // keys (data, axis, order) stay with the caller.
+    function primaryLine(token, opts) {
+        var o = opts || {};
+        return {
+            borderColor: cssVar(token),
+            backgroundColor: gradientFill(token, o.fillAlpha),
+            pointBackgroundColor: cssVar(token),
+            borderWidth: 2.5,
+            fill: o.fill == null ? "start" : o.fill,
+        };
+    }
+
+    window.gradientFill = gradientFill;
+    window.primaryLine = primaryLine;
 
     // --------------------------------------------------- linked crosshair
     // Splitting a dual-axis chart into two stacked panels (see docs/ui-refresh

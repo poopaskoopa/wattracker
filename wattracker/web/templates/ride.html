@@ -137,6 +137,9 @@
                 </button>
             </div>
         </div>
+        <!-- Series key and toggles. Built by the page script once the chart
+             exists: one chip per series, each carrying its live value. -->
+        <div id="rideLegend" class="chart-legend ride-chart-legend"></div>
         <div class="ride-chart-canvas">
             <div class="ride-chart-clocks" aria-hidden="true">
                 <span><strong id="clockElapsed">0:00</strong><small>Elapsed</small></span>
@@ -411,7 +414,7 @@
     function powerStepSize(max) {
         var steps = [10, 20, 25, 50, 100, 200];
         for (var i = 0; i < steps.length; i++) {
-            if (max / steps[i] <= 12) return steps[i];
+            if (max / steps[i] <= 7) return steps[i];
         }
         return steps[steps.length - 1];
     }
@@ -427,44 +430,205 @@
         return Math.ceil(peakTarget / 0.65 / 50) * 50;
     }
     function chartOptions(duration, peakTarget) {
-        var axisText = cssVar("--text-bright", "#f5f7fa");
-        var titleText = cssVar("--text", "#e6e6e6");
-        var tickMark = cssVar("--muted", "#8a94a0");
-        var gridLine = cssVar("--grid-strong", "rgba(255, 255, 255, 0.14)");
-        var axisFont = {size: 15, weight: "600"};
-        var titleFont = {size: 14, weight: "700"};
+        // Soft-glass chrome from chart-theme.js (faint horizontal grid only,
+        // no axis lines or frame). The ride chart is read at arm's length from
+        // the bike, so its tick labels are a step larger and heavier than the
+        // analysis pages' - but still muted, so the traces lead.
+        var tickInk = cssVar("--muted", "#9aa3b2");
+        var gridLine = cssVar("--chart-grid", "#222836");
+        var hrInk = cssVar("--s-hr");
+        var cadenceInk = cssVar("--s-cadence");
+        var axisFont = {size: 13, weight: "600"};
+        var unitFont = {size: 12, weight: "700"};
         return {responsive: true, maintainAspectRatio: false, animation: false,
-            parsing: false, plugins: {legend: {display: true},
+            parsing: false, plugins: {legend: {display: false},
                 decimation: {enabled: true, algorithm: "lttb", samples: 1000, threshold: 2000}},
+            interaction: {mode: "nearest", axis: "x", intersect: false},
+            // The ERG and sensor chips sit over the bottom corners of the
+            // canvas; keep the time ticks clear of them.
+            layout: {padding: {bottom: 22}},
             scales: {
-            x: {type: "linear", title: {display: true, text: "Workout time",
-                    color: titleText, font: titleFont},
-                min: 0, max: duration,
-                grid: {drawTicks: true, tickLength: 8, tickColor: tickMark, color: gridLine},
-                ticks: {color: axisText, font: axisFont, callback: fmtAxisTime,
+            // The mm:ss ticks say what this axis is; no title needed.
+            x: {type: "linear", min: 0, max: duration,
+                ticks: {color: tickInk, font: axisFont, callback: fmtAxisTime,
                     stepSize: timeStepSize(duration), maxTicksLimit: 14,
                     autoSkip: true, maxRotation: 0}},
             y: {beginAtZero: true, position: "left",
                 suggestedMax: powerAxisMax(peakTarget),
-                title: {display: true, text: "Power (W)", color: titleText, font: titleFont},
+                title: {display: true, text: "W", color: tickInk, font: unitFont},
                 // The watt range is only known once the ride produces data, so
                 // the step is chosen here (after the limits, before the ticks
                 // are built) instead of being frozen when the chart is created.
                 afterDataLimits: function (scale) {
                     scale.options.ticks.stepSize = powerStepSize(scale.max);
                 },
-                ticks: {color: axisText, font: axisFont, stepSize: 50, maxTicksLimit: 14},
-                grid: {drawTicks: true, tickLength: 8, tickColor: tickMark, color: gridLine}},
-            // Without a cadence or HR sensor this axis has no data and would
-            // collapse to a 0-1 scale, which reads as broken; 200 covers both
-            // plausible rpm and bpm ranges.
-            metrics: {beginAtZero: true, position: "right", suggestedMax: 200,
-                title: {display: true, text: "Cadence (rpm) / Heart rate (bpm)",
-                    color: titleText, font: titleFont},
-                ticks: {color: axisText, font: axisFont, stepSize: 20, maxTicksLimit: 14},
-                grid: {drawOnChartArea: false, drawTicks: true, tickLength: 8,
-                    tickColor: tickMark}}
+                ticks: {color: tickInk, font: axisFont, stepSize: 50, maxTicksLimit: 8},
+                grid: {color: gridLine}},
+            // Heart rate and cadence each get their own scale, ticks in the
+            // series colour, so all three traces share one plot and each is
+            // still readable against its own units. The ranges are chosen to
+            // band them: at typical riding values heart rate sits in the upper
+            // third, cadence in the lower half, and power in between. They
+            // are suggestions, so a reading outside still expands the scale -
+            // and without a sensor the axis keeps a sane range instead of
+            // collapsing to 0-1.
+            yHr: {position: "right", suggestedMin: 50, suggestedMax: 190,
+                title: {display: true, text: "bpm", color: hrInk, font: unitFont},
+                ticks: {color: hrInk, font: axisFont, maxTicksLimit: 6},
+                grid: {drawOnChartArea: false}},
+            yCadence: {position: "right", beginAtZero: true, suggestedMax: 240,
+                title: {display: true, text: "rpm", color: cadenceInk, font: unitFont},
+                ticks: {color: cadenceInk, font: axisFont, maxTicksLimit: 6},
+                grid: {drawOnChartArea: false}}
         }};
+    }
+    // The prescription drawn as blocks behind the traces: one rounded-top
+    // shape per block (a ramp keeps its slope), so measured power reads
+    // directly against what was asked for. Blocks already ridden are a lifted
+    // grey, blocks still to come barely leave the panel, and the block being
+    // ridden is the accent - translucent, with a solid top edge, so the white
+    // power line stays legible across it. An untargeted (max effort) block
+    // has no prescribed watts, so it is a faint full-height band instead of a
+    // step. Hidden with the "Target" legend chip.
+    var rideElapsed = 0;
+    var WORKOUT_BLOCKS_PLUGIN = {
+        id: "workoutBlocks",
+        // Colours are resolved here, before the constructor's first draw:
+        // with animation off Chart.js paints synchronously inside `new
+        // Chart`, so anything assigned after it returns is too late and the
+        // preview opened blank. Read once per chart, not per frame -
+        // getComputedStyle forces a style resolution and the blocks repaint
+        // on every 1 Hz sample.
+        beforeInit: function (chart) {
+            chart.$blockColors = {
+                past: cssVar("--chart-block-past"),
+                future: cssVar("--chart-block"),
+                current: tokenAlpha("--accent", 0.14),
+                currentEdge: cssVar("--accent"),
+                free: tokenAlpha("--chart-block-past", 0.45),
+                freeCurrent: tokenAlpha("--accent", 0.16)
+            };
+        },
+        beforeDatasetsDraw: function (chart) {
+            var colors = chart.$blockColors;
+            var xs = chart.scales.x, ys = chart.scales.y, area = chart.chartArea;
+            if (!colors || !xs || !ys || !area || !chart.isDatasetVisible(0)) return;
+            var ctx = chart.ctx;
+            var base = Math.min(area.bottom, ys.getPixelForValue(0));
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(area.left, area.top, area.right - area.left, area.bottom - area.top);
+            ctx.clip();
+            workoutProfile.forEach(function (block) {
+                var start = Number(block.start) || 0, end = Number(block.end) || 0;
+                if (!(end > start)) return;
+                var x0 = xs.getPixelForValue(start) + 1, x1 = xs.getPixelForValue(end) - 1;
+                if (x1 - x0 < 1) { x0 -= 0.5; x1 += 0.5; }
+                var current = rideElapsed >= start && rideElapsed < end;
+                var past = rideElapsed >= end;
+                if (block.free) {
+                    ctx.fillStyle = current ? colors.freeCurrent : colors.free;
+                    ctx.fillRect(x0, area.top, x1 - x0, base - area.top);
+                    return;
+                }
+                var y0 = ys.getPixelForValue(Number(block.watts_start) || 0);
+                var y1 = ys.getPixelForValue(Number(block.watts_end) || 0);
+                var r = Math.max(0, Math.min(6, (x1 - x0) / 2, base - y0, base - y1));
+                ctx.beginPath();
+                ctx.moveTo(x0, base);
+                ctx.arcTo(x0, y0, x1, y1, r);
+                ctx.arcTo(x1, y1, x1, base, r);
+                ctx.lineTo(x1, base);
+                ctx.closePath();
+                ctx.fillStyle = current ? colors.current : (past ? colors.past : colors.future);
+                ctx.fill();
+                if (current) {
+                    ctx.beginPath();
+                    ctx.moveTo(x0, y0);
+                    ctx.lineTo(x1, y1);
+                    ctx.lineWidth = 2;
+                    ctx.lineCap = "round";
+                    ctx.strokeStyle = colors.currentEdge;
+                    ctx.stroke();
+                }
+            });
+            ctx.restore();
+        }
+    };
+    // Legend chips for the ride chart. A plain click toggles one series (the
+    // built-in legend this replaces did the same); measured power is one chip
+    // over both its smoothed line and its raw ghost.
+    var RIDE_LEGEND = [
+        {key: "power", label: "Power", unit: "W", token: "--s-power", datasets: [1, 2]},
+        {key: "target", label: "Target", unit: "W", token: "--chart-block-past", datasets: [0]},
+        {key: "hr", label: "Heart rate", unit: "bpm", token: "--s-hr", datasets: [4]},
+        {key: "cadence", label: "Cadence", unit: "rpm", token: "--s-cadence", datasets: [3]}
+    ];
+    var rideLegendValues = {};
+    function renderRideLegend() {
+        var container = document.getElementById("rideLegend");
+        if (!container) return;
+        container.replaceChildren();
+        if (!rideChart) return;
+        RIDE_LEGEND.forEach(function (entry) {
+            var visible = entry.datasets.some(function (i) { return rideChart.isDatasetVisible(i); });
+            var item = document.createElement("span");
+            item.className = "legend-item" + (visible ? "" : " off");
+            item.setAttribute("role", "button");
+            item.tabIndex = 0;
+            item.setAttribute("aria-pressed", visible ? "true" : "false");
+            item.title = "Show or hide " + entry.label.toLowerCase();
+            var swatch = document.createElement("span");
+            swatch.className = "legend-swatch";
+            swatch.style.background = entry.key === "target"
+                ? cssVar("--accent") : cssVar(entry.token);
+            swatch.setAttribute("aria-hidden", "true");
+            var label = document.createElement("span");
+            label.className = "legend-label";
+            label.textContent = entry.label;
+            var value = document.createElement("span");
+            value.className = "legend-value";
+            value.dataset.series = entry.key;
+            item.append(swatch, label, value);
+            function toggle() {
+                var on = !visible;
+                entry.datasets.forEach(function (i) { rideChart.setDatasetVisibility(i, on); });
+                rideChart.update();
+                renderRideLegend();
+            }
+            item.addEventListener("click", toggle);
+            item.addEventListener("keydown", function (event) {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                toggle();
+            });
+            container.appendChild(item);
+        });
+        paintRideLegendValues();
+    }
+    function paintRideLegendValues() {
+        document.querySelectorAll("#rideLegend .legend-value").forEach(function (el) {
+            var v = rideLegendValues[el.dataset.series];
+            var entry = RIDE_LEGEND.filter(function (e) { return e.key === el.dataset.series; })[0];
+            if (v == null) { el.textContent = ""; return; }
+            el.textContent = v;
+            if (v !== "MAX") {
+                var unit = document.createElement("span");
+                unit.className = "legend-unit";
+                unit.textContent = entry.unit;
+                el.appendChild(unit);
+            }
+        });
+    }
+    function updateRideLegendValues(st) {
+        rideLegendValues = {
+            power: finiteNumber(st.power) == null ? null : metricText(st.power),
+            target: st.target_free ? "MAX"
+                : finiteNumber(st.target_watts) == null ? null : metricText(st.target_watts),
+            hr: finiteNumber(st.hr) == null ? null : metricText(st.hr),
+            cadence: finiteNumber(st.cadence) == null ? null : metricText(st.cadence)
+        };
+        paintRideLegendValues();
     }
     function finiteNumber(value) {
         if (value == null || value === "") return null;
@@ -619,51 +783,41 @@
         // A bias belongs to one ride, so setting up the next one clears it.
         renderIntensityBias(1);
         document.getElementById("rideChartSummary").textContent = "";
+        rideElapsed = 0;
+        rideLegendValues = {};
         rideChart = new Chart(document.getElementById("rideChart"), {
             type: "line", data: {datasets: [
-                // The target is a prescription of steps and ramps: it must stay
-                // perfectly angular, so no tension here. `order` sets the paint
-                // stack (highest is drawn first, i.e. furthest back) and keeps the
-                // raw ghost behind everything it is meant to texture.
-                // Same hue as measured power on purpose: target and measured are
-                // the same measure (prescribed vs actual), not two different
-                // things, and a fourth distinct hue here would fail CVD against
-                // heart rate. Dash versus solid, and 2px versus 3px, is what
-                // separates them.
-                //
-                // The live traces are drawn at FULL opacity, unlike everywhere
-                // else in the app. The 0.7 these carried was tuned to take the
-                // glare off the old near-white brights (#ffd166 and friends);
-                // against the darker series tokens the same 0.7 is pure loss -
-                // it put heart rate at 2.83:1 on this panel, under the 3:1
-                // floor, on the one screen that gets read at arm's length while
-                // riding. At full opacity the trio is 5.9 / 5.0 / 4.6:1 and
-                // passes all-pairs CVD against the #10161d ride surface.
+                // `order` sets the paint stack (highest is drawn first, i.e.
+                // furthest back). The prescription itself is painted by
+                // WORKOUT_BLOCKS_PLUGIN as blocks behind every trace; this
+                // dataset carries the same steps and ramps for the tooltip,
+                // the screen-reader summary and the legend toggle, so it
+                // draws no line of its own over the blocks' rounded tops.
                 {label: "Target power", data: prescribed, yAxisID: "y",
-                    borderColor: cssVar("--s-2"), pointRadius: 0, borderWidth: 2,
-                    borderDash: [8, 4], tension: 0, order: 0},
-                {label: "Measured power (" + POWER_SMOOTH_S + "s)", data: smoothPower, yAxisID: "y",
-                    borderColor: cssVar("--s-2"),
-                    backgroundColor: cssVar("--s-2"),
-                    pointBackgroundColor: cssVar("--s-2"), pointRadius: 0,
-                    pointHoverRadius: 4, borderWidth: 3, tension: 0.25, order: 1},
+                    borderColor: cssVar("--accent"), backgroundColor: cssVar("--accent"),
+                    showLine: false, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,
+                    tension: 0, order: 5},
+                // Measured power is the trace the rider follows: brightest
+                // ink on the plot, the heaviest stroke, a soft fill to the
+                // floor, drawn over everything else.
+                Object.assign(primaryLine("--s-power", {fillAlpha: 0.18}),
+                    {label: "Measured power (" + POWER_SMOOTH_S + "s)", data: smoothPower, yAxisID: "y",
+                    pointRadius: 0, pointHoverRadius: 4, tension: 0.25, order: 1}),
                 // A dot per sample was the main source of visual noise; the raw
                 // trace survives only as a faint hairline so spikes still read as
-                // texture behind the line the rider actually follows. Alpha 0.40
-                // against the darker token, not the old 0.25 against the bright
-                // one: both land at 1.9:1 on this panel, which is the intended
-                // weight - present as texture, never competing with the smoothed
-                // line. Deliberately the one trace below the 3:1 floor.
+                // texture behind the line the rider actually follows.
                 {label: "Measured power (raw)", data: livePower, yAxisID: "y",
-                    borderColor: tokenAlpha("--s-2", 0.40), pointRadius: 0,
-                    pointHoverRadius: 4, borderWidth: 1, tension: 0, order: 4},
-                {label: "Cadence", data: smoothCadence, yAxisID: "metrics",
-                    borderColor: cssVar("--s-3"), pointRadius: 0, borderWidth: 2,
-                    tension: 0.25, order: 2},
-                {label: "Heart rate", data: smoothHr, yAxisID: "metrics",
-                    borderColor: cssVar("--s-hr"), pointRadius: 0, borderWidth: 2,
-                    tension: 0.25, order: 3}
-            ]}, options: chartOptions(workoutDuration, peakTarget)});
+                    borderColor: tokenAlpha("--s-power", 0.22), pointRadius: 0,
+                    pointHoverRadius: 0, borderWidth: 1, tension: 0, order: 4},
+                {label: "Cadence", data: smoothCadence, yAxisID: "yCadence",
+                    borderColor: cssVar("--s-cadence"), pointRadius: 0, borderWidth: 1.5,
+                    tension: 0.25, order: 3},
+                {label: "Heart rate", data: smoothHr, yAxisID: "yHr",
+                    borderColor: cssVar("--s-hr"), pointRadius: 0, borderWidth: 1.75,
+                    tension: 0.25, order: 2}
+            ]}, options: chartOptions(workoutDuration, peakTarget),
+            plugins: [WORKOUT_BLOCKS_PLUGIN]});
+        renderRideLegend();
     }
     function appendOrReplace(points, point) {
         if (points.length && points[points.length - 1].x === point.x) {
@@ -694,6 +848,8 @@
         setChartClocks(elapsed, total == null ? workoutDuration : total);
         updateAudioCues(elapsed);
         growChartAxis(elapsed);
+        rideElapsed = elapsed;
+        updateRideLegendValues(st);
         // Raw and smoothed arrays are appended through the same helper so they
         // share the replace-last and shift-oldest behaviour and stay in lockstep.
         appendSmoothed(livePower, smoothPower, powerSmoother, elapsed, finiteNumber(st.power));
