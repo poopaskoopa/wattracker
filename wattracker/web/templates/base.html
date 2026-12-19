@@ -39,6 +39,7 @@
             `aria-current` drives the CSS indicator. -#}
         {%- set nav_path = request.url.path if request else "" %}
         <nav>
+            <div class="nav-links">
             {%- for href, label, aliases in [
                 ("/", "Dashboard", []), ("/activities", "Activities", ["/activity"]),
                 ("/volume", "Volume", []), ("/plan", "Plan", []),
@@ -53,6 +54,7 @@
             {%- endfor %}
             <a href="{{ href }}"{% if ns.active %} aria-current="page"{% endif %}>{{ label }}</a>
             {%- endfor %}
+            </div>
             <span class="user">{{ username }}</span>
             <form action="/logout" method="post" class="logout-form">
                 <button type="submit" class="logout">Logout</button>
