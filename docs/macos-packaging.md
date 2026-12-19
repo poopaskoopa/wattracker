@@ -112,7 +112,10 @@ system frameworks through ctypes/pyobjc.
 ### Notarization
 
 Once an identity is set, the script notarizes when notary credentials are
-present, and prints a loud warning when they are not:
+present, and prints a loud warning when none are. A partial set (any
+`WATTRACKER_MACOS_NOTARY_*` variable non-empty, but neither complete form below)
+is an error, not a warning: the caller asked for notarization and would
+otherwise silently get none.
 
 - `WATTRACKER_MACOS_NOTARY_PROFILE` - a profile created out of band by
   `xcrun notarytool store-credentials`, which prompts for the password on a tty.
@@ -135,7 +138,8 @@ and invalidates the signature before Apple ever sees it), runs
 `xcrun notarytool submit --wait`, then staples the ticket into the `.app` so
 the DMG built afterwards carries it. For the finished DMG, it submits the disk
 image directly, staples its ticket, and finally asserts with `stapler validate`
-and `spctl --assess`.
+and `spctl --assess --type open --context context:primary-signature` (without
+that context `spctl` rejects every disk image as "Insufficient Context").
 
 ## First run
 
@@ -213,10 +217,20 @@ script must not touch it. Configure:
 - secrets `WATTRACKER_MACOS_NOTARY_KEY_B64` (base64 of the App Store Connect
   `.p8`), `WATTRACKER_MACOS_NOTARY_KEY_ID`, `WATTRACKER_MACOS_NOTARY_ISSUER`.
 
-The notary key is written to `$RUNNER_TEMP/notary.p8` under `umask 077` and
-removed by a trap in the same step. Secrets are scoped to the steps that need
-them: checkout, dependency installation, tests, the frozen build, the smoke
-test, packaging and upload never see them.
+Both signing steps - the bundle, and the DMG in the packaging step - call
+`packaging/sign-macos-release.sh` with the same identity and notary
+environment. It refuses a missing or `-` identity and a missing key, key id or
+issuer; writes the `.p8` into a fresh 0700 directory under `$RUNNER_TEMP` that
+it removes on exit; unsets the base64 secret before running `sign-macos.sh`;
+and afterwards asserts that each target has a Developer ID Application
+signature (not `Signature=adhoc`) and passes `stapler validate`. Before the #532 fix the
+DMG step had none of that environment, so the image was signed ad hoc, never
+notarized, and still uploaded as `wattracker-macos-signed`; the end-of-step
+check is what stops any such regression before the checksum and upload.
+
+Secrets are scoped to the steps that need them: checkout, dependency
+installation, tests, the frozen build, the smoke test and upload never see
+them.
 
 **Residual, and it is not fixable in shell:** `security import` accepts the p12
 passphrase only through `-P` - its only alternative is an interactive GUI

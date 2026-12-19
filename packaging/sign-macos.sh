@@ -80,15 +80,26 @@ fi
 if [ "$identity" = "-" ]; then
     identity=""
 fi
+
+# Print the name of every non-empty WATTRACKER_MACOS_NOTARY_* variable. The
+# list is the prefix, not a hand-kept enumeration: one once omitted
+# WATTRACKER_MACOS_NOTARY_KEY_B64, so that credential alone still let an ad-hoc
+# build through. ${!prefix@} is plain bash (3.2 included) and expands to
+# nothing when no such variable exists, which `set -u` accepts.
+notary_vars_set() {
+    local name
+    for name in ${!WATTRACKER_MACOS_NOTARY_@}; do
+        if [ -n "${!name}" ]; then
+            echo "$name"
+        fi
+    done
+}
+
 # Notary credentials mean the caller wants a distributable, notarized artifact.
 # An ad-hoc signature can never be notarized, so refuse rather than emit one
 # under a release step's name: this is what stops `-` (or a missing identity)
 # from turning the release path into an ad-hoc build that still "succeeds".
-if [ -z "$identity" ] && {
-       [ -n "${WATTRACKER_MACOS_NOTARY_PROFILE:-}" ] ||
-       [ -n "${WATTRACKER_MACOS_NOTARY_KEY_PATH:-}" ] ||
-       [ -n "${WATTRACKER_MACOS_NOTARY_KEY_ID:-}" ] ||
-       [ -n "${WATTRACKER_MACOS_NOTARY_ISSUER:-}" ]; }; then
+if [ -z "$identity" ] && [ -n "$(notary_vars_set)" ]; then
     echo "refusing to sign ad-hoc while notary credentials are set: an ad-hoc" >&2
     echo "signature cannot be notarized. Set WATTRACKER_MACOS_SIGNING_IDENTITY to a" >&2
     echo "Developer ID identity, or unset the WATTRACKER_MACOS_NOTARY_* variables" >&2
@@ -192,6 +203,13 @@ notarize() {
         creds=(--key "$WATTRACKER_MACOS_NOTARY_KEY_PATH"
                --key-id "$WATTRACKER_MACOS_NOTARY_KEY_ID"
                --issuer "$WATTRACKER_MACOS_NOTARY_ISSUER")
+    elif [ -n "$(notary_vars_set)" ]; then
+        # Some notary variable is set but neither complete form is: the caller
+        # asked for notarization and would silently get none. Fail closed.
+        echo "incomplete notary credentials (set: $(notary_vars_set | tr '\n' ' ')):" >&2
+        echo "set WATTRACKER_MACOS_NOTARY_PROFILE, or all of WATTRACKER_MACOS_NOTARY_KEY_PATH," >&2
+        echo "WATTRACKER_MACOS_NOTARY_KEY_ID and WATTRACKER_MACOS_NOTARY_ISSUER." >&2
+        exit 1
     else
         echo "NOTE: no notary credentials set; $target is signed but NOT notarized." >&2
         echo "      Gatekeeper will still refuse it on another Mac." >&2
@@ -201,7 +219,10 @@ notarize() {
         xcrun notarytool submit "$target" "${creds[@]}" --wait
         xcrun stapler staple "$target"
         xcrun stapler validate "$target"
-        spctl --assess --type open --verbose=2 "$target"
+        # A disk image is assessed by its own signature: without
+        # --context context:primary-signature spctl rejects every DMG,
+        # notarized or not, with "Insufficient Context".
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$target"
         echo "Notarized and stapled: $target"
         return
     fi
