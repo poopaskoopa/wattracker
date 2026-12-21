@@ -1416,3 +1416,76 @@ body.ride-chart-fullscreen-open { overflow: hidden; }
     font-size: var(--fs-sm);
     font-weight: 600;
 }
+
+/* Dashboard layout ("soft glass"): heading with a Start ride pill, a hero
+   row (status banner beside the readiness ring), the stat tiles, then the
+   two chart cards. Everything is scoped to dash-* classes so the shared
+   .status-banner / .range-controls rules other pages use are unchanged. */
+.dash-head { display: flex; align-items: center; justify-content: space-between;
+    gap: .75rem 1rem; flex-wrap: wrap; margin: .5rem 0 1rem; }
+.dash-head h2 { margin: 0; padding: 0; }
+.dash-start { padding: .55rem 1.4rem; font-weight: 700; }
+.dash-hero { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0 .75rem; }
+/* The level stays readable three ways: the stage-1 inset bar, the icon and
+   headline colour, and a faint level-tinted glow over the gradient. */
+.dash-banner { --level: var(--ok); flex: 2 1 28rem; min-width: 0; margin: 0;
+    gap: 1.1rem; padding: 1.5rem 1.75rem; border-radius: 28px;
+    background:
+        radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--level) 13%, transparent), transparent 60%),
+        linear-gradient(135deg, #1a1f2b, #12151d); }
+.dash-banner.status-ok { --level: var(--ok); box-shadow: inset 4px 0 0 var(--ok), var(--shadow-1); }
+.dash-banner.status-warn { --level: var(--accent); box-shadow: inset 4px 0 0 var(--accent), var(--shadow-1); }
+.dash-banner.status-danger { --level: var(--alert); box-shadow: inset 4px 0 0 var(--alert), var(--shadow-1); }
+.dash-banner .status-icon { padding: .55rem; border-radius: 50%;
+    background: color-mix(in srgb, var(--level) 14%, transparent); }
+.dash-banner .status-icon svg { width: 34px; height: 34px; }
+.dash-banner .status-body { gap: .3rem; min-width: 0; overflow-wrap: anywhere; }
+.dash-banner .status-headline { font-size: var(--fs-xl); font-weight: 800; letter-spacing: -0.025em; }
+.dash-banner .status-detail { font-size: var(--fs-base); }
+.dash-banner .status-detail.muted { font-size: var(--fs-sm); }
+.dash-banner .status-adaptation { font-size: var(--fs-sm); }
+.dash-banner .status-adaptation a { color: #7cc0ff; }
+.dash-readiness { flex: 1 1 15rem; min-width: 0; padding: 1.25rem 1.5rem; border-radius: 28px;
+    align-items: flex-start; justify-content: center; gap: .6rem; }
+.readiness-ring-wrap { position: relative; width: 132px; height: 132px; align-self: center; }
+.readiness-ring { display: block; width: 100%; height: 100%; }
+.readiness-ring circle { fill: none; stroke-width: 11; }
+.readiness-track { stroke: var(--surface-inset); }
+.readiness-arc { stroke: var(--accent); stroke-linecap: round; }
+.readiness-value { position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; }
+.readiness-value > span { line-height: 1; }
+.readiness-value .value { font-size: var(--fs-2xl); font-weight: 800; letter-spacing: -0.04em;
+    line-height: 1; color: var(--text-bright); }
+.readiness-value .unit { margin: .55em 0 0 .1em; align-self: center; color: var(--muted); font-size: var(--fs-sm); font-weight: 700; }
+.dash-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+    gap: .75rem; margin: 0 0 1.25rem; }
+.dash-tiles .card { min-width: 0; border-radius: 22px; }
+.dash-tiles .value { overflow-wrap: anywhere; }
+.dash-tile-ftp .value { color: var(--accent); }
+.dash-chart { border-radius: 28px; padding: 1.25rem 1.5rem; }
+.dash-chart .chart-head { padding-bottom: .75rem; border-bottom: 1px solid var(--surface-border); }
+.dash-chart .chart-head h3 { margin: 0; font-size: var(--fs-lg); letter-spacing: -.01em; }
+/* Range: the three presets are one segmented pill group (the nav's look);
+   the custom-months field and reset zoom sit beside it as their own pills. */
+.dash-range { gap: .5rem; }
+.range-seg { display: inline-flex; gap: 2px; padding: 3px; background: var(--surface-inset);
+    border-radius: var(--r-pill); }
+.range-controls .range-seg button { background: transparent; color: var(--muted); }
+.range-controls .range-seg button:hover { background: var(--surface-2); color: var(--text); }
+.range-controls .range-seg button.active { background: var(--accent); color: var(--on-accent); }
+@media (max-width: 900px) {
+    .dash-hero { flex-direction: column; }
+    .dash-banner, .dash-readiness { flex: 1 1 auto; }
+    .dash-readiness { flex-direction: row; align-items: center; justify-content: space-between;
+        padding: 1rem 1.5rem; }
+    .readiness-ring-wrap { width: 108px; height: 108px; }
+    .readiness-value .value { font-size: var(--fs-xl); }
+}
+@media (max-width: 480px) {
+    .dash-banner { padding: 1.1rem 1.1rem 1.1rem 1.25rem; gap: .75rem; }
+    .dash-banner .status-icon { padding: .35rem; }
+    .dash-banner .status-icon svg { width: 26px; height: 26px; }
+    .dash-banner .status-headline { font-size: var(--fs-lg); }
+    .dash-chart { padding: 1rem; }
+}
