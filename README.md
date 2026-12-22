@@ -149,8 +149,8 @@ keychain holds a codesigning certificate ("Developer ID Application", else
 "Apple Development"), the build signs with it automatically; otherwise it falls
 back to ad-hoc. Prefer a certificate: macOS ties an ad-hoc app's Keychain access
 to that exact build, so every rebuild asks for your password and "Always Allow"
-again on launch. `WATTRACKER_MACOS_SIGNING_IDENTITY=-` forces ad-hoc. Neither
-local signature satisfies Gatekeeper on another Mac; see
+again on launch. `WATTRACKER_MACOS_SIGNING_IDENTITY=-` (or set but empty) forces
+ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
 

@@ -77,9 +77,13 @@ so one "Always Allow" survives rebuilds. An auto-picked identity that is not
 Developer ID is never notarized. With no identity in the keychain it falls back
 to ad-hoc. Auto-pick is skipped whenever `CI` is set (even to an empty
 string), so a runner never signs with an identity that happens to be in its
-keychain.
+keychain. It runs only when the variable is truly unset: set but empty
+(`WATTRACKER_MACOS_SIGNING_IDENTITY=`, or a CI expression over an unconfigured
+variable) names no identity, so it means ad-hoc, exactly as `-` does, and never
+picks up a personal certificate from the keychain.
 
-**Ad-hoc (`WATTRACKER_MACOS_SIGNING_IDENTITY=-`, CI, or no local identity).**
+**Ad-hoc (`WATTRACKER_MACOS_SIGNING_IDENTITY=-` or set but empty, CI, or no
+local identity).**
 `codesign -s -` gives the app bundle (and, when the build script signs the
 finished image, the DMG) a valid signature bound to no identity. It is enough
 for macOS's exec-time signature validation and for running the app on the
@@ -217,20 +221,25 @@ script must not touch it. Configure:
 - secrets `WATTRACKER_MACOS_NOTARY_KEY_B64` (base64 of the App Store Connect
   `.p8`), `WATTRACKER_MACOS_NOTARY_KEY_ID`, `WATTRACKER_MACOS_NOTARY_ISSUER`.
 
-Both signing steps - the bundle, and the DMG in the packaging step - call
+Both signing steps - the bundle, and the DMG - call
 `packaging/sign-macos-release.sh` with the same identity and notary
-environment. It refuses a missing or `-` identity and a missing key, key id or
-issuer; writes the `.p8` into a fresh 0700 directory under `$RUNNER_TEMP` that
-it removes on exit; unsets the base64 secret before running `sign-macos.sh`;
-and afterwards asserts that each target has a Developer ID Application
-signature (not `Signature=adhoc`) and passes `stapler validate`. Before the #532 fix the
-DMG step had none of that environment, so the image was signed ad hoc, never
+environment, and each runs that script and nothing else. Staging the DMG
+(`ditto`, `hdiutil`) and checksumming it are separate steps before and after
+the DMG signing step, so neither sees the identity or the notary key.
+
+`sign-macos-release.sh` refuses a missing or `-` identity and a missing key,
+key id or issuer; writes the `.p8` into a fresh 0700 directory under
+`$RUNNER_TEMP` that it removes on exit; unsets the base64 secret before running
+`sign-macos.sh`; and afterwards asserts that each target has a Developer ID
+Application signature (not `Signature=adhoc`) and passes `stapler validate`.
+Before the #532 fix the DMG step had none of that environment, so the image was signed ad hoc, never
 notarized, and still uploaded as `wattracker-macos-signed`; the end-of-step
-check is what stops any such regression before the checksum and upload.
+check fails the signing step on any such regression, so the checksum and
+upload steps never run.
 
 Secrets are scoped to the steps that need them: checkout, dependency
-installation, tests, the frozen build, the smoke test and upload never see
-them.
+installation, tests, the frozen build, the smoke test, DMG staging, the
+checksum and upload never see them.
 
 **Residual, and it is not fixable in shell:** `security import` accepts the p12
 passphrase only through `-P` - its only alternative is an interactive GUI

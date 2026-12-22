@@ -4,6 +4,7 @@ These mirror the Windows packaging guards in test_windows_secrets.py: none of
 this can be exercised by CI here, so the invariants that would otherwise be
 noticed only by shipping a broken artifact are asserted from the checkout.
 """
+import hashlib
 from pathlib import Path
 import re
 import shutil
@@ -412,43 +413,71 @@ def test_empty_ci_variable_still_disables_local_identity_auto_pick(tmp_path):
     assert _DEV_ID_SHA not in calls and _APPLE_DEV_SHA not in calls
 
 
+def test_empty_signing_identity_is_ad_hoc_and_never_auto_picks(tmp_path):
+    # Set but empty names no identity. `${VAR:-}` read it as unset and handed a
+    # local build whichever personal certificate the keychain held (#530 review).
+    result, calls = _run_sign_script(
+        tmp_path,
+        [_DEV_ID_LINE, _APPLE_DEV_LINE],
+        {"WATTRACKER_MACOS_SIGNING_IDENTITY": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "security" not in calls
+    assert "--sign -" in calls
+    assert _DEV_ID_SHA not in calls and _APPLE_DEV_SHA not in calls
+    assert "Using local signing identity" not in result.stdout
+    assert "Ad-hoc signed and verified" in result.stdout
+
+
 _NOTARY_PREFIX = "WATTRACKER_MACOS_NOTARY_"
-# A floor, so the derived list below cannot shrink unnoticed. KEY_B64 is here
-# because a hand-kept list in sign-macos.sh once left it out (#530 review).
-_KNOWN_NOTARY_VARS = {
+# Written out by hand, independently of the scan below, so the two can disagree.
+# KEY_B64 is here because a hand-kept list in sign-macos.sh once left it out
+# (#530 review).
+_KNOWN_NOTARY_VARS = frozenset({
     "WATTRACKER_MACOS_NOTARY_PROFILE",
     "WATTRACKER_MACOS_NOTARY_KEY_PATH",
     "WATTRACKER_MACOS_NOTARY_KEY_ID",
     "WATTRACKER_MACOS_NOTARY_ISSUER",
     "WATTRACKER_MACOS_NOTARY_KEY_B64",
-}
+})
 
 
-def _notary_vars_named_in_repo() -> list[str]:
-    # Every notary variable any signing script or workflow mentions, plus one
-    # that does not exist yet: the guard is meant to key on the prefix, so a
-    # variable added tomorrow is covered without anyone editing a list.
+def _notary_vars_in_sources() -> set[str]:
+    # Every notary variable the signing scripts and workflows actually name.
+    # Nothing is seeded or discarded: this is only what the files say.
     sources = [Path("packaging/sign-macos.sh"), Path("packaging/sign-macos-release.sh")]
     sources += sorted(Path(".github/workflows").glob("*.yml"))
-    names = set(_KNOWN_NOTARY_VARS)
+    names = set()
     for source in sources:
         names.update(re.findall(rf"{_NOTARY_PREFIX}[A-Z0-9_]+", source.read_text(encoding="utf-8")))
-    # The forbidden argv form is named only so tests can ban it; it is not a
-    # credential anything reads.
-    names.discard("WATTRACKER_MACOS_NOTARY_PASSWORD")
-    names.add(f"{_NOTARY_PREFIX}NOT_YET_INVENTED")
-    return sorted(names)
+    return names
 
 
-def test_notary_variable_inventory_is_complete():
-    assert _KNOWN_NOTARY_VARS <= set(_notary_vars_named_in_repo())
+def _notary_vars_to_refuse() -> list[str]:
+    # The scanned names, plus one that does not exist yet: the guard is meant to
+    # key on the prefix, so a variable added tomorrow is covered without anyone
+    # editing a list in sign-macos.sh.
+    return sorted(_notary_vars_in_sources() | {f"{_NOTARY_PREFIX}NOT_YET_INVENTED"})
 
 
-@pytest.mark.parametrize("notary_var", _notary_vars_named_in_repo())
+def test_notary_variable_inventory_matches_the_scripts_and_workflows():
+    # Equality, both ways. A credential the repo starts using without it being
+    # listed here, one it stops naming, or a scan that silently finds nothing
+    # all fail - and the refusal test below is parametrized from the scan, so
+    # this is what proves it covers every real credential. The forbidden
+    # NOTARY_PASSWORD form showing up in a script or workflow fails here too.
+    assert _notary_vars_in_sources() == _KNOWN_NOTARY_VARS
+
+
+@pytest.mark.parametrize("notary_var", _notary_vars_to_refuse())
 @pytest.mark.parametrize(
     "identity_env",
-    [{"WATTRACKER_MACOS_SIGNING_IDENTITY": "-"}, {"CI": "true"}],
-    ids=["explicit-adhoc", "ci-no-identity"],
+    [
+        {"WATTRACKER_MACOS_SIGNING_IDENTITY": "-"},
+        {"WATTRACKER_MACOS_SIGNING_IDENTITY": ""},
+        {"CI": "true"},
+    ],
+    ids=["explicit-adhoc", "explicit-empty", "ci-no-identity"],
 )
 def test_ad_hoc_is_refused_when_notary_credentials_are_set(tmp_path, notary_var, identity_env):
     # Notary credentials mean a release. `-` (or no identity at all) there
@@ -519,22 +548,61 @@ def test_developer_id_dmg_is_notarized_stapled_and_assessed_as_a_disk_image(tmp_
 
 # --- the release workflow's signing steps, run with stubbed tools -------------
 
-_RELEASE_SIGNING_STEPS = (
-    "Sign, notarize and staple the bundle",
-    "Package verified signed artifact and checksum",
-)
+_BUNDLE_SIGNING_STEP = "Sign, notarize and staple the bundle"
+_DMG_SIGNING_STEP = "Sign, notarize and staple the DMG"
+_RELEASE_SIGNING_STEPS = (_BUNDLE_SIGNING_STEP, _DMG_SIGNING_STEP)
+# What a run of each signing step looks like in the job: the DMG is staged by
+# a step before it and checksummed by one after it, neither of which may see a
+# signing secret.
+_RELEASE_STEP_SEQUENCES = {
+    _BUNDLE_SIGNING_STEP: (_BUNDLE_SIGNING_STEP,),
+    _DMG_SIGNING_STEP: (
+        "Stage the DMG from the verified signed bundle",
+        _DMG_SIGNING_STEP,
+        "Checksum the signed DMG",
+    ),
+}
 _FAKE_KEY = b"-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n"
 _FAKE_IDENTITY = "Developer ID Application: Rider (TEAM000001)"
 
 
-def _workflow_step(name: str) -> dict:
+def _workflow_steps() -> list[dict]:
     import yaml
 
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["build-test-sign"]["steps"]
-    matches = [step for step in steps if step.get("name") == name]
+    return workflow["jobs"]["build-test-sign"]["steps"]
+
+
+def _workflow_step(name: str) -> dict:
+    matches = [step for step in _workflow_steps() if step.get("name") == name]
     assert len(matches) == 1, name
     return matches[0]
+
+
+def test_signing_identity_and_notary_secrets_reach_only_the_signing_steps():
+    # The notary key and the identity are in the env of exactly the two signing
+    # steps, and each of those runs sign-macos-release.sh and nothing else: no
+    # ditto, hdiutil or shasum shares an environment with the .p8 (#530 review).
+    sensitive = re.compile(
+        r"(secrets\.WATTRACKER_MACOS_NOTARY_|vars\.WATTRACKER_MACOS_SIGNING_IDENTITY)"
+    )
+    holders = [
+        step["name"]
+        for step in _workflow_steps()
+        if any(sensitive.search(str(value)) for value in (step.get("env") or {}).values())
+        or sensitive.search(str(step.get("run", "")))
+        or sensitive.search(str(step.get("with", "")))
+    ]
+    assert holders == list(_RELEASE_SIGNING_STEPS)
+    for name in _RELEASE_SIGNING_STEPS:
+        commands = [
+            line.strip()
+            for line in _workflow_step(name)["run"].splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert commands[0] == "set -euo pipefail"
+        assert len(commands) == 2, commands
+        assert commands[1].startswith("packaging/sign-macos-release.sh ")
 
 
 def _fake_actions_context() -> dict[str, str]:
@@ -575,12 +643,15 @@ def test_both_release_signing_steps_get_the_same_identity_and_notary_environment
 
 def _run_release_step(tmp_path, step_name, *, codesign_display, staple_ok=True,
                       override_env=None):
-    """Run a release step's own `run:` script against stubbed tools.
+    """Run a signing step, with the steps around it, against stubbed tools.
 
-    The real sign-macos-release.sh runs; sign-macos.sh beneath it is a stub that
-    records the environment it was given. codesign and xcrun are fakes whose
-    output stands in for a Developer ID, ad-hoc or unsigned result. Nothing is
-    signed and no keychain is touched.
+    Each step's own `run:` script runs with only its own `env:` block (plus
+    what earlier steps wrote to $GITHUB_ENV), and the sequence stops at the
+    first failing step, as Actions does. `override_env` applies to the signing
+    step alone. The real sign-macos-release.sh runs; sign-macos.sh beneath it
+    is a stub that records the environment it was given. codesign and xcrun
+    are fakes whose output stands in for a Developer ID, ad-hoc or unsigned
+    result. Nothing is signed and no keychain is touched.
     """
     if not Path("/bin/bash").exists():
         pytest.skip("needs /bin/bash")
@@ -636,23 +707,40 @@ def _run_release_step(tmp_path, step_name, *, codesign_display, staple_ok=True,
     (fakes / "ditto").write_text('#!/bin/bash\nmkdir -p "$2"\n')
     for tool in (*fakes.iterdir(), stub):
         tool.chmod(0o755)
-    env = {
-        "PATH": f"{fakes}:/usr/bin:/bin",
-        "HOME": str(tmp_path),
-        "CI": "true",
-        "RUNNER_TEMP": str(runner_temp),
-    }
-    step = _workflow_step(step_name)
-    env.update(_resolve_step_env(step, _fake_actions_context()))
-    for key, value in (override_env or {}).items():
-        if value is None:
-            env.pop(key, None)
-        else:
-            env[key] = value
-    result = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
-        cwd=work, env=env, text=True, capture_output=True, check=False, timeout=120,
-    )
+    github_env = tmp_path / "github_env"
+    github_env.write_text("")
+    exported: dict[str, str] = {}
+    results = {}
+    for name in _RELEASE_STEP_SEQUENCES[step_name]:
+        step = _workflow_step(name)
+        env = {
+            "PATH": f"{fakes}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "CI": "true",
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_ENV": str(github_env),
+            **exported,
+        }
+        env.update(_resolve_step_env(step, _fake_actions_context()))
+        if name == step_name:
+            for key, value in (override_env or {}).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        result = results[name] = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=work, env=env, text=True, capture_output=True, check=False, timeout=120,
+        )
+        for line in github_env.read_text().splitlines():
+            assert "<<" not in line  # no multiline values in this workflow
+            key, _, value = line.partition("=")
+            exported[key] = value
+        if result.returncode != 0:
+            break
+    # The signing step's own output is what the tests read; a step before it
+    # that failed is reported instead, so that failure is not hidden.
+    result = results.get(step_name, result)
     recorded = {}
     if seen.exists():
         for line in seen.read_text().splitlines():
@@ -711,10 +799,14 @@ def test_release_step_signs_with_developer_id_and_notary_key(tmp_path, step_name
     assert not Path(seen["key_path"]).exists()
     assert list(runner_temp.iterdir()) == []
     assert "Release check passed (Developer ID, notarized, stapled)" in result.stdout
-    if step_name == "Package verified signed artifact and checksum":
+    if step_name == _DMG_SIGNING_STEP:
         assert seen["args"].startswith("release/wattracker-macos-")
         assert seen["args"].endswith("-signed.dmg")
-        assert len(list((work / "release").glob("*.dmg.sha256"))) == 1
+        dmg = work / seen["args"]
+        checksums = list((work / "release").glob("*.dmg.sha256"))
+        assert checksums == [dmg.with_name(dmg.name + ".sha256")]
+        digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
+        assert checksums[0].read_text() == f"{digest}  {dmg.name}\n"
     else:
         assert seen["args"] == "dist/wattracker.app"
 

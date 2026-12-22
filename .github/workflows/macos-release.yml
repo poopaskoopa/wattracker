@@ -134,6 +134,10 @@ jobs:
       # on exit, and after signing asserts a Developer ID signature and a
       # stapled ticket. The DMG step once ran without this environment and
       # shipped an ad-hoc, un-notarized image under the signed name (#532).
+      #
+      # Each signing step runs that one script and nothing else, so the
+      # identity and notary secrets are never in the environment of ditto,
+      # hdiutil, shasum or anything else the packaging needs.
       - name: Sign, notarize and staple the bundle
         env:
           WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
@@ -149,12 +153,8 @@ jobs:
       - name: Smoke-test frozen application
         run: python3 packaging/smoke_frozen_macos.py dist/wattracker.app
 
-      - name: Package verified signed artifact and checksum
-        env:
-          WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
-          WATTRACKER_MACOS_NOTARY_KEY_B64: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_B64 }}
-          WATTRACKER_MACOS_NOTARY_KEY_ID: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_ID }}
-          WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
+      # No secrets here: building the image needs none.
+      - name: Stage the DMG from the verified signed bundle
         run: |
           set -euo pipefail
           name="wattracker-macos-$(uname -m)-signed"
@@ -163,9 +163,28 @@ jobs:
           ln -s /Applications staging/Applications
           hdiutil create -volname wattracker -srcfolder staging -ov -format UDZO \
             -quiet "release/$name.dmg"
-          packaging/sign-macos-release.sh "release/$name.dmg"
-          shasum -a 256 "release/$name.dmg" | \
-            awk -v n="$name.dmg" '{print $1 "  " n}' > "release/$name.dmg.sha256"
+          echo "WATTRACKER_RELEASE_DMG=release/$name.dmg" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize and staple the DMG
+        env:
+          WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
+          WATTRACKER_MACOS_NOTARY_KEY_B64: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_B64 }}
+          WATTRACKER_MACOS_NOTARY_KEY_ID: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_ID }}
+          WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          packaging/sign-macos-release.sh "${WATTRACKER_RELEASE_DMG:?no staged DMG}"
+
+      # Only reached when the signing step's release check passed, so a checksum
+      # (and with it the upload below) exists only for a Developer ID signed,
+      # notarized and stapled image. After signing, because signing and
+      # stapling both rewrite the file.
+      - name: Checksum the signed DMG
+        run: |
+          set -euo pipefail
+          dmg="${WATTRACKER_RELEASE_DMG:?no staged DMG}"
+          shasum -a 256 "$dmg" | \
+            awk -v n="$(basename "$dmg")" '{print $1 "  " n}' > "$dmg.sha256"
 
       - name: Upload signed artifact only
         uses: actions/upload-artifact@v4
