@@ -531,9 +531,17 @@ def test_riding_at_or_above_ftp_never_produces_a_down(pct):
 
 
 def test_power_duration_counts_only_at_or_above_current():
-    """A fit a little below FTP (the old "in line" band) is not evidence."""
-    sig = fe.power_duration_signal(_cp_rides(240 / fe.CP_TO_FTP * 0.97, 15000),
-                                   CURRENT, NOW)
+    """A fit a little below FTP (the old 0.95-1.0 "in line" band) is not
+    evidence, even when two rides each held a 5-minute effort above the
+    current FTP's curve: the fit says about 234 W, and below 240 W the signal
+    abstains rather than voting down."""
+    cp = CURRENT / fe.CP_TO_FTP * 0.99
+    offsets = {120: -5, 180: 0, 300: 15, 600: -5, 900: -5, 1200: -5}
+    rides = [_effort_ride(2 + i + rep * 7, d, cp + 15000 / d + offsets[d], base=100.0)
+             for rep in range(2) for i, d in enumerate(fe.PD_DURATIONS)]
+    fit = fe._pd_fit(fe._combine_bests([fe._ride_bests(r, CURRENT, NOW) for r in rides]))
+    assert 0.95 * CURRENT <= fit[0] < CURRENT
+    sig = fe.power_duration_signal(rides, CURRENT, NOW)
     assert sig.estimate is None and sig.confidence == 0.0
 
 
