@@ -4,14 +4,22 @@
 
 ## Verification
 
+## Impact
+
 <!--
-Required when this PR touches ios/, wattracker/cloud/ or tests/vectors/
-(the Mobile parity check fails without it). Use one of:
+Required when this PR touches product code: wattracker/, wattracker_connector/,
+packaging/, infra/, Dockerfile.cloud, ios/, android/ or tests/vectors/ (the
+android-line check fails without it). Fill in all four lines. Each value is
+one of:
 
-  Android: posted on #<N>   - the Android screen issue or PR that has the note
-  Android: n/a <reason>     - for example "n/a - server-only, no client-visible change"
+  this PR         - this PR changes that component's product files
+  #<N>            - the issue or PR that carries the work; file it first
+  n/a <reason>    - for example "n/a - server-only, no client-visible change"
 
-Post the note on the specific Android issue (#195-#199, #282), not the epic.
-See docs/mobile-parity.md.
+Post the Android note on the specific Android issue (#195-#199, #282), not the
+epic. See docs/mobile-parity.md.
 -->
+Desktop:
+Cloud:
+iOS:
 Android:
