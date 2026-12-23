@@ -496,7 +496,7 @@ def test_v39_migration_adds_ftp_checks_and_suggestion_source(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 40
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 41
         assert conn.execute(
             "SELECT source, suggested_ftp FROM ftp_suggestions"
         ).fetchall() == [("rpe", 255.0)]
@@ -832,3 +832,142 @@ def test_first_ride_without_an_ftp_must_be_the_ramp_test(fresh_client):
     assert 'id="rideNeedsFtp"' not in fresh_client.get("/ride").text
     with fresh_client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
         assert ws.receive_json()["status"] == "workout"
+
+
+# ============================================================ revision 3
+# Verifier findings on #540, second round (probes a.py, b.py, mig.db).
+def test_first_cut_v40_database_gains_rpe_feedback_and_checks_work(tmp_path):
+    """mig.db: a database that ran 7fde46d's v40 has ftp_checks without
+    rpe_feedback, and every weekly check's INSERT failed on it silently."""
+    path = str(tmp_path / "v40.db")
+    db.init_db(path)
+    uid = db.create_user("v40-rider", "unused", path=path)
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE ftp_checks DROP COLUMN rpe_feedback")
+    conn.execute(
+        "INSERT INTO ftp_checks(user_id,checked,kind,current_ftp,proposed_ftp,"
+        "direction) VALUES (?,'2026-12-01T00:00:00','reset',250,250,'set')", (uid,),
+    )
+    conn.execute("PRAGMA user_version = 40")
+    conn.commit()
+    conn.close()
+
+    db.init_db(path)
+
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 41
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(ftp_checks)")}
+        assert "rpe_feedback" in cols
+        assert conn.execute("SELECT count(*) FROM ftp_checks").fetchone()[0] == 1
+    finally:
+        conn.close()
+    row = db.record_ftp_check(
+        uid, current_ftp=250.0, estimate_ftp=255.0, proposed_ftp=255.0,
+        direction="up", confidence=0.6, low_confidence=False, reasons=["r"],
+        signals=[], rides=3, rpe_feedback={"proposed_ftp": None}, path=path,
+    )
+    assert row["rpe_feedback"] == {"proposed_ftp": None}
+    # Running the chain again over a current database changes nothing.
+    db.init_db(path)
+
+
+def _at_ftp_rides(recent_rpe, recent_hr_bump, recent_days=(2, 5, 9, 12)):
+    """a.py: 2x20 at FTP every few days for five weeks, HR and RPE from the
+    rider; the recent ones hotter (HR up) and rated harder."""
+    rides = []
+    for d in sorted(set(recent_days) | {16, 19, 23, 27, 31, 35}):
+        p = _two_by_twenty(1.0)
+        recent = d in recent_days
+        bump = recent_hr_bump if recent else 0
+        rides.append(fe.Ride(
+            when=NOW - dt.timedelta(days=d), duration_s=len(p), power=p,
+            heartrate=[60 + 0.5 * x + bump for x in p],
+            rpe=recent_rpe if recent else 8,
+        ))
+    return rides
+
+
+@pytest.mark.parametrize("rpe, bump", [(9, 5), (10, 0), (10, 5), (8, 5)])
+def test_riding_at_ftp_floors_the_result_against_hr_and_rpe(rpe, bump):
+    est = fe.estimate_ftp_from_rides(_at_ftp_rides(rpe, bump), 200.0, NOW)
+    assert est.direction == "unchanged"
+    assert est.proposed_ftp == 200.0
+    assert est.reasons[0].startswith("Held 200 W for 20 min on 4 rides")
+
+
+def test_floor_needs_two_recent_threshold_rides():
+    """One hold is a day, and holds older than a fortnight are not current:
+    neither stops HR and RPE evidence from lowering FTP."""
+    down = [fe.Signal("rpe", 185.0, 0.6, "hard"),
+            fe.Signal("hr_efficiency", 185.0, 0.6, "hr high")]
+    assert fe.blend(200.0, down, holds=[200.0]).direction == "down"
+    assert fe.blend(200.0, down, holds=[200.0, 200.0]).direction == "unchanged"
+    one_recent = _at_ftp_rides(10, 5, recent_days=(2,))
+    assert fe.threshold_holds(one_recent, 200.0, NOW) == [200.0]
+    # Under 95% of FTP is not a hold at threshold.
+    easy = [fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=4200,
+                    power=_two_by_twenty(0.94)) for d in (2, 5)]
+    assert fe.threshold_holds(easy, 200.0, NOW) == []
+
+
+def test_floor_never_caps_an_increase():
+    signals = [fe.Signal("power_duration", 230.0, 0.9, "up")]
+    est = fe.blend(200.0, signals, holds=[200.0, 205.0])
+    assert est.direction == "up"
+    assert not any(r.startswith("Held") for r in est.reasons)
+
+
+def test_threshold_hold_ignores_dropouts():
+    """30 s of 0 W inside a 20-minute hold at 96% is a dropout, not easing
+    off: averaged in as 0 W it would read 187 W, under the 95% bar."""
+    p = [120.0] * 600 + [192.0] * 600 + [0.0] * 30 + [192.0] * 600 + [120.0] * 600
+    ride = fe.Ride(when=NOW - dt.timedelta(days=2), duration_s=len(p), power=p)
+    assert fe.held_for_20(ride) == pytest.approx(192.0)
+    assert fe.threshold_holds([ride, ride], 200.0, NOW) == [192.0, 192.0]
+    # Mostly dropout is not a hold at all.
+    gappy = [192.0 if i % 4 else 0.0 for i in range(2400)]
+    assert fe.held_for_20(fe.Ride(when=NOW, duration_s=2400, power=gappy)) == 0.0
+
+
+def test_most_rides_with_anomalous_hr_make_the_signal_abstain():
+    """b.py: 9 bpm higher on every recent ride (heat, illness, strap) used to
+    be "counted less" at full confidence and still pull FTP down 5%."""
+    sig = fe.hr_efficiency_signal(_hr_history(+9), CURRENT, NOW)
+    assert sig.estimate is None and sig.confidence == 0.0
+    assert "not used this week" in sig.reason
+    assert "counted less" not in sig.reason
+    assert fe.blend(CURRENT, [sig]).direction == "unchanged"
+
+
+def test_one_anomalous_ride_lowers_hr_confidence_in_absolute_terms():
+    clean = fe.hr_efficiency_signal(_hr_history(0), CURRENT, NOW)
+    sick = fe.hr_efficiency_signal(_hr_history(0, anomalous_bpm=30), CURRENT, NOW)
+    assert "counted less" in sick.reason
+    assert sick.confidence < clean.confidence * 0.8
+
+
+@pytest.mark.parametrize("offset", [-15, -25, 20, 40])
+def test_implausible_hr_shift_at_matched_power_abstains(offset):
+    """A 15 bpm drop at matched power in a fortnight is not fitness."""
+    sig = fe.hr_efficiency_signal(_hr_history(offset), CURRENT, NOW)
+    assert sig.estimate is None and sig.confidence == 0.0
+    assert "sensor fault or illness" in sig.reason
+    assert "counted less" not in sig.reason
+
+
+def test_plausible_hr_shift_still_counts():
+    sig = fe.hr_efficiency_signal(_hr_history(-10), CURRENT, NOW)
+    assert sig.estimate > CURRENT and sig.confidence > 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_blend_ignores_non_finite_signals(bad):
+    """a.py: a NaN estimate came out as a +3% step."""
+    for sig in (fe.Signal("power_duration", bad, 0.9, "x"),
+                fe.Signal("power_duration", 260.0, bad, "x")):
+        est = fe.blend(200.0, [sig])
+        assert est.direction == "unchanged" and est.proposed_ftp == 200.0
+    good = fe.Signal("rpe", 210.0, 0.6, "y")
+    est = fe.blend(200.0, [fe.Signal("power_duration", bad, 0.9, "x"), good])
+    assert est.proposed_ftp == fe.blend(200.0, [good]).proposed_ftp

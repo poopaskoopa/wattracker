@@ -31,7 +31,7 @@ from .timeutil import (
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 
 
 def _restrict_db_files(path: str) -> None:
@@ -527,6 +527,14 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         # proposal, and every FTP change that resets its clock. Nothing to
         # backfill: no check has ever run.
         "ALTER TABLE ftp_suggestions ADD COLUMN source TEXT NOT NULL DEFAULT 'rpe'",
+    ],
+    40: [
+        # A database that ran the first cut of v40 (7fde46d) has ftp_checks
+        # without rpe_feedback, and every weekly check's INSERT fails on it.
+        # From v39 the table does not exist yet ("no such table": skipped, and
+        # _SCHEMA creates it whole); where the column already exists the
+        # runner skips the "duplicate column" too.
+        "ALTER TABLE ftp_checks ADD COLUMN rpe_feedback TEXT",
     ],
 }
 

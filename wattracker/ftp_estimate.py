@@ -33,7 +33,11 @@ signal that moves FTP needs at least two rides that agree on the direction.
 
 The blend weights each signal by confidence, shrinks the move toward the
 current FTP when overall confidence is low, and caps the weekly change at
-``WEEKLY_CAP``. Everything here is pure: no database, no clock.
+``WEEKLY_CAP``. One floor sits under it: when ``MIN_AGREEING_RIDES`` rides in
+the last ``RECENT_DAYS`` each held ``FLOOR_FRACTION`` of the current FTP for 20
+minutes, the result cannot go below the current FTP. Sustained work at
+threshold proves the FTP; heart rate and effort ratings alone cannot overrule
+it. Everything here is pure: no database, no clock.
 """
 from __future__ import annotations
 
@@ -55,6 +59,11 @@ WEEKLY_CAP = 0.03           # +/-3% per weekly check
 LOW_CONFIDENCE = 0.35       # combined confidence below this is flagged
 FULL_CONFIDENCE = 0.6       # combined confidence at which no shrinkage applies
 MIN_AGREEING_RIDES = 2      # rides that must point the same way to move FTP
+# The threshold floor: a ride that held this share of the current FTP for
+# FLOOR_HOLD_S (dropouts aside) counts toward it.
+FLOOR_FRACTION = 0.95
+FLOOR_HOLD_S = 1200
+FLOOR_MIN_VALID = 0.95      # share of the 20 minutes that must be real samples
 
 # No human sustains this for even a second inside a 2-20 minute effort; a
 # sample above it is a dropout spike (a 16-bit 65535 W reading) or a fault.
@@ -77,6 +86,11 @@ HR_STEADY_MAX_IF = 0.90
 HR_STEADY_MAX_CV = 0.12
 HR_ANOMALY_MIN_BPM = 8.0
 HR_ANOMALY_WEIGHT = 0.2
+# Heart rate at matched power does not move this far in a fortnight from
+# fitness: a shift this large is a strap fault, illness or heat, and the
+# signal abstains rather than read it as a change in FTP.
+HR_IMPLAUSIBLE_BPM = 12.0
+HR_IMPLAUSIBLE_EF = 0.08    # the same limit for the power-per-beat fallback
 HR_MAX_SHIFT = 0.05
 DECOUPLING_MIN_S = 2400
 DECOUPLING_STEADY_FRACTION = 0.7
@@ -140,7 +154,12 @@ class Signal:
 
     @property
     def weight(self) -> float:
-        if self.estimate is None:
+        # A NaN or infinite estimate or confidence is a broken signal, not a
+        # vote: left in, NaN fails every comparison in the blend and its cap
+        # and comes out as a full +3% step.
+        if self.estimate is None or not math.isfinite(self.estimate):
+            return 0.0
+        if not math.isfinite(self.confidence) or self.confidence <= 0:
             return 0.0
         return self.confidence * SIGNAL_WEIGHTS.get(self.name, 0.0)
 
@@ -381,11 +400,13 @@ def hr_efficiency_signal(
         resid_sd = max(2.0, float(np.sqrt(np.average(
             (bh - (intercept + slope * bp)) ** 2, weights=bw))))
         threshold = max(2.5 * resid_sd, HR_ANOMALY_MIN_BPM)
+        raw_weights = []
         for age, blocks in recent_rides:
             rp = np.array([b[0] for b in blocks])
             rh = np.array([b[1] for b in blocks])
             resid = float(np.mean(rh - (intercept + slope * rp)))
             w = recency_weight(age) * len(blocks)
+            raw_weights.append(w)
             if resid > threshold:
                 anomalous += 1
                 w *= HR_ANOMALY_WEIGHT
@@ -393,17 +414,47 @@ def hr_efficiency_signal(
             shifts.append((-resid / slope) / float(np.mean(rp)))
             weights.append(w)
             resids.append(resid)
+        raw_resid = float(np.average(resids, weights=raw_weights))
+        if abs(raw_resid) > HR_IMPLAUSIBLE_BPM:
+            return Signal("hr_efficiency", None, 0.0,
+                          f"Heart rate: {abs(raw_resid):.0f} bpm "
+                          f"{'lower' if raw_resid < 0 else 'higher'} at matched "
+                          f"power than 2-7 weeks ago - more than fitness changes "
+                          f"in two weeks, so it reads as a sensor fault or "
+                          f"illness; heart rate is not used this week.",
+                          rides=len(recent_rides))
+        clean = len(recent_rides) - anomalous
+        if anomalous and (anomalous * 2 > len(recent_rides)
+                          or clean < MIN_AGREEING_RIDES):
+            return Signal("hr_efficiency", None, 0.0,
+                          f"Heart rate: {anomalous} of {len(recent_rides)} recent "
+                          f"rides had heart rate well above what their power "
+                          f"predicts (heat, illness or a strap fault?); heart "
+                          f"rate is not used this week.",
+                          rides=len(recent_rides))
         mean_resid = float(np.average(resids, weights=weights))
         detail = (f"at matched power your heart rate is "
                   f"{abs(mean_resid):.0f} bpm {'lower' if mean_resid < 0 else 'higher'} "
                   f"than 2-7 weeks ago")
-        conf_scale = 1.0
+        # The discount is in confidence too, not only in weight relative to
+        # the other recent rides: a week with sick rides in it says less.
+        conf_scale = clean / float(len(recent_rides))
     else:
         ef_base = float(np.average(bp / bh, weights=bw))
         for age, blocks in recent_rides:
             ef = float(np.mean([p / h for p, h in blocks]))
             shifts.append(ef / ef_base - 1.0)
             weights.append(recency_weight(age) * len(blocks))
+        raw_shift = float(np.average(shifts, weights=weights))
+        if abs(raw_shift) > HR_IMPLAUSIBLE_EF:
+            return Signal("hr_efficiency", None, 0.0,
+                          f"Heart rate: power per heartbeat "
+                          f"{abs(raw_shift) * 100:.0f}% "
+                          f"{'higher' if raw_shift > 0 else 'lower'} than 2-7 "
+                          f"weeks ago - more than fitness changes in two weeks, "
+                          f"so it reads as a sensor fault or illness; heart rate "
+                          f"is not used this week.",
+                          rides=len(recent_rides))
         detail = "power per heartbeat compared with 2-7 weeks ago"
         conf_scale = 0.8
     shift = float(np.average(shifts, weights=weights))
@@ -429,6 +480,8 @@ def hr_efficiency_signal(
     est = current * (1.0 + shift + nudge)
     anomaly_note = ""
     if anomalous:
+        # True by construction: anomalous rides carry HR_ANOMALY_WEIGHT of
+        # their weight and cut the signal's confidence by their share.
         anomaly_note = (f"; {anomalous} ride{'s' if anomalous != 1 else ''} with "
                         f"unusually high heart rate for the power (heat, illness "
                         f"or fatigue?) counted less")
@@ -578,8 +631,57 @@ def cadence_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> 
                   f"({nudge * 100:+.1f}%).")
 
 
+# ------------------------------------------------------ threshold floor
+def held_for_20(ride: Ride) -> float:
+    """Best 20-minute average power of one ride, dropouts left out.
+
+    A dropout (a missing, zero or spiked sample) is not the rider easing off,
+    so it is excluded from the mean instead of averaged in as 0 W; a window
+    counts only when ``FLOOR_MIN_VALID`` of it is real samples.
+    """
+    p = clean_power(ride.power or ())
+    if p.size < FLOOR_HOLD_S:
+        return 0.0
+    valid = np.isfinite(p) & (p > 0)
+    vals = np.where(valid, p, 0.0)
+    sums = np.concatenate(([0.0], np.cumsum(vals)))
+    counts = np.concatenate(([0], np.cumsum(valid)))
+    win_sum = sums[FLOOR_HOLD_S:] - sums[:-FLOOR_HOLD_S]
+    win_n = counts[FLOOR_HOLD_S:] - counts[:-FLOOR_HOLD_S]
+    ok = win_n >= FLOOR_MIN_VALID * FLOOR_HOLD_S
+    if not ok.any():
+        return 0.0
+    return float(np.max(win_sum[ok] / win_n[ok]))
+
+
+def threshold_holds(
+    rides: Sequence[Ride], current: float, now: _dt.datetime
+) -> List[float]:
+    """20-minute holds at or near FTP in the last ``RECENT_DAYS``, one per ride.
+
+    A hold above the 20-minute sensor-fault ratio is left out like any other
+    implausible effort.
+    """
+    current = _require_ftp(current)
+    holds = []
+    for ride in rides:
+        if _age_days(ride, now) > RECENT_DAYS:
+            continue
+        held = held_for_20(ride)
+        if FLOOR_FRACTION * current <= held <= PD_MAX_RATIO[1200] * current:
+            holds.append(held)
+    return holds
+
+
 # ------------------------------------------------------------- blend
-def blend(current: float, signals: Sequence[Signal], rides: int = 0) -> Estimate:
+def blend(current: float, signals: Sequence[Signal], rides: int = 0,
+          holds: Sequence[float] = ()) -> Estimate:
+    """Blend the signals into one proposal.
+
+    ``holds`` are the recent 20-minute efforts at or near FTP
+    (``threshold_holds``); ``MIN_AGREEING_RIDES`` of them put a floor at the
+    current FTP under the result.
+    """
     current = _require_ftp(current)
     usable = [s for s in signals if s.weight > 0]
     if usable:
@@ -590,6 +692,9 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0) -> Estimate
         blended, confidence = float(current), 0.0
     shrink = min(1.0, confidence / FULL_CONFIDENCE)
     raw = current + (blended - current) * shrink
+    floored = len(holds) >= MIN_AGREEING_RIDES and raw < current
+    if floored:
+        raw = float(current)
     limit = current * WEEKLY_CAP
     capped = abs(raw - current) > limit
     proposed = current + max(-limit, min(limit, raw - current))
@@ -607,6 +712,12 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0) -> Estimate
         proposed_w = current_w
     ranked = sorted(usable, key=lambda s: s.weight, reverse=True)
     reasons = [s.reason for s in ranked[:3]]
+    if floored:
+        reasons.insert(0, (
+            f"Held {min(holds):.0f} W for 20 min on {len(holds)} rides in the "
+            f"last {RECENT_DAYS} days, at or near your {current:.0f} W FTP. "
+            f"Sustained work at threshold proves the FTP, so heart rate and "
+            f"effort ratings alone cannot lower it."))
     if capped:
         reasons.append(f"Change limited to {WEEKLY_CAP * 100:.0f}% per week "
                        f"(the evidence points to about {raw:.0f} W).")
@@ -632,10 +743,11 @@ def estimate_ftp_from_rides(
     """Run all four signals over the window and blend them."""
     current_ftp = _require_ftp(current_ftp)
     window = in_window(rides, now)
+    holds = threshold_holds(window, current_ftp, now)
     signals = [
         power_duration_signal(window, current_ftp, now),
         hr_efficiency_signal(window, current_ftp, now),
         rpe_signal(window, current_ftp, now),
         cadence_signal(window, current_ftp, now),
     ]
-    return blend(current_ftp, signals, rides=len(window))
+    return blend(current_ftp, signals, rides=len(window), holds=holds)
