@@ -15,11 +15,17 @@ REFUSES to run when a server appears to be up: it checks for a
 
 Safety
 ------
-Before overwriting, it takes a ``pre-restore`` backup of the *current* DB (so a
-mistaken restore is itself reversible), copies the chosen backup over
-``wattracker.db``, and DELETES any stale ``-wal`` / ``-shm`` sidecars (they
-belong to the replaced database and would otherwise re-apply its data on top of
-the restored file).
+The order below is what keeps the live DB intact if any step fails:
+
+1. Copy the chosen backup to a temp file next to the live DB and check that copy
+   (SQLite header + ``PRAGMA quick_check``). The backup itself is never opened.
+2. Take a ``pre-restore`` backup of the *current* DB, so a mistaken restore is
+   itself reversible. Its pruning pass spares the chosen backup.
+3. Fold the live ``-wal`` into the live DB, then DELETE the ``-wal`` / ``-shm``
+   sidecars (they belong to the database being replaced and would otherwise
+   re-apply its data on top of the restored file). Folding first means nothing
+   is lost if step 4 never happens.
+4. ``os.replace`` the temp file over ``wattracker.db`` in one atomic step.
 
 Schema note: restoring an OLDER-schema backup is fine -- ``init_db`` migrates it
 forward on the next server start (and takes its own pre-migration backup first).
@@ -31,12 +37,16 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
+from contextlib import closing
 from typing import Callable, List, Optional
 
 from . import backup
-from .config import db_path, server_host, server_port
+from .config import _restrict, db_path, server_host, server_port
+from .db import read_only_uri
 
 # A callable returning (running: bool, why: str). Injectable so tests can force
 # either verdict without a real server or process table.
@@ -108,6 +118,36 @@ def _usage() -> None:
     )
 
 
+def _stage(src: str, dest: str) -> None:
+    """Copy ``src`` over the existing ``dest``, flushed to disk, and verify it.
+
+    Raises ``sqlite3.DatabaseError`` if the copy is not a sound SQLite database.
+    """
+    with open(src, "rb") as fin, open(dest, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
+        fout.flush()
+        os.fsync(fout.fileno())
+    # SQLite accepts a zero-byte file as a valid empty database; we must not.
+    with open(dest, "rb") as f:
+        if f.read(16) != b"SQLite format 3\0":
+            raise sqlite3.DatabaseError("file is not a SQLite database")
+    # Backups carry the WAL flag, and even a mode=ro open of one creates -wal
+    # and -shm files. immutable=1 does not.
+    uri = read_only_uri(dest) + "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        rows = conn.execute("PRAGMA quick_check").fetchall()
+    if rows != [("ok",)]:
+        raise sqlite3.DatabaseError(f"quick_check failed: {rows[0][0]}")
+
+
+def _fold_wal(live: str) -> None:
+    """Move everything committed in ``live``'s -wal into ``live`` itself."""
+    with closing(sqlite3.connect(live)) as conn:
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    if busy:
+        raise sqlite3.OperationalError("the database is in use")
+
+
 def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     """Restore the 1-based ``index`` backup over the live DB. Returns exit code."""
     check = server_check or _server_running
@@ -132,29 +172,53 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
         return 2
 
     chosen = backups[index - 1]
-    live = db_path()
+    # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB
+    # (os.replace would otherwise replace the link instead of the database).
+    live = os.path.realpath(db_path())
 
-    # Snapshot the current DB before clobbering it, so this restore is itself
-    # reversible. If the live DB does not exist yet there is nothing to snapshot.
-    if os.path.exists(live):
-        try:
-            pre = backup.create_backup("pre-restore", src_path=live)
-            print(f"Saved current database to {os.path.basename(pre)} first.")
-        except Exception as e:
-            print(f"Refusing to restore: pre-restore backup failed: {e}",
-                  file=sys.stderr)
-            return 1
-
-    shutil.copyfile(chosen["path"], live)
-    # The -wal/-shm sidecars belong to the DB we just replaced; leaving them
-    # would let SQLite re-apply the old data over the restored file. Remove them.
     removed = []
-    for suffix in ("-wal", "-shm"):
-        side = live + suffix
-        if os.path.exists(side):
-            try:
+    staged = None
+    step = f"backup {chosen['name']} is not usable"
+    try:
+        # Same directory as the live DB: os.replace cannot cross filesystems.
+        fd, staged = tempfile.mkstemp(
+            prefix=".wattracker-restore-", suffix=".tmp", dir=os.path.dirname(live)
+        )
+        os.close(fd)
+        _restrict(staged, 0o600)
+        _stage(chosen["path"], staged)
+
+        # Snapshot the current DB before clobbering it, so this restore is itself
+        # reversible. If the live DB does not exist yet there is nothing to
+        # snapshot.
+        if os.path.exists(live):
+            step = "pre-restore backup failed"
+            pre = backup.create_backup(
+                "pre-restore", src_path=live, protect=chosen["path"]
+            )
+            print(f"Saved current database to {os.path.basename(pre)} first.")
+        step = "could not replace the current database"
+        if os.path.exists(live):
+            _fold_wal(live)
+        # The -wal/-shm sidecars belong to the DB being replaced; leaving them
+        # would let SQLite re-apply the old data over the restored file. One that
+        # cannot be removed therefore stops the restore.
+        for suffix in ("-wal", "-shm"):
+            side = live + suffix
+            if os.path.exists(side):
                 os.remove(side)
                 removed.append(os.path.basename(side))
+        os.replace(staged, live)
+    except Exception as e:
+        print(
+            f"Refusing to restore: {step}: {e}\nThe current database was not changed.",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        if staged and os.path.exists(staged):
+            try:
+                os.remove(staged)
             except OSError:
                 pass
 

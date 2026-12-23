@@ -66,12 +66,15 @@ def _parse(name: str) -> "Optional[tuple[_dt.datetime, str]]":
     return ts, reason
 
 
-def create_backup(reason: str, src_path: Optional[str] = None) -> str:
+def create_backup(
+    reason: str, src_path: Optional[str] = None, protect: Optional[str] = None
+) -> str:
     """Take an online snapshot of the live DB, returning the backup file path.
 
     ``reason`` must be one of ``RETENTION``'s keys. The copy is made with
     SQLite's backup API so WAL-resident committed data is included. ``prune`` is
-    run afterward to enforce the per-reason retention caps.
+    run afterward to enforce the per-reason retention caps, sparing ``protect``
+    (the backup a restore is about to use).
     """
     if reason not in RETENTION:
         raise ValueError(
@@ -102,7 +105,7 @@ def create_backup(reason: str, src_path: Optional[str] = None) -> str:
     # A backup is a full copy of the DB (password hashes, encrypted creds) - keep
     # it owner-only.
     _restrict(dest, 0o600)
-    prune()
+    prune(protect=protect)
     return dest
 
 
@@ -137,9 +140,11 @@ def list_backups() -> List[dict]:
     return out
 
 
-def prune() -> List[str]:
+def prune(protect: Optional[str] = None) -> List[str]:
     """Enforce per-reason retention caps, deleting the oldest excess backups.
 
+    ``protect`` is a ``list_backups`` path this pass must not delete, whatever
+    its age. It is only spared, not exempted: a later prune may still remove it.
     Returns the list of deleted paths.
     """
     by_reason: Dict[str, List[dict]] = {}
@@ -149,6 +154,8 @@ def prune() -> List[str]:
     for reason, items in by_reason.items():
         keep = RETENTION.get(reason, 0)
         for b in items[keep:]:
+            if b["path"] == protect:
+                continue
             try:
                 os.remove(b["path"])
                 deleted.append(b["path"])
