@@ -1184,6 +1184,15 @@ _RIDE_DONE_INIT = """
         socket.__deliver = (frame) => {
             if (handler) handler({data: JSON.stringify(frame)});
         };
+        // The real simulation behind this socket ends and closes within a
+        // second; keep that close from the page so frames delivered after a
+        // realistic tick gap are still read, as they are on a live ride.
+        let closeHandler = null;
+        Object.defineProperty(socket, 'onclose', {
+            configurable: true,
+            get() { return closeHandler; },
+            set(fn) { closeHandler = fn; },
+        });
         window.__rideSocket = socket;
         return socket;
     }
@@ -1331,6 +1340,76 @@ def test_ride_finish_prompt_follows_the_ramp_test_result(
     page.wait_for_selector("#rideDoneDialog[open]")
     assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
     _assert_clean(console_errors, "/ride ramp then rpe")
+
+
+_RAMP_RESULT = {
+    "offer": True, "ftp": 211.5, "activity_id": 42, "completed_ramp": True,
+    "disagreement": False, "message": "Ramp test complete."}
+
+
+def test_ride_finish_late_ramp_result_still_shows_and_defers_the_prompt(
+    page, live_server, console_errors
+):
+    """A ramp test that ends on a stop sends a plain finished frame from the
+    tick, then the closing frame about a second later. If the result only
+    rides on the second, the prompt is already up: the ramp-test offer must
+    still appear, and the unanswered RPE prompt must come back after it."""
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.wait_for_timeout(1000)  # the server's tick gap, past the settle window
+    _deliver(page, dict(_FINISHED_FRAME, ramp_test=_RAMP_RESULT))
+    page.wait_for_selector("#rampTestDialog[open]")
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    _assert_clean(console_errors, "/ride late ramp before rating")
+
+
+def test_ride_finish_late_ramp_result_after_rating_keeps_the_outcome(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", _FTP_MOVED)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    page.wait_for_timeout(1000)
+    _deliver(page, dict(_FINISHED_FRAME, ramp_test=_RAMP_RESULT))
+    page.wait_for_selector("#rampTestDialog[open]")
+    # The rated prompt stays, under the ramp-test dialog, with its outcome.
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    assert "200 W \u2192 210 W" in page.locator("#rideDoneStatus").inner_text()
+    _assert_clean(console_errors, "/ride late ramp after rating")
+
+
+def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, ftp_after=200.0, ftp_changed=False,
+        ftp_suggestion={"id": 3, "current_ftp": 200.0, "suggested_ftp": 210.0}))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('suggests 210 W')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "ramp test" in status
+    assert "yourself" not in status
+    _assert_clean(console_errors, "/ride suggestion copy")
 
 
 def test_simulated_ride_finish_says_complete_without_asking_for_rpe(

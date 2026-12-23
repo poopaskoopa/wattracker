@@ -5669,6 +5669,8 @@ def create_app() -> FastAPI:
             "profile": profile,
         }
 
+    _RAMP_UNSET = object()
+
     def _ramp_test_result(controller) -> Optional[dict]:
         """The ramp-test result for a finished ride, or None if it was not one.
 
@@ -6602,6 +6604,7 @@ def create_app() -> FastAPI:
                 offline_s = 0.0
                 resumed = False
                 revoked = False
+                ramp_result = _RAMP_UNSET
                 while controller.status != "finished":
                     # Re-asked every tick, not just at the handshake. See
                     # _end_revoked_ride: without this a socket opened one
@@ -6764,7 +6767,18 @@ def create_app() -> FastAPI:
                                             ),
                                         }
                                     )
-                    await websocket.send_json(controller.state())
+                    frame = controller.state()
+                    if controller.status == "finished":
+                        # The ride just ended inside poll (the rider stopped
+                        # pedalling). This frame reaches the page about a
+                        # tick before the closing one, so it must already
+                        # carry the ramp-test result - the page presents the
+                        # end of the ride from the first finished frame.
+                        if ramp_result is _RAMP_UNSET:
+                            ramp_result = _ramp_test_result(controller)
+                        if ramp_result is not None:
+                            frame["ramp_test"] = ramp_result
+                    await websocket.send_json(frame)
                     if controller.current_power > 0:
                         inactive_s = 0.0
                     else:
@@ -6805,7 +6819,8 @@ def create_app() -> FastAPI:
                     # decide every workout they are prescribed from here on.
                     # It is only ever OFFERED - see the accept route, which is
                     # the only thing that writes.
-                    ramp_result = _ramp_test_result(controller)
+                    if ramp_result is _RAMP_UNSET:
+                        ramp_result = _ramp_test_result(controller)
                     if ramp_result is not None:
                         final_state["ramp_test"] = ramp_result
                     await websocket.send_json(final_state)

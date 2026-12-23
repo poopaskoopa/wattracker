@@ -2347,6 +2347,12 @@ def test_ride_ws_ends_a_ramp_test_on_failure_and_offers_the_result(
 
     result = states[-1]["ramp_test"]
     assert result["offer"] is True
+    # The tick that finished the ride sends its own "finished" frame about a
+    # second before the closing one, and the page presents the end of the
+    # ride from the FIRST. Every finished frame must carry the same result.
+    finished = [f for f in states if f["status"] == "finished"]
+    assert len(finished) >= 2
+    assert all(f.get("ramp_test") == result for f in finished)
     # The PRESCRIBED window, not one inferred from where the recording stops:
     # the rider declared the test, so the ramp's position is already known.
     assert result["window"] == [

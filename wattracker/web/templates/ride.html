@@ -315,6 +315,9 @@
     var FINISH_SETTLE_MS = 500;
     var finishFrame = null, finishTimer = null, finishPresented = false;
     var pendingRideDone = null;
+    // The ride the prompt is about, whether a ramp-test result was shown for
+    // it, and whether the rider has picked a value yet.
+    var presentedRide = null, rampShown = false, rideRated = false;
     var bleAvailable = !document.getElementById("scanBtn").disabled;
     var cacheKey = {{ ble_cache_key|tojson }};
     var cache = readCache();
@@ -2582,9 +2585,18 @@
         finishFrame = null;
         finishPresented = false;
         pendingRideDone = null;
+        presentedRide = null;
+        rampShown = false;
+        rideRated = false;
     }
     function collectRideFinish(st) {
-        if (finishPresented) return;
+        if (finishPresented) {
+            // The server attaches a ramp-test result to every finished frame,
+            // but a result that still arrives after the prompt went up must
+            // not be lost: it is the rider's FTP offer.
+            if (st.ramp_test && !rampShown) showLateRampTest(st.ramp_test);
+            return;
+        }
         var rampTest = (finishFrame && finishFrame.ramp_test) || null;
         finishFrame = Object.assign({}, st);
         if (!finishFrame.ramp_test && rampTest) finishFrame.ramp_test = rampTest;
@@ -2598,9 +2610,26 @@
         var st = finishFrame;
         // Ended before the first pedal stroke: nothing was ridden, so there
         // is no ride to call complete.
-        pendingRideDone = st.started === false ? null : st;
-        if (st.ramp_test) showRampTestResult(st.ramp_test);
-        else showPendingRideDone();
+        presentedRide = st.started === false ? null : st;
+        pendingRideDone = presentedRide;
+        if (st.ramp_test) {
+            rampShown = true;
+            showRampTestResult(st.ramp_test);
+        } else {
+            showPendingRideDone();
+        }
+    }
+    function showLateRampTest(result) {
+        rampShown = true;
+        // An unanswered RPE prompt steps aside and comes back after the
+        // ramp-test dialog closes, the same order as when both arrive
+        // together. Once a value is picked it stays where it is, under the
+        // ramp-test dialog, so its outcome is not lost either.
+        if (rideDoneDialog && rideDoneDialog.open && !rideRated && presentedRide) {
+            closeDialog(rideDoneDialog);
+            pendingRideDone = presentedRide;
+        }
+        showRampTestResult(result);
     }
     function openDialog(dialog) {
         if (typeof dialog.showModal === "function") {
@@ -2703,7 +2732,8 @@
         }
         if (data.ftp_suggestion) {
             return msg + " FTP feedback suggests " + Math.round(data.ftp_suggestion.suggested_ftp)
-                + " W (you set your FTP yourself, so review it on the FTP page).";
+                + " W. Your FTP is one you entered or measured with a ramp test,"
+                + " so it only changes if you accept the suggestion on your Profile page.";
         }
         if (data.ftp_feedback_applied) {
             return msg + " FTP recalculated: no change needed.";
@@ -2715,6 +2745,7 @@
         var status = document.getElementById("rideDoneStatus");
         var retry = document.getElementById("rideDoneRetryBtn");
         var request = ++rideRpeRequest;
+        rideRated = true;
         retry.hidden = true;
         retry.onclick = null;
         paintRpe(value);
