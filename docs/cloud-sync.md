@@ -1064,7 +1064,8 @@ require_persistent_security=True)` refuses a non-durable quota manager at boot,
 the same way it refuses an in-memory auth backend. The process-local manager
 remains for tests and local development.
 
-The unauthenticated admission guard is a process-local load shaper for each
+The admission guard runs only after a request has authenticated, so it does
+not limit anonymous traffic. It is a process-local load shaper for each
 replica; it is not a durable gateway rate policy. Durable daily counters apply
 after the request has passed the relevant authentication boundary, and
 exact-origin CORS constrains browsers but does not constrain non-browser

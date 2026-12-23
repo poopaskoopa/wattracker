@@ -1,8 +1,13 @@
 # Azure deployment runbook
 
-This is an unexecuted, phased deployment procedure. Azure CLI, Bicep CLI,
-Functions Core Tools, Docker, and an Azure subscription are unavailable or
-unverified in this environment; **no Azure command below has been run**.
+Recovering a lost deployment? Start at
+[Disaster recovery](../../docs/disaster-recovery.md#3-cloud), which gives the
+order and links back here for detail.
+
+The cloud was first deployed on 2026-09-19 and the budget kill switch was
+proven on 2026-09-26. This document was written before that, in an environment
+without Azure access. Sections still marked "unverified commands" have not been
+confirmed word for word against that deployment.
 
 Facts explicitly visible in `main.bicep` (resources, dependencies, roles,
 routes, and parameters) are template-derived. CLI/provider behavior, chosen
@@ -95,8 +100,7 @@ updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
 the parameter file byte-for-byte. These checks and the focused tests are the
-only verification performed in this environment; no Azure command or live
-subscription deployment has been run here.
+only verification performed when this section was written.
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:
