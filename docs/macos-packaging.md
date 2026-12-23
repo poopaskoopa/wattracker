@@ -63,10 +63,27 @@ Minimizing the window keeps the server and sync running.
 ## Signing
 
 `packaging/sign-macos.sh <path>` accepts the frozen `wattracker.app` or the
-generated DMG. It has two signing paths, selected by
+generated DMG. Its signing path is selected by
 `WATTRACKER_MACOS_SIGNING_IDENTITY`:
 
-**Ad-hoc (the default, and all this repository can produce today).**
+**Unset, local build: a stable local identity.** The script looks in the
+keychain (`security find-identity -v -p codesigning`) for a "Developer ID
+Application" identity, then an "Apple Development" one, and signs with it by
+SHA-1 through the identity path below. This exists because Keychain access
+grants for ad-hoc code are bound to its cdhash, which changes with every build:
+an ad-hoc app asks for the login password and "Always Allow" again after every
+rebuild. A certificate-backed signature keeps a stable designated requirement,
+so one "Always Allow" survives rebuilds. An auto-picked identity that is not
+Developer ID is never notarized. With no identity in the keychain it falls back
+to ad-hoc. Auto-pick is skipped whenever `CI` is set (even to an empty
+string), so a runner never signs with an identity that happens to be in its
+keychain. It runs only when the variable is truly unset: set but empty
+(`WATTRACKER_MACOS_SIGNING_IDENTITY=`, or a CI expression over an unconfigured
+variable) names no identity, so it means ad-hoc, exactly as `-` does, and never
+picks up a personal certificate from the keychain.
+
+**Ad-hoc (`WATTRACKER_MACOS_SIGNING_IDENTITY=-` or set but empty, CI, or no
+local identity).**
 `codesign -s -` gives the app bundle (and, when the build script signs the
 finished image, the DMG) a valid signature bound to no identity. It is enough
 for macOS's exec-time signature validation and for running the app on the
@@ -74,9 +91,13 @@ machine that built it. It does **not** satisfy Gatekeeper: a user who downloads
 the DMG gets "wattracker is damaged and can't be opened" or a quarantine block,
 and has to clear the quarantine attribute by hand
 (`xattr -d com.apple.quarantine`). Ad-hoc is a build-integrity measure, not a
-distribution measure.
+distribution measure. For that reason the script refuses to sign ad-hoc while
+any `WATTRACKER_MACOS_NOTARY_*` credential is set (that is a release, and an
+ad-hoc signature cannot be notarized), and the signed release workflow rejects
+`-` as its identity outright.
 
-**Developer ID.** Set `WATTRACKER_MACOS_SIGNING_IDENTITY` to the identity name.
+**Developer ID.** Set `WATTRACKER_MACOS_SIGNING_IDENTITY` to the identity name
+or SHA-1.
 For the app, the script signs inside-out (every nested `.dylib`/`.so` first,
 the bundle last) with `--options runtime --timestamp` and
 `packaging/macos-entitlements.plist`, verifies with
@@ -95,7 +116,10 @@ system frameworks through ctypes/pyobjc.
 ### Notarization
 
 Once an identity is set, the script notarizes when notary credentials are
-present, and prints a loud warning when they are not:
+present, and prints a loud warning when none are. A partial set (any
+`WATTRACKER_MACOS_NOTARY_*` variable non-empty, but neither complete form below)
+is an error, not a warning: the caller asked for notarization and would
+otherwise silently get none.
 
 - `WATTRACKER_MACOS_NOTARY_PROFILE` - a profile created out of band by
   `xcrun notarytool store-credentials`, which prompts for the password on a tty.
@@ -118,7 +142,8 @@ and invalidates the signature before Apple ever sees it), runs
 `xcrun notarytool submit --wait`, then staples the ticket into the `.app` so
 the DMG built afterwards carries it. For the finished DMG, it submits the disk
 image directly, staples its ticket, and finally asserts with `stapler validate`
-and `spctl --assess`.
+and `spctl --assess --type open --context context:primary-signature` (without
+that context `spctl` rejects every disk image as "Insufficient Context").
 
 ## First run
 
@@ -196,10 +221,25 @@ script must not touch it. Configure:
 - secrets `WATTRACKER_MACOS_NOTARY_KEY_B64` (base64 of the App Store Connect
   `.p8`), `WATTRACKER_MACOS_NOTARY_KEY_ID`, `WATTRACKER_MACOS_NOTARY_ISSUER`.
 
-The notary key is written to `$RUNNER_TEMP/notary.p8` under `umask 077` and
-removed by a trap in the same step. Secrets are scoped to the steps that need
-them: checkout, dependency installation, tests, the frozen build, the smoke
-test, packaging and upload never see them.
+Both signing steps - the bundle, and the DMG - call
+`packaging/sign-macos-release.sh` with the same identity and notary
+environment, and each runs that script and nothing else. Staging the DMG
+(`ditto`, `hdiutil`) and checksumming it are separate steps before and after
+the DMG signing step, so neither sees the identity or the notary key.
+
+`sign-macos-release.sh` refuses a missing or `-` identity and a missing key,
+key id or issuer; writes the `.p8` into a fresh 0700 directory under
+`$RUNNER_TEMP` that it removes on exit; unsets the base64 secret before running
+`sign-macos.sh`; and afterwards asserts that each target has a Developer ID
+Application signature (not `Signature=adhoc`) and passes `stapler validate`.
+Before the #532 fix the DMG step had none of that environment, so the image was signed ad hoc, never
+notarized, and still uploaded as `wattracker-macos-signed`; the end-of-step
+check fails the signing step on any such regression, so the checksum and
+upload steps never run.
+
+Secrets are scoped to the steps that need them: checkout, dependency
+installation, tests, the frozen build, the smoke test, DMG staging, the
+checksum and upload never see them.
 
 **Residual, and it is not fixable in shell:** `security import` accepts the p12
 passphrase only through `-P` - its only alternative is an interactive GUI

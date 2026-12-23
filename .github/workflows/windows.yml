@@ -237,6 +237,10 @@ jobs:
       - name: Build unsigned macOS DMG
         env:
           WATTRACKER_BUILD_PYTHON: python
+          # Force ad-hoc. sign-macos.sh already skips its local identity
+          # auto-pick when CI is set; this keeps the preview ad-hoc even if
+          # that ever changes or the runner's keychain gains an identity.
+          WATTRACKER_MACOS_SIGNING_IDENTITY: "-"
         run: packaging/build-macos.sh
       - name: Hand off the DMG to the publisher
         uses: actions/upload-artifact@v4

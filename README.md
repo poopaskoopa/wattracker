@@ -144,8 +144,13 @@ packaging/build-macos.sh
 The script requires Python 3.12+ and writes
 `release/wattracker-macos-<arch>.dmg` plus its `.sha256` file. Open the DMG and
 copy `wattracker.app` to Applications. Packaging uses the
-`.[dev,ble,desktop,package]` extra, which pins PyInstaller 6.16.0. The default ad-hoc
-signing is suitable for local use but does not satisfy Gatekeeper; see
+`.[dev,ble,desktop,package]` extra, which pins PyInstaller 6.16.0. If your
+keychain holds a codesigning certificate ("Developer ID Application", else
+"Apple Development"), the build signs with it automatically; otherwise it falls
+back to ad-hoc. Prefer a certificate: macOS ties an ad-hoc app's Keychain access
+to that exact build, so every rebuild asks for your password and "Always Allow"
+again on launch. `WATTRACKER_MACOS_SIGNING_IDENTITY=-` (or set but empty) forces
+ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
 
