@@ -1,5 +1,9 @@
+import copy
+import hashlib
 import importlib.util
+import io
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -12,9 +16,74 @@ SPEC = importlib.util.spec_from_file_location(
 drift = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(drift)
 
-DIGEST = "a" * 64
 PUBLISHED = "1" * 40
 MAIN = "2" * 40
+PLATFORM = "sha256:" + "c" * 64
+PROVENANCE = {
+    "predicateType": "https://slsa.dev/provenance/v1",
+    "subject": [{"digest": {"sha256": "c" * 64}}],
+    "predicate": {
+        "buildDefinition": {"externalParameters": {"request": {
+            "args": {"build-arg:WATTRACKER_CLOUD_COMMIT": PUBLISHED},
+        }}},
+        "runDetails": {
+            "builder": {
+                "id": "https://github.com/poopaskoopa/wattracker/actions/runs/42/attempts/2"
+            },
+            "metadata": {"buildkit_metadata": {"vcs": {"revision": PUBLISHED}}},
+        },
+    },
+}
+RUN = {
+    "id": 42, "run_attempt": 2, "path": ".github/workflows/cloud-publish.yml",
+    "head_branch": "main", "head_sha": PUBLISHED, "event": "push",
+    "repository": {"full_name": "poopaskoopa/wattracker"},
+    "head_repository": {"full_name": "poopaskoopa/wattracker"},
+    "status": "completed", "conclusion": "success",
+}
+
+
+class Registry:
+    """A content-addressed registry holding one image and its provenance."""
+
+    def __init__(self, provenance=PROVENANCE, reference=PLATFORM):
+        self.documents, self.requests = {}, []
+        layer = self._add("blobs", provenance)
+        attestation = self._add("manifests", {"layers": [{
+            "digest": layer,
+            "annotations": {"in-toto.io/predicate-type": "https://slsa.dev/provenance/v1"},
+        }]})
+        self.pin = self._add("manifests", {"manifests": [
+            {"digest": PLATFORM},
+            {"digest": attestation, "annotations": {
+                "vnd.docker.reference.type": "attestation-manifest",
+                "vnd.docker.reference.digest": reference,
+            }},
+        ]}).removeprefix("sha256:")
+
+    def _add(self, kind, document):
+        body = json.dumps(document).encode()
+        digest = f"sha256:{hashlib.sha256(body).hexdigest()}"
+        self.documents[f"https://ghcr.io/v2/poopaskoopa/wattracker-cloud/{kind}/{digest}"] = body
+        return digest
+
+    def fetch(self, url, *, token=None, accept=None):
+        self.requests.append((url, token))
+        if url.startswith("https://ghcr.io/token?"):
+            return b'{"token": "anonymous"}'
+        if url not in self.documents:
+            raise drift.DriftError("pinned digest was not found in the image registry")
+        return self.documents[url]
+
+
+DIGEST = Registry().pin
+
+
+@pytest.fixture(autouse=True)
+def registry(monkeypatch):
+    registry = Registry()
+    monkeypatch.setattr(drift, "_fetch", registry.fetch)
+    return registry
 
 
 def params(tmp_path, read, sync=None):
@@ -28,10 +97,9 @@ def fake_gh(monkeypatch, main_sha=MAIN, ahead=3, behind=0):
 
     def run(args):
         calls.append(args)
-        if args[:3] == ["run", "list", "--workflow"]:
-            return json.dumps([{"databaseId": 42, "headSha": PUBLISHED}])
-        if args[:3] == ["run", "view", "42"]:
-            return f"Published ghcr.io/poopaskoopa/wattracker-cloud@sha256:{DIGEST}\n"
+        # Any log request fails here, as it does for real after 90 days.
+        if args == ["api", "repos/poopaskoopa/wattracker/actions/runs/42/attempts/2"]:
+            return json.dumps(RUN)
         if args[:2] == ["api", "repos/poopaskoopa/wattracker/commits/main"]:
             return json.dumps({"sha": main_sha})
         if args[:2] == ["api", f"repos/poopaskoopa/wattracker/compare/{PUBLISHED}...main"]:
@@ -50,10 +118,9 @@ def test_rejects_malformed_and_mismatched_parameters(tmp_path):
 
 
 def test_fails_closed_for_unknown_digest_or_failing_gh(tmp_path, monkeypatch):
-    path = params(tmp_path, f"{drift.IMAGE}@sha256:{DIGEST}")
-    monkeypatch.setattr(drift, "run_gh", lambda args: "[]" if args[0:2] == ["run", "list"] else "")
     with pytest.raises(drift.DriftError, match="not found"):
-        drift.check(path)
+        drift.check(params(tmp_path, f"{drift.IMAGE}@sha256:{'f' * 64}"))
+    path = params(tmp_path, f"{drift.IMAGE}@sha256:{DIGEST}")
 
     def fail(_args):
         raise drift.DriftError("gh failed")
@@ -72,7 +139,7 @@ def test_maps_digest_and_reports_ahead_behind(tmp_path, monkeypatch, capsys):
     assert MAIN in output
     assert "publishing run: 42" in output
     assert "main ahead: 6; main behind: 1" in output
-    assert any("--workflow" in call for call in calls)
+    assert not any("--log" in call for call in calls)
 
 
 def test_rejects_deployment_commit_mismatch(tmp_path, monkeypatch):
@@ -91,16 +158,156 @@ def test_missing_gh_is_a_user_facing_error(monkeypatch):
         drift.run_gh(["run", "list"])
 
 
-def test_digest_match_cannot_have_extra_hex_suffix(tmp_path, monkeypatch):
-    path = params(tmp_path, f"{drift.IMAGE}@sha256:{DIGEST}")
+def test_resolution_uses_a_fixed_number_of_requests_and_no_gh_token(monkeypatch, registry):
+    monkeypatch.setenv("GH_TOKEN", "secret-token")
+    calls = fake_gh(monkeypatch)
+    assert drift.resolve_published_run(DIGEST) == (42, PUBLISHED)
+    assert len(registry.requests) == 4
+    assert {token for _, token in registry.requests} == {None, "anonymous"}
+    assert len(calls) == 1
 
-    def run(args):
-        if args[:3] == ["run", "list", "--workflow"]:
-            return json.dumps([{"databaseId": 42, "headSha": PUBLISHED}])
-        if args[:3] == ["run", "view", "42"]:
-            return f"Published {drift.IMAGE}@sha256:{DIGEST}deadbeef\n"
-        raise AssertionError(args)
 
-    monkeypatch.setattr(drift, "run_gh", run)
-    with pytest.raises(drift.DriftError, match="not found"):
+@pytest.mark.parametrize("change", [
+    {"id": 43}, {"run_attempt": 1}, {"path": ".github/workflows/cloud.yml"},
+    {"head_branch": "topic"}, {"event": "pull_request"},
+    {"repository": {"full_name": "mallory/wattracker"}},
+    {"head_repository": {"full_name": "mallory/wattracker"}},
+    {"status": "in_progress"}, {"conclusion": "failure"}, {"conclusion": None},
+])
+def test_only_a_successful_main_publishing_attempt_counts(monkeypatch, change):
+    monkeypatch.setattr(drift, "run_gh", lambda _args: json.dumps({**RUN, **change}))
+    with pytest.raises(drift.DriftError, match="not built by a successful main publishing run"):
         drift.resolve_published_run(DIGEST)
+
+
+@pytest.mark.parametrize("head_sha", [MAIN, PUBLISHED[:7], None])
+def test_the_run_and_the_image_must_name_the_same_full_commit(monkeypatch, head_sha):
+    monkeypatch.setattr(drift, "run_gh", lambda _args: json.dumps({**RUN, "head_sha": head_sha}))
+    with pytest.raises(drift.DriftError, match="different commits"):
+        drift.resolve_published_run(DIGEST)
+
+
+def _provenance(**changes):
+    document = copy.deepcopy(PROVENANCE)
+    details = document["predicate"]["runDetails"]
+    request = document["predicate"]["buildDefinition"]["externalParameters"]["request"]
+    if "builder" in changes:
+        details["builder"]["id"] = changes["builder"]
+    if "revision" in changes:
+        details["metadata"]["buildkit_metadata"]["vcs"]["revision"] = changes["revision"]
+    if "args" in changes:
+        request["args"] = changes["args"]
+        if changes["args"] is None:
+            del request["args"]
+    if "subject" in changes:
+        document["subject"] = changes["subject"]
+    return document
+
+
+def _use(monkeypatch, registry):
+    monkeypatch.setattr(drift, "_fetch", registry.fetch)
+    return registry.pin
+
+
+def test_images_older_than_the_build_argument_resolve(monkeypatch):
+    fake_gh(monkeypatch)
+    pin = _use(monkeypatch, Registry(_provenance(args=None)))
+    assert drift.resolve_published_run(pin) == (42, PUBLISHED)
+
+
+def test_an_abbreviated_commit_is_refused_even_when_all_agree(monkeypatch):
+    short = PUBLISHED[:7]
+    monkeypatch.setattr(drift, "run_gh", lambda _args: json.dumps({**RUN, "head_sha": short}))
+    pin = _use(monkeypatch, Registry(_provenance(revision=short, args=None)))
+    with pytest.raises(drift.DriftError, match="different commits"):
+        drift.resolve_published_run(pin)
+
+
+@pytest.mark.parametrize("change", [
+    {"revision": MAIN},
+    {"args": {"build-arg:WATTRACKER_CLOUD_COMMIT": MAIN}},
+    {"revision": PUBLISHED[:7]},
+])
+def test_any_disagreeing_commit_in_the_image_is_refused(monkeypatch, change):
+    fake_gh(monkeypatch)
+    pin = _use(monkeypatch, Registry(_provenance(**change)))
+    with pytest.raises(drift.DriftError, match="different commits"):
+        drift.resolve_published_run(pin)
+
+
+@pytest.mark.parametrize("registry", [
+    Registry(_provenance(builder="")),
+    Registry(_provenance(builder="https://github.com/mallory/wattracker/actions/runs/42/attempts/2")),
+    Registry(_provenance(builder=PROVENANCE["predicate"]["runDetails"]["builder"]["id"] + "/x")),
+    Registry(_provenance(subject=[{"digest": {"sha256": "d" * 64}}])),
+    Registry(reference="sha256:" + "d" * 64),
+    # Consistent provenance, but for an image the pinned index does not hold.
+    Registry(_provenance(subject=[{"digest": {"sha256": "d" * 64}}]), "sha256:" + "d" * 64),
+    Registry({"predicateType": "other"}),
+    Registry([]),
+])
+def test_invalid_provenance_is_refused(monkeypatch, registry):
+    fake_gh(monkeypatch)
+    pin = _use(monkeypatch, registry)
+    with pytest.raises(drift.DriftError, match="invalid build provenance"):
+        drift.resolve_published_run(pin)
+
+
+@pytest.mark.parametrize("kind", ["manifests", "blobs"])
+def test_registry_content_must_match_its_digest(monkeypatch, registry, kind):
+    fake_gh(monkeypatch)
+    url = next(url for url in registry.documents if f"/{kind}/" in url)
+    registry.documents[url] += b" "
+    with pytest.raises(drift.DriftError, match="does not match its digest"):
+        drift.resolve_published_run(DIGEST)
+
+
+# The real fetcher, over a fake transport. Loaded apart from the autouse fake.
+_FETCH = drift._fetch
+
+
+class _Opener:
+    def __init__(self, result):
+        self.result, self.request = result, None
+
+    def open(self, request, timeout):
+        assert timeout
+        self.request = request
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://ghcr.io/x", code, "secret", {}, io.BytesIO(b"secret"))
+
+
+@pytest.mark.parametrize("failure, message", [
+    (_http_error(404), "not found"),
+    (_http_error(503), "answered HTTP 503; try again later"),
+    (_http_error(429), "answered HTTP 429; try again later"),
+    (urllib.error.URLError("down"), "could not reach the image registry"),
+    (TimeoutError(), "could not reach the image registry"),
+])
+def test_an_outage_is_not_reported_as_a_missing_digest(monkeypatch, failure, message):
+    monkeypatch.setattr(drift.urllib.request, "build_opener", lambda *_: _Opener(failure))
+    with pytest.raises(drift.DriftError, match=message) as caught:
+        _FETCH("https://ghcr.io/x")
+    assert "secret" not in str(caught.value)
+    assert ("not found" in str(caught.value)) == (message == "not found")
+
+
+def test_fetch_is_bounded_and_never_forwards_the_token(monkeypatch):
+    opener = _Opener(io.BytesIO(b"x" * 11))
+    monkeypatch.setattr(drift.urllib.request, "build_opener", lambda *_: opener)
+    monkeypatch.setattr(drift, "_MAX_REGISTRY_BYTES", 10)
+    with pytest.raises(drift.DriftError, match="oversized"):
+        _FETCH("https://ghcr.io/x", token="anonymous")
+    handler = drift._HttpsOnlyRedirects()
+    redirected = handler.redirect_request(
+        opener.request, None, 307, "", {}, "https://storage.example/x"
+    )
+    assert opener.request.get_header("Authorization") == "Bearer anonymous"
+    assert not redirected.has_header("Authorization")
+    with pytest.raises(drift.DriftError, match="insecure"):
+        handler.redirect_request(opener.request, None, 307, "", {}, "http://storage.example/x")

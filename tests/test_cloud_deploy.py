@@ -140,6 +140,20 @@ def test_resolves_digest_from_successful_run_for_current_main(monkeypatch, deplo
     assert module._resolve_published_image(SHA) == (NEW_REF, 42)
 
 
+def test_an_expired_publish_log_names_the_way_forward(monkeypatch, deploy_cloud):
+    module = deploy_cloud
+    monkeypatch.setattr(module.drift_checker, "_run_records", lambda: [{
+        "databaseId": 42, "headSha": SHA,
+    }])
+
+    def expired(_args):
+        raise module.DeployError("GitHub CLI failed; inspect its diagnostics and retry")
+
+    monkeypatch.setattr(module, "_checker_run_gh", expired)
+    with pytest.raises(module.DeployError, match="gh workflow run cloud-publish.yml --ref main"):
+        module._resolve_published_image(SHA)
+
+
 def test_validate_failure_restores_parameter_file_and_stops_before_create(
     monkeypatch, deploy_cloud, tmp_path
 ):

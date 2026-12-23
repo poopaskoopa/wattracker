@@ -172,7 +172,13 @@ def _is_image_path(path: str) -> bool:
 
 
 def _resolve_published_image(main_sha: str) -> tuple[str, int]:
-    """Resolve, never synthesize, the image from a successful run for main."""
+    """Resolve, never synthesize, the image from a successful run for main.
+
+    This one reads the run's log on purpose. It chooses what to deploy, and only
+    the log ties a digest to the run without trusting the registry: anyone able
+    to push a package could move a tag or forge provenance. An expired log is
+    replaced by publishing main again.
+    """
 
     try:
         records = drift_checker._run_records()
@@ -192,8 +198,13 @@ def _resolve_published_image(main_sha: str) -> tuple[str, int]:
             continue
         try:
             log = _checker_run_gh(["run", "view", str(run_id), "--log"])
-        except DeployError:
-            raise
+        except DeployError as exc:
+            raise DeployError(
+                f"could not read the log of cloud publishing run {run_id}; GitHub deletes "
+                "logs after 90 days. If it has expired, publish main again with "
+                "`/opt/homebrew/bin/gh workflow run cloud-publish.yml --ref main`, wait "
+                "for that run to succeed, and retry"
+            ) from exc
         refs = list(dict.fromkeys(_IMAGE_REF_IN_LOG_RE.findall(log.encode("utf-8"))))
         if len(refs) != 1:
             raise DeployError(

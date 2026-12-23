@@ -210,9 +210,10 @@ def _lazy_exports(tree: ast.Module) -> dict[str, str] | None:
 def import_closure(tree: Tree, entry: str) -> tuple[frozenset[str], list[str]]:
     """Return the repository files `entry` can import, and unresolved imports.
 
-    Unresolved means an ``import_module`` call whose name is not a literal. The
-    one accepted form is a package's ``_EXPORTS`` map, which is followed only
-    for the names something actually imports.
+    Unresolved means ``import_module`` or ``__import__``, under any alias, used
+    other than in a call with a literal name. The one accepted form is a
+    package's ``_EXPORTS`` map, which is followed only for the names something
+    actually imports.
     """
     if tree.module_path(entry) is None:
         raise DriftError("the cloud image entry point is not in the repository")
@@ -248,7 +249,19 @@ def import_closure(tree: Tree, entry: str) -> tuple[frozenset[str], list[str]]:
         visited.add(module)
         package = module if path.endswith("/__init__.py") else module.rpartition(".")[0]
         source = parse(path)
-        for node in _runtime_nodes(source):
+        nodes = list(_runtime_nodes(source))
+        importers = {"import_module", "__import__"} | {
+            alias.asname for node in nodes if isinstance(node, ast.ImportFrom)
+            for alias in node.names if alias.name == "import_module" and alias.asname
+        }
+
+        def is_importer(node: ast.expr) -> bool:
+            return (isinstance(node, ast.Name) and node.id in importers) or (
+                isinstance(node, ast.Attribute) and node.attr in importers
+            )
+
+        followed: set[ast.expr] = set()
+        for node in nodes:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     add(alias.name)
@@ -263,20 +276,18 @@ def import_closure(tree: Tree, entry: str) -> tuple[frozenset[str], list[str]]:
                         if alias.name in (name, "*"):
                             level = len(target) - len(target.lstrip("."))
                             add(absolute(target.lstrip("."), level, base))
-            elif isinstance(node, ast.Call):
-                function = node.func
-                name = (
-                    function.id if isinstance(function, ast.Name)
-                    else function.attr if isinstance(function, ast.Attribute) else ""
-                )
-                if name not in {"import_module", "__import__"}:
-                    continue
+            elif isinstance(node, ast.Call) and is_importer(node.func):
                 target = node.args[0] if node.args else None
                 if isinstance(target, ast.Constant) and isinstance(target.value, str):
                     level = len(target.value) - len(target.value.lstrip("."))
                     add(absolute(target.value.lstrip("."), level, package))
-                elif _lazy_exports(source) is None:
-                    unresolved.append(f"{path}:{node.lineno}")
+                    followed.add(node.func)
+        if _lazy_exports(source) is None:
+            unresolved += [
+                f"{path}:{node.lineno}" for node in nodes
+                if isinstance(node, (ast.Name, ast.Attribute))
+                and is_importer(node) and node not in followed
+            ]
     return frozenset(parsed), unresolved
 
 
@@ -307,7 +318,13 @@ def image_files(tree: Tree) -> frozenset[str]:
     if DOCKERFILE not in tree.files:
         raise DriftError(f"{DOCKERFILE} is missing from a compared commit")
     dockerfile = tree.read(DOCKERFILE)
-    modules, _ = import_closure(tree, _entry_module(dockerfile))
+    modules, unresolved = import_closure(tree, _entry_module(dockerfile))
+    if unresolved:
+        # Guessing here would quietly narrow the check.
+        raise DriftError(
+            "cannot tell what the cloud image imports: computed module name at "
+            + ", ".join(unresolved)
+        )
     # Data beside an imported module ships with it and may be read by it.
     packages = {str(PurePosixPath(path).parent) for path in modules}
     files = set(modules) | {DOCKERFILE, PYPROJECT}
@@ -548,13 +565,14 @@ def sync_issue(result: Result) -> str:
         open_issues = [issue for issue in issues if issue["state"] == "open"]
         for issue in open_issues:
             path = f"{base}/{int(issue['number'])}"
+            # Close first: a failure here must not add a comment on every run.
+            api_write("PATCH", path, {"state": "closed", "state_reason": "completed"})
             api_write("POST", f"{path}/comments", {"body": (
                 "The recorded cloud deployment is current with `main` at "
                 f"{_commit_link(result.main_commit)}.\n\n"
                 f"- Running image commit: {_commit_link(result.record.image_commit)}\n"
                 f"- Deployed template commit: {_template_label(result.record)}"
             )})
-            api_write("PATCH", path, {"state": "closed", "state_reason": "completed"})
         return "closed" if open_issues else "nothing to close"
     body = render(result)
     if not issues:

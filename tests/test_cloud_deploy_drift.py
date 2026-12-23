@@ -162,6 +162,39 @@ def test_a_removed_module_and_its_import_are_not_missed(repo):
     ]
 
 
+def test_a_file_moved_out_of_the_image_is_not_missed(repo):
+    root, _ = repo
+    # With rename detection git would name only the destination.
+    _commit(root, "move", {"app/cloud/schema.json": None, "docs/schema.json": "{}\n"})
+    assert _git(root, "diff", "--name-only", "HEAD~1", "HEAD") == "docs/schema.json"
+    assert _compare(repo).image.paths == ["app/cloud/schema.json"]
+
+
+@pytest.mark.parametrize("code", [
+    "import importlib\nimportlib.import_module(name)\n",
+    "import importlib as il\nil.import_module(name)\n",
+    "from importlib import import_module\nimport_module(f'app.{name}')\n",
+    "from importlib import import_module as im\ndef f():\n    im(name)\n",
+    "from importlib import import_module as im\nload = im\nload('app.desktop')\n",
+    "__import__(name)\n",
+])
+def test_an_import_that_cannot_be_followed_is_an_error(repo, code):
+    _commit(repo[0], "computed import", {"app/util.py": code})
+    with pytest.raises(drift.DriftError, match=r"computed module name at app/util\.py:\d"):
+        _compare(repo)
+
+
+@pytest.mark.parametrize("code", [
+    "from importlib import import_module as im\nim('app.desktop')\n",
+    "import importlib\nimportlib.import_module('.desktop', 'app')\n",
+    "__import__('app.desktop')\n",
+])
+def test_a_literal_dynamic_import_is_followed(repo, code):
+    root, _ = repo
+    sha = _commit(root, "literal import", {"app/util.py": code})
+    assert "app/desktop.py" in drift.image_files(drift.Tree(root, sha))
+
+
 def test_a_newly_imported_module_is_included(repo):
     root, _ = repo
     _commit(root, "use it", {
@@ -400,7 +433,8 @@ def test_behind_reopens_the_newest_closed_issue(monkeypatch):
 def test_current_comments_and_closes_only_open_issues(monkeypatch):
     github = _github(monkeypatch, issues=[_issue(5), _issue(9, state="closed")])
     assert drift.sync_issue(CURRENT) == "closed"
-    comment, close = github.writes
+    # Closing first means a failed close cannot repeat the comment every day.
+    close, comment = github.writes
     assert comment[:2] == ("POST", f"{BASE}/issues/5/comments")
     assert "template drift is not checked" in comment[2]["body"]
     assert close == (
@@ -484,7 +518,7 @@ def test_main_only_writes_with_update_issue(monkeypatch, repo):
     assert drift.main(["--repo-root", str(root)]) == 0
     assert github.writes == []
     assert drift.main(["--repo-root", str(root), "--update-issue"]) == 0
-    assert [write[0] for write in github.writes] == ["POST", "PATCH"]
+    assert [write[0] for write in github.writes] == ["PATCH", "POST"]
 
 
 def test_workflow_is_main_only_with_minimal_permissions():

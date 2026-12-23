@@ -90,7 +90,8 @@ the desktop.
 
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
-digest only from a successful `cloud-publish.yml` run for current `main`,
+digest only from the log of a successful `cloud-publish.yml` run for current
+`main` (if that log has expired, it says how to publish `main` again),
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
@@ -134,8 +135,12 @@ python scripts/check_cloud_image_drift.py infra/azure/main.local.bicepparam \
   --deployment-commit "$DEPLOYMENT_COMMIT"
 ```
 
-The checker resolves the full digest through successful `main` publishing runs
-and reports the published commit, current `main` commit, run ID, and how many
+The checker follows the digest in GHCR (anonymously) to the build provenance
+attached to the image, which names the publishing run and commit. It then
+confirms with GitHub that this exact run attempt was a successful
+`cloud-publish.yml` run on `main` for the same commit. It does not read run
+logs, which expire after 90 days, so a pin keeps resolving for as long as
+GitHub keeps the run's record. Provenance is not a signature check. It reports the published commit, current `main` commit, run ID, and how many
 commits `main` is ahead or behind. A nonzero `main ahead` count means the
 deployment would still succeed but would deliberately run an older image;
 review and choose the image deliberately. The command returns success when the
@@ -164,7 +169,8 @@ application/vnd.oci.image.index.v1+json
 That is expected, and the `unknown/unknown` entry is the attestation rather
 than a broken platform — a runtime selects `linux/amd64` and ignores it. Pin
 the **index** digest (the one the run Summary prints), which is what cosign
-signed and what the verify command above checks.
+signed and what the verify command above checks. The drift check depends on that
+attestation, so an image published without provenance does not resolve.
 
 Confirm the digest actually pulls on Container Apps before completing a
 deployment with it. If a pull path ever rejects the attestation-bearing index,
