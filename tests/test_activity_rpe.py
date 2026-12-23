@@ -836,7 +836,8 @@ def test_activity_rpe_reports_unlinked_ride_runs_no_ftp_feedback(client):
     body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 7}).json()
     assert body == {
         "id": aid, "rpe": 7, "rated": "activity", "tunes_ftp": False,
-        "ftp_feedback_applied": False, "ftp_before": 200.0,
+        "ftp_feedback_applied": False, "ftp_evidence_banked": False,
+        "ftp_before": 200.0,
         "ftp_after": 200.0, "ftp_changed": False, "ftp_suggestion": None,
     }
 
@@ -874,6 +875,8 @@ def test_activity_rpe_reports_feedback_banked_without_enough_evidence(
 
     assert body["tunes_ftp"] is True
     assert body["ftp_feedback_applied"] is False
+    # Felt easy on a threshold session: real evidence, waiting for a peer.
+    assert body["ftp_evidence_banked"] is True
     assert body["ftp_changed"] is False
     assert body["ftp_after"] == 200.0
     assert body["ftp_suggestion"] is None
@@ -897,3 +900,34 @@ def test_activity_rpe_reports_suggestion_filed_for_manual_ftp(
     assert body["ftp_suggestion"]["current_ftp"] == 200.0
     assert body["ftp_suggestion"]["suggested_ftp"] == 210.0
     assert body["ftp_suggestion"]["id"] == db.pending_ftp_suggestion(uid)["id"]
+
+
+def _one_plan_ride(uid, workout_type):
+    plan_id = db.create_plan(uid, "Base", "2026-06-01", 4)
+    aid = _insert(uid, seconds=3600, start="2026-06-10T10:00:00")
+    wid = db.add_plan_workout(
+        plan_id, uid, "2026-06-10", "Workout", workout_type, 3600, 50.0, "<>",
+    )
+    assert db.mark_plan_workout_completed(uid, wid, aid, "2026-06-10", .95, 230.0)
+    return aid
+
+
+@pytest.mark.parametrize("workout_type, rpe", [
+    ("endurance", 3),   # never FTP evidence, however it felt
+    ("threshold", 8),   # neutral for a full threshold dose: moves nothing
+])
+def test_activity_rpe_does_not_call_ineligible_ratings_banked(
+    client, monkeypatch, workout_type, rpe,
+):
+    uid = _register(client)
+    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
+    aid = _one_plan_ride(uid, workout_type)
+
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": rpe}).json()
+
+    assert body["tunes_ftp"] is True
+    assert body["ftp_feedback_applied"] is False
+    assert body["ftp_evidence_banked"] is False
+    assert body["ftp_changed"] is False

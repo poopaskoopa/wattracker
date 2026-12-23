@@ -1211,8 +1211,9 @@ _RIDE_DONE_INIT = """
             const reply = window.__rpeReplies.shift() || {status: 200, body: {}};
             return new Promise((resolve) => {
                 window.__releaseRpe = () => resolve(new Response(
-                    JSON.stringify(reply.body),
-                    {status: reply.status, headers: {'Content-Type': 'application/json'}}));
+                    typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body),
+                    {status: reply.status, headers: {
+                        'Content-Type': reply.contentType || 'application/json'}}));
             });
         }
         return nativeFetch(input, init);
@@ -1410,6 +1411,100 @@ def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
     assert "ramp test" in status
     assert "yourself" not in status
     _assert_clean(console_errors, "/ride suggestion copy")
+
+
+def test_ride_finish_login_page_reply_is_not_reported_as_saved(
+    page, live_server, console_errors
+):
+    """An expired session is redirected to the login page: a 200 of HTML.
+    That is not a saved rating, and must offer Retry rather than claim one."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("""() => window.__rpeReplies.push({status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!DOCTYPE html><title>Sign in</title>'})""")
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "saved" not in status
+    assert "undefined" not in status
+    _assert_clean(console_errors, "/ride rpe login reply")
+
+
+def test_ride_finish_reply_for_another_value_is_not_reported_as_saved(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})",
+                  dict(_FTP_MOVED, rpe=3))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    assert "saved" not in page.locator("#rideDoneStatus").inner_text()
+    _assert_clean(console_errors, "/ride rpe mismatched reply")
+
+
+def test_ride_finish_late_failure_from_a_previous_ride_cannot_retry_it(
+    page, live_server, console_errors
+):
+    """Rider rates, closes the dialog and starts another ride while that
+    request is still out. Its late failure must not put a Retry for the old
+    activity into the new ride's dialog."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate(
+        "() => window.__rpeReplies.push({status: 500, body: {error: 'boom'}})")
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.click("#rideDoneCloseBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+
+    # The first ride's socket closed as rides do; hand the page that close
+    # (the wrapper holds it back) so Simulate opens a fresh ride.
+    page.evaluate("() => { const s = window.__rideSocket;"
+                  " window.__firstSocket = s; if (s.onclose) s.onclose({}); }")
+    page.wait_for_selector("#simBtn:not([disabled])")
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rideSocket !== window.__firstSocket")
+    _deliver(page, dict(_FINISHED_FRAME, activity_id=43, name="Second ride"))
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.evaluate("window.__releaseRpe()")  # the first ride's failure lands
+    page.wait_for_timeout(1000)
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert "boom" not in page.locator("#rideDoneStatus").inner_text()
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="1"]').is_enabled()
+    assert page.evaluate("window.__rpeRequests.length") == 1
+    _assert_clean(console_errors, "/ride stale retry")
+
+
+@pytest.mark.parametrize("banked", [False, True])
+def test_ride_finish_says_banked_only_for_eligible_evidence(
+    page, live_server, console_errors, banked
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, ftp_feedback_applied=False, ftp_after=200.0,
+        ftp_changed=False, ftp_evidence_banked=banked))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert ("counts toward FTP" in status) is banked
+    assert "banked" not in status
+    assert "unchanged" in status
+    _assert_clean(console_errors, "/ride banked copy")
 
 
 def test_simulated_ride_finish_says_complete_without_asking_for_rpe(

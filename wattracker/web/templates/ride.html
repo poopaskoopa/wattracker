@@ -2588,6 +2588,12 @@
         presentedRide = null;
         rampShown = false;
         rideRated = false;
+        // A new ride: any rating still in flight belongs to the previous
+        // one, and its answer must not touch this ride's dialog.
+        rideRpeRequest++;
+        var retry = document.getElementById("rideDoneRetryBtn");
+        if (retry) { retry.hidden = true; retry.onclick = null; }
+        if (rideDoneDialog) setRpeBusy(false);
     }
     function collectRideFinish(st) {
         if (finishPresented) {
@@ -2738,7 +2744,32 @@
         if (data.ftp_feedback_applied) {
             return msg + " FTP recalculated: no change needed.";
         }
-        return msg + " FTP recalculated: this rating is banked until enough hard workouts agree.";
+        if (data.ftp_evidence_banked) {
+            return msg + " FTP unchanged for now: this rating counts toward FTP"
+                + " once enough hard workouts agree.";
+        }
+        return msg + " FTP recalculated: unchanged.";
+    }
+    // Only a JSON answer about this very rating counts as saved. A session
+    // that expired is redirected to the login page, which arrives as a 200
+    // HTML page and once read as "RPE undefined/10 saved".
+    async function readRideRpeReply(resp, activityId, value) {
+        if (resp.type === "opaqueredirect" || resp.redirected
+                || (resp.status >= 300 && resp.status < 400)) {
+            return {failure: "Your session has expired. Sign in again in another tab, then retry."};
+        }
+        var type = resp.headers.get("Content-Type") || "";
+        var data = type.indexOf("application/json") !== -1
+            ? await resp.json().catch(function () { return null; }) : null;
+        if (!resp.ok) {
+            return {failure: (data && data.error)
+                || ("Could not save the rating (" + resp.status + ").")};
+        }
+        if (!data || data.rpe !== value || data.id !== activityId
+                || typeof data.rated !== "string") {
+            return {failure: "The server's answer did not confirm the rating."};
+        }
+        return {data: data};
     }
     var rideRpeRequest = 0;
     async function submitRideRpe(activityId, value) {
@@ -2759,21 +2790,29 @@
             var resp = await fetch("/api/activity/" + encodeURIComponent(activityId) + "/rpe", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({rpe: value})
+                body: JSON.stringify({rpe: value}),
+                redirect: "manual"
             });
-            data = await resp.json().catch(function () { return {}; });
-            if (!resp.ok) failure = data.error || ("Could not save the rating (" + resp.status + ").");
+            var reply = await readRideRpeReply(resp, activityId, value);
+            failure = reply.failure || null;
+            data = reply.data || null;
         } catch (error) {
             failure = "Could not reach the server to save the rating.";
         }
         await minVisible;
+        // Superseded by a later pick, or by a new ride (resetRideFinish).
         if (request !== rideRpeRequest) return;
         setRpeBusy(false);
         if (failure) {
             paintRpe(null);
             setLive(status, failure, "failure");
             retry.hidden = false;
-            retry.onclick = function () { submitRideRpe(activityId, value); };
+            retry.onclick = function () {
+                // Only ever retries this rating, and only while it is still
+                // the latest one: a new ride invalidates it.
+                if (request !== rideRpeRequest) return;
+                submitRideRpe(activityId, value);
+            };
             retry.focus();
             playCue("failure");
             return;
