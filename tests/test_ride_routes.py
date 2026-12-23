@@ -816,6 +816,32 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
     assert linked["completed_activity_id"] == frames[-1]["activity_id"]
 
 
+def test_ride_ws_finished_frame_can_be_rated_right_away(client):
+    # The post-ride prompt posts the finished frame's activity_id straight to
+    # the activity RPE route; the response carries the recalculation report.
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
+        frames = _drain_until_close(ws)
+    final = frames[-1]
+    assert final["status"] == "finished"
+    assert final["started"] is True
+    # The page reads this to skip the RPE prompt for a simulation.
+    assert final["simulated"] is True
+    assert final["activity_id"] is not None
+
+    response = client.post(
+        f"/api/activity/{final['activity_id']}/rpe", json={"rpe": 5}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == final["activity_id"]
+    assert body["rpe"] == 5
+    assert {"tunes_ftp", "ftp_feedback_applied", "ftp_changed",
+            "ftp_before", "ftp_after", "ftp_suggestion"} <= set(body)
+    assert db.get_activity(uid, final["activity_id"])["rpe"] == 5
+
+
 def test_ride_ws_unauthenticated_closes(client):
     # No login -> WS should report an auth error and close, not crash.
     with client.websocket_connect("/ride/ws?sim=1") as ws:

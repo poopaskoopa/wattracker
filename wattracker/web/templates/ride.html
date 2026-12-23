@@ -256,6 +256,45 @@
     </div>
 </dialog>
 
+<!-- Shown once per finished ride, after any ramp-test result. Picking an RPE
+     saves it at once through /api/activity/{id}/rpe, which also runs the FTP
+     feedback the rating triggers; the dialog stays up to say what that did.
+     The X, Esc and "Skip for now" all leave without rating - the activity
+     page can still rate the ride later. -->
+<dialog id="rideDoneDialog" class="ride-confirm ride-done"
+        aria-labelledby="rideDoneTitle" aria-describedby="rideDoneSummary">
+    <button type="button" id="rideDoneCloseBtn" class="ride-done-close"
+            aria-label="Close without rating">&times;</button>
+    <div class="ride-done-head">
+        <span class="ride-done-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28"><path d="M5 12.5l4.5 4.5L19 7.5"
+                fill="none" stroke="currentColor" stroke-width="2.6"
+                stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <div>
+            <h3 id="rideDoneTitle">Ride complete</h3>
+            <p id="rideDoneSummary" class="ride-done-summary"></p>
+        </div>
+    </div>
+    <div id="rideDoneRate" class="ride-done-rate" hidden>
+        <p class="ride-done-ask"><strong>How hard did that feel?</strong>
+            Pick your RPE: 1 is very easy, 10 is all-out.</p>
+        <div id="rideDoneRpeButtons" class="rpe-buttons ride-done-rpe" role="group"
+             aria-label="Rate of perceived exertion, 1 to 10"></div>
+        <p id="rideDoneRateHint" class="hint"></p>
+    </div>
+    <div id="rideDoneWorking" class="ride-done-working" hidden>
+        <span class="ride-done-pulse" aria-hidden="true"><span class="spinner"></span></span>
+        <span>Saving your rating and recalculating FTP&hellip;</span>
+    </div>
+    <p id="rideDoneStatus" class="ride-done-status" role="status" aria-live="polite"></p>
+    <div class="toolbar ride-confirm-actions">
+        <a id="rideDoneActivityLink" class="button button-secondary ride-done-link" hidden>View activity</a>
+        <button type="button" id="rideDoneRetryBtn" hidden>Retry</button>
+        <button type="button" id="rideDoneSkipBtn" class="button-secondary">Skip for now</button>
+    </div>
+</dialog>
+
 <script src="{{ static_url('workout_graph.js') }}"></script>
 <script>
 (function () {
@@ -269,6 +308,13 @@
     var endRideDialog = document.getElementById("endRideDialog");
     var rampTestDialog = document.getElementById("rampTestDialog");
     var rampTestActivityId = null;
+    var rideDoneDialog = document.getElementById("rideDoneDialog");
+    // The ride loop can send "finished" twice: once from the tick that ended
+    // the ride and once as the closing frame, which alone carries a ramp-test
+    // result. Collect frames briefly and present the end of the ride once.
+    var FINISH_SETTLE_MS = 500;
+    var finishFrame = null, finishTimer = null, finishPresented = false;
+    var pendingRideDone = null;
     var bleAvailable = !document.getElementById("scanBtn").disabled;
     var cacheKey = {{ ble_cache_key|tojson }};
     var cache = readCache();
@@ -1511,7 +1557,7 @@
         appendCharts(st);
         if (st.status === "finished") {
             setRideState("idle");
-            if (st.ramp_test) showRampTestResult(st.ramp_test);
+            collectRideFinish(st);
         }
         else if (["starting", "running", "paused", "cooldown"].indexOf(st.status) !== -1) setRideState("running");
     }
@@ -1609,6 +1655,7 @@
             if (cadence && cadence.value) q.push("cadence=" + encodeURIComponent(cadence.value));
         }
         var socket = new WebSocket(proto + "//" + location.host + "/ride/ws" + (q.length ? "?" + q.join("&") : ""));
+        resetRideFinish();
         var preserveDisconnectMessage = false;
         ws = socket;
         document.getElementById("rStatus").textContent = "connecting";
@@ -2522,7 +2569,206 @@
                 // close() only exists where showModal() did.
                 if (typeof rampTestDialog.close === "function") rampTestDialog.close();
                 else rampTestDialog.removeAttribute("open");
+                showPendingRideDone();
             });
+        // Accept and Esc close it too; the ride-complete prompt follows.
+        rampTestDialog.addEventListener("close", showPendingRideDone);
+    }
+
+    // ------------------------------------------------ end of ride + RPE
+    function resetRideFinish() {
+        if (finishTimer !== null) window.clearTimeout(finishTimer);
+        finishTimer = null;
+        finishFrame = null;
+        finishPresented = false;
+        pendingRideDone = null;
+    }
+    function collectRideFinish(st) {
+        if (finishPresented) return;
+        var rampTest = (finishFrame && finishFrame.ramp_test) || null;
+        finishFrame = Object.assign({}, st);
+        if (!finishFrame.ramp_test && rampTest) finishFrame.ramp_test = rampTest;
+        if (finishTimer !== null) window.clearTimeout(finishTimer);
+        finishTimer = window.setTimeout(presentRideFinish, FINISH_SETTLE_MS);
+    }
+    function presentRideFinish() {
+        finishTimer = null;
+        if (finishPresented || !finishFrame) return;
+        finishPresented = true;
+        var st = finishFrame;
+        // Ended before the first pedal stroke: nothing was ridden, so there
+        // is no ride to call complete.
+        pendingRideDone = st.started === false ? null : st;
+        if (st.ramp_test) showRampTestResult(st.ramp_test);
+        else showPendingRideDone();
+    }
+    function openDialog(dialog) {
+        if (typeof dialog.showModal === "function") {
+            if (!dialog.open) dialog.showModal();
+        } else {
+            dialog.setAttribute("open", "");
+        }
+    }
+    function closeDialog(dialog) {
+        if (typeof dialog.close === "function") {
+            if (dialog.open) dialog.close();
+        } else {
+            dialog.removeAttribute("open");
+        }
+    }
+    function showPendingRideDone() {
+        var st = pendingRideDone;
+        if (!st || !rideDoneDialog) return;
+        pendingRideDone = null;
+        exitChartFullscreen();
+        var parts = [];
+        if (st.name) parts.push(st.name);
+        parts.push(fmt(st.elapsed) + " ridden");
+        document.getElementById("rideDoneSummary").textContent =
+            parts.join(" \u00b7 ") + (st.activity_id != null ? " \u00b7 saved" : "");
+        var rate = document.getElementById("rideDoneRate");
+        var link = document.getElementById("rideDoneActivityLink");
+        var status = document.getElementById("rideDoneStatus");
+        document.getElementById("rideDoneWorking").hidden = true;
+        document.getElementById("rideDoneRetryBtn").hidden = true;
+        document.getElementById("rideDoneSkipBtn").textContent = "Skip for now";
+        setLive(status, "", null);
+        if (st.activity_id != null) {
+            link.href = "/activity/" + encodeURIComponent(st.activity_id);
+            link.hidden = false;
+        } else {
+            link.hidden = true;
+        }
+        if (st.simulated) {
+            rate.hidden = true;
+            setLive(status, "Simulated rides are not rated, so FTP is left alone.", null);
+            document.getElementById("rideDoneSkipBtn").textContent = "Done";
+        } else if (st.activity_id == null) {
+            rate.hidden = true;
+            setLive(status, "This ride was not saved here, so there is nothing to rate yet."
+                + " Rate it from its activity page once it appears.", null);
+            document.getElementById("rideDoneSkipBtn").textContent = "Done";
+        } else {
+            rate.hidden = false;
+            buildRpeButtons(st.activity_id);
+            document.getElementById("rideDoneRateHint").textContent = st.workout_id != null
+                ? "A rating on a verified planned workout tunes your FTP."
+                : "Saved with the ride as a subjective effort rating.";
+        }
+        openDialog(rideDoneDialog);
+        var focus = rate.hidden
+            ? document.getElementById("rideDoneSkipBtn")
+            : document.querySelector("#rideDoneRpeButtons .rpe-btn");
+        if (focus) focus.focus();
+    }
+    function buildRpeButtons(activityId) {
+        var wrap = document.getElementById("rideDoneRpeButtons");
+        wrap.replaceChildren();
+        for (var i = 1; i <= 10; i++) {
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "rpe-btn";
+            btn.dataset.rpe = String(i);
+            btn.textContent = String(i);
+            btn.setAttribute("aria-pressed", "false");
+            btn.addEventListener("click", (function (v) {
+                return function () { submitRideRpe(activityId, v); };
+            })(i));
+            wrap.appendChild(btn);
+        }
+    }
+    function paintRpe(value) {
+        var buttons = document.querySelectorAll("#rideDoneRpeButtons .rpe-btn");
+        Array.prototype.forEach.call(buttons, function (b) {
+            var on = String(value) === b.dataset.rpe;
+            b.classList.toggle("rpe-on", on);
+            b.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+    }
+    function setRpeBusy(busy) {
+        var buttons = document.querySelectorAll("#rideDoneRpeButtons .rpe-btn");
+        Array.prototype.forEach.call(buttons, function (b) { b.disabled = busy; });
+        document.getElementById("rideDoneWorking").hidden = !busy;
+        rideDoneDialog.classList.toggle("is-working", busy);
+        rideDoneDialog.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+    function rideRpeOutcome(data) {
+        var msg = "RPE " + data.rpe + "/10 saved.";
+        if (!data.tunes_ftp) {
+            return msg + " This ride is not matched to a planned workout, so FTP is unchanged.";
+        }
+        if (data.ftp_changed && data.ftp_after != null) {
+            var before = data.ftp_before != null ? Math.round(data.ftp_before) + " W \u2192 " : "";
+            return msg + " FTP updated: " + before + Math.round(data.ftp_after) + " W.";
+        }
+        if (data.ftp_suggestion) {
+            return msg + " FTP feedback suggests " + Math.round(data.ftp_suggestion.suggested_ftp)
+                + " W (you set your FTP yourself, so review it on the FTP page).";
+        }
+        if (data.ftp_feedback_applied) {
+            return msg + " FTP recalculated: no change needed.";
+        }
+        return msg + " FTP recalculated: this rating is banked until enough hard workouts agree.";
+    }
+    var rideRpeRequest = 0;
+    async function submitRideRpe(activityId, value) {
+        var status = document.getElementById("rideDoneStatus");
+        var retry = document.getElementById("rideDoneRetryBtn");
+        var request = ++rideRpeRequest;
+        retry.hidden = true;
+        retry.onclick = null;
+        paintRpe(value);
+        setLive(status, "", null);
+        setRpeBusy(true);
+        // Keep the working state up long enough to be read: the server
+        // usually answers within a frame or two.
+        var minVisible = new Promise(function (resolve) { window.setTimeout(resolve, 700); });
+        var failure = null, data = null;
+        try {
+            var resp = await fetch("/api/activity/" + encodeURIComponent(activityId) + "/rpe", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({rpe: value})
+            });
+            data = await resp.json().catch(function () { return {}; });
+            if (!resp.ok) failure = data.error || ("Could not save the rating (" + resp.status + ").");
+        } catch (error) {
+            failure = "Could not reach the server to save the rating.";
+        }
+        await minVisible;
+        if (request !== rideRpeRequest) return;
+        setRpeBusy(false);
+        if (failure) {
+            paintRpe(null);
+            setLive(status, failure, "failure");
+            retry.hidden = false;
+            retry.onclick = function () { submitRideRpe(activityId, value); };
+            retry.focus();
+            playCue("failure");
+            return;
+        }
+        paintRpe(data.rpe);
+        setLive(status, rideRpeOutcome(data), "success");
+        document.getElementById("rideDoneSkipBtn").textContent = "Done";
+        playCue("success");
+    }
+    if (rideDoneDialog) {
+        document.getElementById("rideDoneCloseBtn").addEventListener("click", function () {
+            closeDialog(rideDoneDialog);
+        });
+        document.getElementById("rideDoneSkipBtn").addEventListener("click", function () {
+            closeDialog(rideDoneDialog);
+        });
+        // Clicking the backdrop is a third way out, like the X.
+        // The dialog's own padding also targets the dialog, so test the point.
+        rideDoneDialog.addEventListener("click", function (event) {
+            if (event.target !== rideDoneDialog) return;
+            var r = rideDoneDialog.getBoundingClientRect();
+            if (event.clientX < r.left || event.clientX > r.right
+                    || event.clientY < r.top || event.clientY > r.bottom) {
+                closeDialog(rideDoneDialog);
+            }
+        });
     }
     document.getElementById("stopBtn").addEventListener("click", requestEndRide);
     document.getElementById("endWorkoutBtn").addEventListener("click", requestEndRide);

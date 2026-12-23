@@ -1165,6 +1165,188 @@ def test_ride_ramp_test_accept_dismisses_the_result_dialog(
     _assert_clean(console_errors, "/ride ramp test accept")
 
 
+# The post-ride prompt. The socket is wrapped as in the ramp test so a real
+# ride's finished frame (not a simulation's) can be delivered; the RPE route is
+# answered from a queue so the working state, the outcome and a failure can
+# each be observed.
+_RIDE_DONE_INIT = """
+(() => {
+    const NativeWebSocket = window.WebSocket;
+    function Tracked(url, protocols) {
+        const socket = protocols === undefined
+            ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+        let handler = null;
+        Object.defineProperty(socket, 'onmessage', {
+            configurable: true,
+            get() { return handler; },
+            set(fn) { handler = fn; },
+        });
+        socket.__deliver = (frame) => {
+            if (handler) handler({data: JSON.stringify(frame)});
+        };
+        window.__rideSocket = socket;
+        return socket;
+    }
+    Tracked.prototype = NativeWebSocket.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (key) => { Tracked[key] = NativeWebSocket[key]; });
+    window.WebSocket = Tracked;
+
+    const nativeFetch = window.fetch;
+    window.__rpeRequests = [];
+    window.__rpeReplies = [];
+    window.__releaseRpe = null;
+    window.fetch = (input, init) => {
+        if (typeof input === 'string' && /^\\/api\\/activity\\/\\d+\\/rpe$/.test(input)) {
+            window.__rpeRequests.push({url: input, body: JSON.parse(init.body)});
+            const reply = window.__rpeReplies.shift() || {status: 200, body: {}};
+            return new Promise((resolve) => {
+                window.__releaseRpe = () => resolve(new Response(
+                    JSON.stringify(reply.body),
+                    {status: reply.status, headers: {'Content-Type': 'application/json'}}));
+            });
+        }
+        return nativeFetch(input, init);
+    };
+})();
+"""
+
+_FINISHED_FRAME = {
+    "status": "finished", "elapsed": 2712, "power": 0, "target_watts": 0,
+    "cadence": None, "hr": None, "progress": 1, "segment_index": 0,
+    "segment_count": 1, "name": "Threshold 3x10", "activity_id": 42,
+    "workout_id": 7, "started": True,
+}
+
+_FTP_MOVED = {
+    "id": 42, "rpe": 6, "rated": "plan", "tunes_ftp": True,
+    "ftp_feedback_applied": True, "ftp_before": 200.0, "ftp_after": 210.0,
+    "ftp_changed": True, "ftp_suggestion": None,
+}
+
+
+def _open_ride_for_finish(page, live_server):
+    page.add_init_script(_RIDE_DONE_INIT)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rideSocket && window.__rideSocket.__deliver")
+
+
+def _deliver(page, frame):
+    page.evaluate("(f) => window.__rideSocket.__deliver(f)", frame)
+
+
+def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
+    page, live_server, console_errors
+):
+    """A finished ride opens "Ride complete"; an RPE saves and recalculates."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", _FTP_MOVED)
+    # The loop's own finished frame, then the closing one: one prompt.
+    _deliver(page, _FINISHED_FRAME)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneTitle").inner_text() == "Ride complete"
+    assert "Threshold 3x10" in page.locator("#rideDoneSummary").inner_text()
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    assert page.locator("#rideDoneCloseBtn").is_visible()
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert page.locator("#rideDoneWorking").is_hidden()
+
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    # Held in flight: the working state with its animation is on screen.
+    page.wait_for_selector("#rideDoneWorking:not([hidden])")
+    assert "recalculating" in page.locator("#rideDoneWorking").inner_text().lower()
+    assert page.evaluate(
+        "getComputedStyle(document.querySelector('.ride-done-pulse .spinner'))"
+        ".animationName") == "ride-spin"
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="1"]').is_disabled()
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneWorking[hidden]", state="attached")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "RPE 6/10 saved." in status
+    assert "200 W \u2192 210 W" in status
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]').get_attribute(
+        "aria-pressed") == "true"
+    assert page.evaluate("window.__rpeRequests") == [
+        {"url": "/api/activity/42/rpe", "body": {"rpe": 6}}]
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
+    page.click("#rideDoneSkipBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _assert_clean(console_errors, "/ride finish rpe")
+
+
+def test_ride_finish_prompt_closes_from_the_corner_x_without_rating(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click("#rideDoneCloseBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _deliver(page, _FINISHED_FRAME)  # a late duplicate must not reopen it
+    page.wait_for_timeout(800)
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    assert page.evaluate("window.__rpeRequests") == []
+    _assert_clean(console_errors, "/ride finish close")
+
+
+def test_ride_finish_rpe_failure_offers_a_retry(page, live_server, console_errors):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate(
+        "(r) => { window.__rpeReplies.push({status: 500, body: {error: 'boom'}});"
+        " window.__rpeReplies.push({status: 200, body: r}); }", _FTP_MOVED)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    assert page.locator("#rideDoneStatus").inner_text() == "boom"
+    page.click("#rideDoneRetryBtn")
+    page.wait_for_function("() => window.__rpeRequests.length === 2")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert [r["body"] for r in page.evaluate("window.__rpeRequests")] == [
+        {"rpe": 6}, {"rpe": 6}]
+    _assert_clean(console_errors, "/ride finish retry")
+
+
+def test_ride_finish_prompt_follows_the_ramp_test_result(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    frame = dict(_FINISHED_FRAME, ramp_test={
+        "offer": True, "ftp": 211.5, "activity_id": 42, "completed_ramp": True,
+        "disagreement": False, "message": "Ramp test complete."})
+    _deliver(page, _FINISHED_FRAME)
+    _deliver(page, frame)  # only the closing frame carries the result
+    page.wait_for_selector("#rampTestDialog[open]")
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    _assert_clean(console_errors, "/ride ramp then rpe")
+
+
+def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
+    page, live_server, console_errors
+):
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_selector("#rideDoneDialog[open]", timeout=20_000)
+    assert page.locator("#rideDoneRate").is_hidden()
+    assert "Simulated" in page.locator("#rideDoneStatus").inner_text()
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _assert_clean(console_errors, "/ride sim finish")
+
+
 # The ride socket is the only way a "connected" frame reaches the page, and a
 # simulated ride never produces one. This wraps the real WebSocket so the real
 # ride handler receives a real "connected" frame -- carrying the real workout

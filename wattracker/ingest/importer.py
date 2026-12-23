@@ -1348,6 +1348,63 @@ def set_ride_rpe(
     return updated
 
 
+def _training_ftp_watts(user_id: int, path: Optional[str] = None) -> Optional[float]:
+    """The FTP that FTP feedback judges against: manual setting, else history."""
+    settings = db.get_user_settings(user_id, path=path)
+    if settings.get("ftp") and float(settings["ftp"]) > 0:
+        return round(float(settings["ftp"]), 1)
+    latest = db.latest_ftp(user_id, path=path)
+    if latest and latest.get("ftp_watts"):
+        return round(float(latest["ftp_watts"]), 1)
+    return None
+
+
+def rate_ride(
+    user_id: int, activity_id: int, rpe: int, *, path: Optional[str] = None,
+) -> dict:
+    """Rate a ride via ``set_ride_rpe`` and report what the rating recalculated.
+
+    The recalculation itself is ``set_ride_rpe``'s (synchronous FTP feedback for
+    a verified workout); this only reads the training FTP and the pending FTP
+    suggestion either side of it, so the caller can tell the rider whether the
+    rating moved their FTP, filed a suggestion, or was banked as evidence.
+    """
+    ftp_before = _training_ftp_watts(user_id, path)
+    suggestion_before = db.pending_ftp_suggestion(user_id, path=path)
+    target = set_ride_rpe(user_id, activity_id, rpe, path=path)
+    outcome = {
+        "id": activity_id,
+        "rpe": target.current,
+        "rated": target.kind,
+        "tunes_ftp": target.tunes_ftp,
+        "ftp_feedback_applied": False,
+        "ftp_before": ftp_before,
+        "ftp_after": ftp_before,
+        "ftp_changed": False,
+        "ftp_suggestion": None,
+    }
+    if not target.tunes_ftp:
+        return outcome
+    if target.kind == "plan":
+        workout = db.get_plan_workout(user_id, target.record_id, path=path)
+    else:
+        workout = db.get_standalone_workout(user_id, target.record_id, path=path)
+    ftp_after = _training_ftp_watts(user_id, path)
+    suggestion = db.pending_ftp_suggestion(user_id, path=path)
+    outcome["ftp_feedback_applied"] = bool(workout and workout.get("feedback_applied"))
+    outcome["ftp_after"] = ftp_after
+    outcome["ftp_changed"] = ftp_after != ftp_before
+    if suggestion and (
+        suggestion_before is None or suggestion["id"] != suggestion_before["id"]
+    ):
+        outcome["ftp_suggestion"] = {
+            "id": suggestion["id"],
+            "current_ftp": round(float(suggestion["current_ftp"]), 1),
+            "suggested_ftp": round(float(suggestion["suggested_ftp"]), 1),
+        }
+    return outcome
+
+
 def _clear_cloud_rpe_feedback_pending(
     user_id: int, edit_id: str, *, path: Optional[str] = None,
 ) -> None:

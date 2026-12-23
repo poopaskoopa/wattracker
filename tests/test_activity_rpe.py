@@ -158,7 +158,7 @@ def test_activity_rpe_stores_and_reflects(client):
     aid = _insert(uid)
     r = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 7})
     assert r.status_code == 200
-    assert r.json() == {"id": aid, "rpe": 7}
+    assert {k: r.json()[k] for k in ("id", "rpe")} == {"id": aid, "rpe": 7}
     assert db.get_activity(uid, aid)["rpe"] == 7
     # Detail API surfaces the subjective rating for an unlinked ride.
     d = client.get(f"/api/activity/{aid}").json()
@@ -718,7 +718,10 @@ def test_shared_rpe_target_matches_snapshot_and_setter(client, monkeypatch, kind
     monkeypatch.setattr(importer, "save_workout_rpe", save)
     response = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6})
     assert response.status_code == 200
-    assert response.json() == {"id": aid, "rpe": 6}
+    body = response.json()
+    assert {"id": body["id"], "rpe": body["rpe"]} == {"id": aid, "rpe": 6}
+    assert body["rated"] == expected_kind
+    assert body["tunes_ftp"] is target.tunes_ftp
     assert importer.resolve_rpe_target(uid, aid).current == 6
     if target.tunes_ftp:
         assert calls == [(uid, expected_kind, wid, 6)]
@@ -800,3 +803,97 @@ def test_connection_verification_uses_timezone_and_corrected_power(client):
         )
     assert not importer.plan_workout_completion_verified(uid, workout)
     assert importer.resolve_rpe_target(uid, aid).kind == "activity"
+
+
+# ------------------------------------- post-ride prompt: recalculation report
+
+def _two_hard_plan_rides(uid, peer_rpe=6):
+    """Two verified threshold completions, the peer already rated."""
+    plan_id = db.create_plan(uid, "Base", "2026-06-01", 4)
+    target_activity = _insert(uid, seconds=3600, start="2026-06-10T10:00:00")
+    peer_activity = _insert(uid, seconds=3600, start="2026-06-11T10:00:00")
+    target_id = db.add_plan_workout(
+        plan_id, uid, "2026-06-10", "Threshold", "threshold", 3600, 50.0, "<>",
+    )
+    peer_id = db.add_plan_workout(
+        plan_id, uid, "2026-06-11", "Threshold", "threshold", 3600, 50.0, "<>",
+    )
+    assert db.mark_plan_workout_completed(
+        uid, target_id, target_activity, "2026-06-10", .95, 230.0,
+    )
+    assert db.mark_plan_workout_completed(
+        uid, peer_id, peer_activity, "2026-06-11", .95, 230.0,
+    )
+    if peer_rpe is not None:
+        assert db.set_plan_workout_rpe(uid, peer_id, peer_rpe)
+    return target_activity, target_id
+
+
+def test_activity_rpe_reports_unlinked_ride_runs_no_ftp_feedback(client):
+    uid = _register(client)
+    db.add_ftp_entry(uid, "2026-06-01", 200, "estimated")
+    aid = _insert(uid)
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 7}).json()
+    assert body == {
+        "id": aid, "rpe": 7, "rated": "activity", "tunes_ftp": False,
+        "ftp_feedback_applied": False, "ftp_before": 200.0,
+        "ftp_after": 200.0, "ftp_changed": False, "ftp_suggestion": None,
+    }
+
+
+def test_activity_rpe_reports_ftp_feedback_that_moved_ftp(client, monkeypatch):
+    uid = _register(client)
+    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
+    aid, wid = _two_hard_plan_rides(uid)
+
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6}).json()
+
+    assert body["rated"] == "plan"
+    assert body["tunes_ftp"] is True
+    assert body["ftp_feedback_applied"] is True
+    assert body["ftp_before"] == 200.0
+    assert body["ftp_after"] == 210.0
+    assert body["ftp_changed"] is True
+    assert body["ftp_suggestion"] is None
+    assert db.latest_ftp(uid)["ftp_watts"] == 210.0
+    assert db.get_plan_workout(uid, wid)["feedback_applied"]
+
+
+def test_activity_rpe_reports_feedback_banked_without_enough_evidence(
+    client, monkeypatch,
+):
+    uid = _register(client)
+    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
+    aid, wid = _two_hard_plan_rides(uid, peer_rpe=None)
+
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6}).json()
+
+    assert body["tunes_ftp"] is True
+    assert body["ftp_feedback_applied"] is False
+    assert body["ftp_changed"] is False
+    assert body["ftp_after"] == 200.0
+    assert body["ftp_suggestion"] is None
+
+
+def test_activity_rpe_reports_suggestion_filed_for_manual_ftp(
+    client, monkeypatch,
+):
+    uid = _register(client)
+    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
+    db.save_user_settings(uid, {"ftp": 200})
+    aid, _ = _two_hard_plan_rides(uid)
+
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6}).json()
+
+    assert body["ftp_feedback_applied"] is True
+    assert body["ftp_changed"] is False
+    assert body["ftp_before"] == body["ftp_after"] == 200.0
+    assert body["ftp_suggestion"]["current_ftp"] == 200.0
+    assert body["ftp_suggestion"]["suggested_ftp"] == 210.0
+    assert body["ftp_suggestion"]["id"] == db.pending_ftp_suggestion(uid)["id"]
