@@ -46,6 +46,10 @@ On macOS, with your own encrypted drive as the destination:
 ditto ~/.wattracker "/Volumes/BACKUP/wattracker-$(date +%Y%m%d)"
 ```
 
+**Time Machine also covers this**, as long as it backs up to another disk and
+does not exclude the folder. `tmutil isexcluded ~/.wattracker` should answer
+`[Included]`. It does not replace the password manager for cloud secrets.
+
 The copy holds health data and may hold API keys. Store it encrypted, and
 never put it in this repository.
 
@@ -99,6 +103,21 @@ the app. If you already opened it, quit it (and run `./stop.sh` if you used
 [ -e ~/.wattracker ] && mv ~/.wattracker ~/.wattracker.before-restore-$(date +%Y%m%d%H%M%S)
 ditto "/Volumes/BACKUP/wattracker-YYYYMMDD" ~/.wattracker
 ```
+
+**Restore from Time Machine.** The folder is hidden, so Finder does not show it
+by default:
+
+1. Quit the app (and run `./stop.sh` if you used `./start.sh`).
+2. In Finder, press **Command-Shift-G**, enter `~/.wattracker`, and press
+   Return. If the folder does not exist, go to `~` and press
+   **Command-Shift-Period** to show hidden files.
+3. Click the Time Machine icon in the menu bar and choose **Browse Time
+   Machine Backups**. If the icon is missing, open Time Machine from
+   Applications.
+4. Go back to the date you want. For a new or wiped computer, select the whole
+   `.wattracker` folder. For an earlier day, select one file in `backups/`.
+5. Click **Restore**. If you restored one backup file, continue below from
+   "List the backups".
 
 **Restore from one backup file.** Use this if you only have a
 `wattracker-YYYYMMDD-HHMMSS-<reason>.db` file, or want an earlier day. Quit
