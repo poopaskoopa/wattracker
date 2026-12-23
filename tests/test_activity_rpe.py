@@ -446,11 +446,11 @@ def test_duplicate_cloud_edit_cannot_consume_ftp_evidence_twice(
         assert conn.execute(
             "SELECT count(*) FROM ftp_feedback_batches WHERE user_id=?",
             (uid,),
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == (1 if ftp_source == "estimated" else 0)
         assert conn.execute(
             "SELECT count(*) FROM ftp_feedback_batches WHERE user_id=? AND applied=1",
             (uid,),
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == (1 if ftp_source == "estimated" else 0)
         assert conn.execute(
             "SELECT count(*) FROM ftp_feedback_batches b WHERE b.user_id=? "
             "AND b.applied=1 AND NOT EXISTS ("
@@ -463,7 +463,9 @@ def test_duplicate_cloud_edit_cannot_consume_ftp_evidence_twice(
         assert conn.execute(
             "SELECT count(*) FROM ftp_suggestions WHERE user_id=? AND status='pending'",
             (uid,),
-        ).fetchone()[0] == (1 if ftp_source == "manual" else 0)
+        # A manual FTP's ratings feed the weekly check; RPE feedback files no
+        # suggestion of its own (owner decision on #540).
+        ).fetchone()[0] == 0
         assert conn.execute(
             "SELECT feedback_pending FROM cloud_applied_rpe_edits "
             "WHERE user_id=? AND edit_id=?",
@@ -839,6 +841,7 @@ def test_activity_rpe_reports_unlinked_ride_runs_no_ftp_feedback(client):
         "ftp_feedback_applied": False, "ftp_evidence_banked": False,
         "ftp_before": 200.0,
         "ftp_after": 200.0, "ftp_changed": False, "ftp_suggestion": None,
+        "ftp_weekly": False,
     }
 
 
@@ -862,6 +865,35 @@ def test_activity_rpe_reports_ftp_feedback_that_moved_ftp(client, monkeypatch):
     assert db.get_plan_workout(uid, wid)["feedback_applied"]
 
 
+def test_feedback_batch_and_its_undo_restart_the_weekly_clock(client, monkeypatch):
+    """An RPE feedback step changes FTP, so it restarts the weekly check's
+    clock and retires any pending suggestion judged against the old FTP; so
+    does undoing it when a rating is corrected (#540 revision 2)."""
+    uid = _register(client)
+    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
+    stale = db.record_ftp_check(
+        uid, current_ftp=200.0, estimate_ftp=206.0, proposed_ftp=206.0,
+        direction="up", confidence=0.7, low_confidence=False, reasons=[],
+        signals=[], rides=3,
+    )
+    aid, wid = _two_hard_plan_rides(uid)
+
+    client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6})
+
+    latest = db.latest_ftp_check(uid)
+    assert latest["kind"] == "reset" and latest["source"] == "rpe_feedback"
+    assert latest["current_ftp"] == 210.0
+    assert db.pending_ftp_suggestion_by_id(uid, stale["suggestion_id"]) is None
+
+    client.post(f"/api/activity/{aid}/rpe", json={"rpe": 8})
+    assert db.latest_ftp(uid)["ftp_watts"] == 200.0
+    latest = db.latest_ftp_check(uid)
+    assert latest["kind"] == "reset" and latest["source"] == "rpe_feedback_undo"
+    assert latest["current_ftp"] == 200.0
+
+
 def test_activity_rpe_reports_feedback_banked_without_enough_evidence(
     client, monkeypatch,
 ):
@@ -882,9 +914,11 @@ def test_activity_rpe_reports_feedback_banked_without_enough_evidence(
     assert body["ftp_suggestion"] is None
 
 
-def test_activity_rpe_reports_suggestion_filed_for_manual_ftp(
+def test_activity_rpe_on_manual_ftp_feeds_the_weekly_check(
     client, monkeypatch,
 ):
+    """Owner decision on #540: one suggestion, the weekly check's. A rating
+    against a manual FTP files none of its own; the reply says where it goes."""
     uid = _register(client)
     now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
     monkeypatch.setattr(importer, "utc_now", lambda: now)
@@ -894,12 +928,12 @@ def test_activity_rpe_reports_suggestion_filed_for_manual_ftp(
 
     body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6}).json()
 
-    assert body["ftp_feedback_applied"] is True
+    assert body["ftp_weekly"] is True
+    assert body["ftp_feedback_applied"] is False
     assert body["ftp_changed"] is False
     assert body["ftp_before"] == body["ftp_after"] == 200.0
-    assert body["ftp_suggestion"]["current_ftp"] == 200.0
-    assert body["ftp_suggestion"]["suggested_ftp"] == 210.0
-    assert body["ftp_suggestion"]["id"] == db.pending_ftp_suggestion(uid)["id"]
+    assert body["ftp_suggestion"] is None
+    assert db.pending_ftp_suggestion(uid) is None
 
 
 def _one_plan_ride(uid, workout_type):

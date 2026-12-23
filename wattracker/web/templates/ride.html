@@ -3,6 +3,12 @@
 {% block content %}
 <h2 class="page-title ride-page-title">Ride</h2>
 
+{% if needs_ftp %}
+<p class="alert" id="rideNeedsFtp" role="status">You have no FTP yet, and workout
+   targets are built from it. Make this ride a <strong>Ramp test</strong> (under
+   Just ride) to measure it, or <a href="/profile">enter your FTP</a> first.</p>
+{% endif %}
+
 {% if ble_available %}
 <p class="ok">Bluetooth available. Scan for your power meter, trainer, HR strap, and cadence sensor.</p>
 {% else %}
@@ -2736,10 +2742,8 @@
             var before = data.ftp_before != null ? Math.round(data.ftp_before) + " W \u2192 " : "";
             return msg + " FTP updated: " + before + Math.round(data.ftp_after) + " W.";
         }
-        if (data.ftp_suggestion) {
-            return msg + " FTP feedback suggests " + Math.round(data.ftp_suggestion.suggested_ftp)
-                + " W. Your FTP is one you entered or measured with a ramp test,"
-                + " so it only changes if you accept the suggestion on your Profile page.";
+        if (data.ftp_weekly) {
+            return msg + " It feeds wattracker's suggestion at your next weekly FTP check.";
         }
         if (data.ftp_feedback_applied) {
             return msg + " FTP recalculated: no change needed.";

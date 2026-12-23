@@ -1006,6 +1006,20 @@ _CONNECTOR_OFFLINE_CHECK = (
     "Cannot check that folder: the connector is offline. Start the wattracker "
     "connector on the machine where Zwift is installed, then try again."
 )
+# Every rider enters an FTP or takes a ramp test before their first ride; the
+# FIT-derived estimate counts only when there is one to use.
+_SETUP_NO_ESTIMATE = (
+    "No rides have been analyzed yet, so there is no estimate to use. Enter "
+    "your FTP, or choose to take a ramp test as your first ride."
+)
+_RIDE_NEEDS_FTP = (
+    "You have no FTP yet. Take the Ramp test (under Just ride) as your first "
+    "ride, or enter your FTP on the Profile page."
+)
+_SETUP_CHOOSE_FTP = (
+    "Choose the FIT-derived estimate, enter your FTP, or take a ramp test as "
+    "your first ride."
+)
 # The onboarding wizard's FTP field no longer has bounds of its own: every
 # surface a rider types an FTP into shares one policy (wattracker.ftp_input,
 # issue #64), so the wizard's old 1-1000 W window is gone rather than being one
@@ -2378,8 +2392,8 @@ def create_app() -> FastAPI:
             ftp_check.note_rider_set_ftp(uid, watts, "manual")
         elif choice == "estimated":
             watts = importer.recent_best_effort_ftp(uid)
-            db.set_user_ftp_override(uid, None)
             if is_plausible_ftp(watts):
+                db.set_user_ftp_override(uid, None)
                 db.add_ftp_entry(
                     uid,
                     utc_today().isoformat(),
@@ -2387,25 +2401,34 @@ def create_app() -> FastAPI:
                     "estimated",
                     replace_existing=True,
                 )
+                ftp_check.note_rider_set_ftp(uid, round(watts, 1), "estimated")
+            elif not importer.has_ftp_basis(uid, include_override=False):
+                # Nothing analysed and nothing stored to fall back on: the
+                # choice would leave the rider on the placeholder. Every rider
+                # enters an FTP or takes a ramp test before their first ride.
+                return JSONResponse({"error": _SETUP_NO_ESTIMATE}, status_code=400)
             else:
                 # There is no analysis to record: either no rides at all, or an
                 # estimate that failed the plausibility floor (#60). Nothing is
                 # written - a number nobody measured must not be readable later
                 # as one (#55) - and nothing is deleted either. An earlier row
-                # for today is the rider's own doing: a value they typed, or a
-                # real estimate from a ride they logged. Removing it to make
-                # room for a placeholder would destroy data the wizard did not
-                # create. So report what current_ftp will actually resolve,
-                # which is that row if it exists and DEFAULT_FTP if it does not.
+                # is the rider's own doing: a value they typed, or a real
+                # estimate from a ride they logged. So report what current_ftp
+                # will actually resolve, which is that row.
+                db.set_user_ftp_override(uid, None)
                 watts = importer.current_ftp(uid)
                 latest = db.latest_ftp(uid)
                 source = (
                     latest["source"]
                     if latest and _ftp_values_match(latest.get("ftp_watts"), watts)
-                    else "default"
+                    else "history"
                 )
+        elif choice == "ramp_test":
+            # No FTP yet, on purpose: the first ride is the ramp test, and the
+            # ride page offers nothing else until its result is accepted.
+            return JSONResponse({"choice": choice, "ftp": None, "source": "ramp_test"})
         else:
-            return JSONResponse({"error": "Choose an estimated or manual FTP."}, status_code=400)
+            return JSONResponse({"error": _SETUP_CHOOSE_FTP}, status_code=400)
         return JSONResponse({"choice": choice, "ftp": round(watts, 1), "source": source})
 
     @app.post("/setup/complete", response_class=HTMLResponse)
@@ -2454,16 +2477,26 @@ def create_app() -> FastAPI:
         elif choice == "estimated":
             ftp = importer.recent_best_effort_ftp(uid)
             if not is_plausible_ftp(ftp):
-                # See /setup/ftp above: with no analysis to record, nothing is
-                # written to ftp_history and the placeholder is resolved at read
-                # time instead (#55). A sub-floor estimate is a failed one, not
-                # a weak one, and must not become a scoring basis (#60).
-                ftp = DEFAULT_FTP
+                if not importer.has_ftp_basis(uid, include_override=False):
+                    # See /setup/ftp above: nothing analysed, nothing stored,
+                    # and no rider may start on the placeholder.
+                    return templates.TemplateResponse(
+                        request, "setup.html", _setup_context(
+                            request, error=_SETUP_NO_ESTIMATE, form=form
+                        ), status_code=400
+                    )
+                # Nothing to record (#55, #60): the rider's stored FTP stands.
+                ftp = None
                 analyzed = False
+        elif choice == "ramp_test":
+            # Nothing to record: the first ride is the ramp test, and until its
+            # result is accepted the ride page offers nothing else.
+            ftp = None
+            analyzed = False
         else:
             return templates.TemplateResponse(
                 request, "setup.html", _setup_context(
-                    request, error="Choose the FIT-derived estimate or enter a manual FTP.", form=form
+                    request, error=_SETUP_CHOOSE_FTP, form=form
                 ), status_code=400
             )
         clean_dir = None
@@ -2524,6 +2557,8 @@ def create_app() -> FastAPI:
             updates["activities_dir"] = clean_dir
         if choice == "manual":
             updates["ftp"] = ftp
+        elif choice == "ramp_test":
+            pass   # an earlier manual override stands until the test replaces it
         else:
             # A rider may resume setup after trying a manual value. Choosing
             # the analyzed estimate must remove that override so the estimate
@@ -2545,6 +2580,7 @@ def create_app() -> FastAPI:
                 choice,
                 replace_existing=choice == "estimated",
             )
+            ftp_check.note_rider_set_ftp(uid, round(ftp, 1), choice)
         # No `else`: with no analysis there is nothing to record, and any
         # existing row for today belongs to the rider, not to the wizard.
         db.complete_onboarding(uid)
@@ -2555,7 +2591,10 @@ def create_app() -> FastAPI:
         return templates.TemplateResponse(
             request, "setup.html", _setup_context(
                 request,
-                message=("Setup complete. " + (f"Credentials saved in the {backend}." if backend else "")),
+                message=("Setup complete. "
+                         + ("Your first ride is the ramp test: open Ride and choose "
+                            "Ramp test. " if choice == "ramp_test" else "")
+                         + (f"Credentials saved in the {backend}." if backend else "")),
                 form={"completed": True},
                 timezone_message=timezone_message,
             )
@@ -2762,7 +2801,16 @@ def create_app() -> FastAPI:
     ):
         uid = _uid(request)
         if action == "reset":
+            if not importer.has_ftp_basis(uid, include_override=False):
+                # Every rider trains on an FTP of their own; clearing the only
+                # one would drop them onto the placeholder.
+                return _profile_response(
+                    request,
+                    "There is no FTP history or estimate to fall back on. "
+                    "Enter a new FTP, or take a ramp test.",
+                )
             db.set_user_ftp_override(uid, None)
+            ftp_check.note_rider_set_ftp(uid, importer.current_ftp(uid), "reset")
             try:
                 profile_store.refresh(uid)
             except Exception:
@@ -2805,6 +2853,15 @@ def create_app() -> FastAPI:
         if row is None:
             return RedirectResponse(target, status_code=303)
         outcome = "dismissed"
+        if action == "use" and abs(
+            float(row["current_ftp"]) - float(importer.current_ftp(uid))
+        ) >= 0.5:
+            # Judged against an FTP the rider is no longer on (every FTP change
+            # retires pending suggestions; this is the backstop for one that
+            # slipped through). Applying it would step from the wrong base.
+            db.resolve_ftp_suggestion(uid, suggestion_id, "superseded")
+            db.dismiss_ftp_checks_for_suggestion(uid, suggestion_id)
+            return RedirectResponse(f"{target}?ftp_suggestion=stale", status_code=303)
         if action == "use":
             # Accepting writes a training FTP, so it goes through the same
             # policy a typed one does. It used to clamp with
@@ -5933,6 +5990,7 @@ def create_app() -> FastAPI:
                 ride_types=WORKOUT_TYPE_INFO,
                 ride_durations=JUST_RIDE_DURATIONS,
                 ftp=round(importer.current_ftp(uid), 0),
+                needs_ftp=not importer.has_ftp_basis(uid),
                 ble_cache_key=f"wattracker.ride.ble.v1.user-{uid}",
             ),
         )
@@ -6333,6 +6391,15 @@ def create_app() -> FastAPI:
             )
         except (ValueError, OverflowError) as e:
             await websocket.send_json({"status": "error", "error": str(e)})
+            await websocket.close()
+            return
+        if (not sim and ramp_test_window(session) is None
+                and not importer.has_ftp_basis(uid)):
+            # Every rider enters an FTP or takes a ramp test before their first
+            # ride: anything else would be ridden, scored and judged against a
+            # placeholder nobody measured. Simulate records nothing real, and
+            # the ramp test is how the FTP gets measured, so both stay open.
+            await websocket.send_json({"status": "error", "error": _RIDE_NEEDS_FTP})
             await websocket.close()
             return
         ftp = importer.current_ftp(uid)

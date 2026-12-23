@@ -774,7 +774,7 @@ def test_completion_yes_profile_saves_credentials_without_password_in_response(c
     uid = _register(client)
     saved = {}
     monkeypatch.setattr(credstore, "save_zwift_credentials", lambda user_id, email, password: saved.update(user_id=user_id, email=email, password=password) or "file-key")
-    response = client.post("/setup/complete", data={"weight_kg": "70", "ftp_choice": "estimated", "zwiftpower": "yes", "zwift_id": "12345", "zwift_email": "rider@example.com", "zwift_password": "secret-pass"})
+    response = client.post("/setup/complete", data={"weight_kg": "70", "ftp_choice": "manual", "manual_ftp": "240", "zwiftpower": "yes", "zwift_id": "12345", "zwift_email": "rider@example.com", "zwift_password": "secret-pass"})
     assert response.status_code == 200
     assert db.onboarding_complete(uid)
     assert db.get_user_settings(uid)["zwift_id"] == "12345"
@@ -794,7 +794,7 @@ def test_credential_save_failure_does_not_expose_password_in_response_or_logs(
     monkeypatch.setattr(credstore, "save_zwift_credentials", fail_save)
     with caplog.at_level(logging.WARNING, logger="wattracker.server"):
         response = client.post("/setup/complete", data={
-            "weight_kg": "70", "ftp_choice": "estimated",
+            "weight_kg": "70", "ftp_choice": "manual", "manual_ftp": "240",
             "zwiftpower": "yes", "zwift_id": "12345",
             "zwift_email": "rider@example.com", "zwift_password": password,
         })
@@ -821,8 +821,8 @@ def test_onboarding_directory_validation_delegates_to_paths(
         "/setup/check-directory", data={"activities_dir": "check-delegation"}
     )
     completed = client.post("/setup/complete", data={
-        "weight_kg": "70", "ftp_choice": "estimated", "zwiftpower": "no",
-        "activities_dir": "complete-delegation",
+        "weight_kg": "70", "ftp_choice": "manual", "manual_ftp": "240",
+        "zwiftpower": "no", "activities_dir": "complete-delegation",
     })
 
     assert calls == [

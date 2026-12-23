@@ -74,41 +74,52 @@ def test_the_no_data_placeholder_has_exactly_one_definition():
 
 def test_empty_data_onboarding_records_no_fabricated_history(client):
     """FAILS without the fix: a 200 W source='estimated' row was written for a
-    rider who had imported nothing and been analysed for nothing."""
+    rider who had imported nothing and been analysed for nothing.
+
+    Since #540 the estimate choice is also refused outright here - every rider
+    enters an FTP or takes a ramp test before their first ride - and the ramp
+    test choice completes setup with nothing recorded until the test is."""
     uid = _register(client)
 
-    response = client.post("/setup/complete", data={
+    refused = client.post("/setup/complete", data={
         "weight_kg": "72", "ftp_choice": "estimated", "zwiftpower": "no",
     })
+    assert refused.status_code == 400
+    assert "ramp test" in refused.text
+    assert db.onboarding_complete(uid) is False
 
+    response = client.post("/setup/complete", data={
+        "weight_kg": "72", "ftp_choice": "ramp_test", "zwiftpower": "no",
+    })
     assert response.status_code == 200
     assert db.onboarding_complete(uid) is True
     assert db.latest_ftp(uid) is None, "an invented FTP was recorded as history"
     assert db.get_user_settings(uid)["ftp"] is None
 
 
-def test_the_setup_endpoint_calls_a_placeholder_a_placeholder(client):
+def test_the_setup_endpoint_refuses_the_placeholder(client):
     """FAILS without the fix: the reply said source='estimated' and the same
-    invented number was persisted."""
+    invented number was persisted. Since #540 the placeholder is not offered
+    at all: with nothing analysed and nothing stored, the choice is refused."""
     uid = _register(client)
 
-    payload = client.post("/setup/ftp", data={"choice": "estimated"}).json()
+    response = client.post("/setup/ftp", data={"choice": "estimated"})
 
-    assert payload["ftp"] == pytest.approx(importer.DEFAULT_FTP)
-    assert payload["source"] == "default"
+    assert response.status_code == 400
+    assert "ramp test" in response.json()["error"]
     assert db.latest_ftp(uid) is None
 
 
 def test_setup_endpoint_does_not_report_a_rejected_history_source(client):
-    """A rejected history row cannot lend its provenance to DEFAULT_FTP."""
+    """A rejected history row is no FTP to fall back on, so it cannot make
+    the estimate choice acceptable or lend its provenance to DEFAULT_FTP."""
     uid = _register(client)
     db.add_ftp_entry(uid, utc_today().isoformat(), 0.64, "estimated")
 
-    payload = client.post("/setup/ftp", data={"choice": "estimated"}).json()
+    response = client.post("/setup/ftp", data={"choice": "estimated"})
 
-    assert payload["ftp"] == pytest.approx(importer.DEFAULT_FTP)
-    assert payload["source"] == "default"
-    assert importer.current_ftp(uid) == pytest.approx(payload["ftp"])
+    assert response.status_code == 400
+    assert importer.current_ftp(uid) == pytest.approx(importer.DEFAULT_FTP)
 
 
 def test_a_superseded_manual_row_is_not_replaced_by_an_invention(client):
@@ -159,23 +170,18 @@ def test_a_superseded_manual_row_is_not_replaced_by_an_invention(client):
     assert importer.current_ftp(uid) == pytest.approx(payload["ftp"])
 
 
-def test_current_ftp_and_the_wizard_agree_when_there_is_no_data(client):
-    """Mostly a guard: the two numbers were both 200 before the fix as well.
-
-    Only its second assertion - that the wizard calls the number a placeholder
-    rather than "the FIT-derived estimate" - fails against the unfixed page.
-    The number check is here because the two used to be independent literals,
-    which is the drift #55 is about; it fails the moment they part company.
-    """
-    uid = _register(client)
+def test_the_wizard_offers_no_placeholder_when_there_is_no_data(client):
+    """With nothing analysed the wizard used to offer the 200 W placeholder as
+    the "FIT-derived estimate". Since #540 it offers nothing to ride on: enter
+    an FTP or take a ramp test first."""
+    _register(client)
 
     page = client.get("/setup")
 
     assert page.status_code == 200
-    # Deliberately asserted on the NUMBER, not on the wording, so this stays a
-    # true either-way guard rather than a test of this commit's copy edit.
-    assert f"{float(importer.current_ftp(uid)):g} W" in page.text
-    assert "placeholder" in page.text
+    assert "placeholder" not in page.text
+    assert 'value="ramp_test"' in page.text
+    assert "enter your FTP or take a ramp test" in page.text
 
 
 @pytest.mark.parametrize(
@@ -212,7 +218,7 @@ def test_a_later_real_ride_writes_the_first_genuine_history_row(
     """
     uid = _register(client)
     assert client.post("/setup/complete", data={
-        "weight_kg": "72", "ftp_choice": "estimated", "zwiftpower": "no",
+        "weight_kg": "72", "ftp_choice": "ramp_test", "zwiftpower": "no",
     }).status_code == 200
     assert db.latest_ftp(uid) is None
     assert importer.current_ftp(uid) == pytest.approx(importer.DEFAULT_FTP)

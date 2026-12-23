@@ -67,7 +67,7 @@ def test_power_duration_ignores_submaximal_efforts():
     sig = fe.power_duration_signal(_cp_rides(180, 8000), CURRENT, NOW)
     assert sig.estimate is None
     assert sig.confidence == 0.0
-    assert "cannot tell" in sig.reason
+    assert "not read as a drop" in sig.reason
 
 
 def test_power_duration_needs_efforts():
@@ -124,8 +124,10 @@ def test_less_decoupling_nudges_up():
 
 # ------------------------------------------------------ 3. RPE vs strain
 def test_expected_rpe_calibration():
-    assert fe.expected_rpe(0.65, 3600) == pytest.approx(3.5, abs=0.3)
-    assert fe.expected_rpe(1.0, 3600) == pytest.approx(9.5, abs=0.1)
+    # Pinned to the per-workout feedback's neutral (see the test below).
+    assert fe.expected_rpe(fe.RPE_THRESHOLD_SESSION_IF, 3600) == pytest.approx(8.0)
+    assert fe.expected_rpe(0.65, 3600) == pytest.approx(4.4, abs=0.1)
+    assert fe.expected_rpe(1.0, 3600) == 10.0   # clamped
     assert fe.implied_intensity(fe.expected_rpe(0.8, 5400), 5400) == pytest.approx(0.8)
 
 
@@ -351,7 +353,7 @@ def _check(uid, direction, proposed, **kw):
 def test_unchanged_notice_renders_on_dashboard(client):
     _check(client.uid, "unchanged", CURRENT, low=True)
     html = client.get("/").text
-    assert "FTP check: Unchanged at 240 W" in html
+    assert "Weekly FTP check: Unchanged at 240 W" in html
     assert "checked" in html
     assert "Low confidence" in html
     assert "critical power of 260 W" in html
@@ -361,12 +363,12 @@ def test_unchanged_notice_renders_on_dashboard(client):
 def test_up_and_down_notices_render(client):
     _check(client.uid, "up", 247.0)
     html = client.get("/").text
-    assert "FTP check: Up 240&rarr;247 W" in html
+    assert "wattracker's suggestion: Up 240&rarr;247 W" in html
     assert "Use 247 W" in html
     assert "+7 W suggested" in html
     _check(client.uid, "down", 233.0)
     html = client.get("/").text
-    assert "FTP check: Down 240&rarr;233 W" in html
+    assert "wattracker's suggestion: Down 240&rarr;233 W" in html
     assert "Up 240" not in html  # the newer check retired the older notice
 
 
@@ -377,7 +379,7 @@ def test_dismissing_the_notice_hides_it_and_dismisses_suggestion(client):
     assert r.status_code == 303
     assert db.pending_ftp_suggestion(client.uid) is None
     html = client.get("/").text
-    assert "FTP check: Up" not in html
+    assert "suggestion: Up" not in html
     assert db.get_user_settings(client.uid)["ftp"] == CURRENT
 
 
@@ -399,7 +401,7 @@ def test_accepting_from_dashboard_applies_and_resets_clock(client):
     latest = db.latest_ftp_check(client.uid)
     assert latest["kind"] == "reset" and latest["source"] == "suggestion"
     html = client.get("/?ftp_suggestion=used").text
-    assert "FTP check: Up" not in html
+    assert "suggestion: Up" not in html
     assert "Training FTP updated" in html
 
 
@@ -451,6 +453,7 @@ def test_settings_page_names_weekly_suggestion(client):
 
 def test_daily_maintenance_runs_check_once_a_week(user_id, monkeypatch):
     from wattracker import server as server_mod
+    db.set_user_ftp_override(user_id, CURRENT)
     monkeypatch.setattr(server_mod.importer, "run_auto_scan",
                         lambda: {"users": 0, "imported": 0, "completed": 0})
     monkeypatch.setattr(server_mod.races, "refresh_race_results",
@@ -502,6 +505,322 @@ def test_v39_migration_adds_ftp_checks_and_suggestion_source(tmp_path):
         ).fetchone()[0] == 250.0
         cols = {r[1] for r in conn.execute("PRAGMA table_info(ftp_checks)")}
         assert {"checked", "kind", "direction", "proposed_ftp", "suggestion_id",
-                "dismissed", "reasons"} <= cols
+                "dismissed", "reasons", "signals", "rpe_feedback"} <= cols
     finally:
         conn.close()
+
+
+# ============================================================ revision 2
+# Verifier findings on #540 (probe scripts est2.py / est3.py turned into
+# tests) and the owner's decisions: one suggestion, no placeholder rider.
+def _two_by_twenty(pct, ftp=200.0):
+    """15 min easy, 2x20 at ``pct`` of FTP with 5 min between, 10 min easy."""
+    return ([0.6 * ftp] * 900 + [pct * ftp] * 1200 + [0.5 * ftp] * 300
+            + [pct * ftp] * 1200 + [0.5 * ftp] * 600)
+
+
+@pytest.mark.parametrize("pct", [0.95, 0.98, 1.0, 1.02, 1.04])
+def test_riding_at_or_above_ftp_never_produces_a_down(pct):
+    """est2: 2x20 at 95-104% of FTP read as "down" through the 0.95-1.0 band."""
+    rides = [fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=4200,
+                     power=_two_by_twenty(pct))
+             for d in (2, 5, 9, 12, 16, 19, 23)]
+    sig = fe.power_duration_signal(rides, 200.0, NOW)
+    assert sig.estimate is None or sig.estimate >= 200.0
+    assert fe.estimate_ftp_from_rides(rides, 200.0, NOW).direction != "down"
+
+
+def test_power_duration_counts_only_at_or_above_current():
+    """A fit a little below FTP (the old "in line" band) is not evidence."""
+    sig = fe.power_duration_signal(_cp_rides(240 / fe.CP_TO_FTP * 0.97, 15000),
+                                   CURRENT, NOW)
+    assert sig.estimate is None and sig.confidence == 0.0
+
+
+def test_rpe_model_uses_the_per_workout_feedback_neutral():
+    """RPE 8 on a full-dose threshold session is neutral, as in
+    importer._neutral_rpe; the weekly model used to read it as "harder"."""
+    from wattracker.ble.runner import flatten_session
+    from wattracker.metrics.power import normalized_power
+    from wattracker.prescribe.planner import build_workout
+
+    session = build_workout("threshold", 60)
+    blocks, total = flatten_session(session)
+    power = []
+    for start, end, kind, value in blocks:
+        n = end - start
+        if kind == "ramp":
+            lo, hi = value
+            power += [CURRENT * (lo + (hi - lo) * i / max(1, n - 1)) for i in range(n)]
+        else:
+            power += [CURRENT * value] * n
+    assert normalized_power(power) / CURRENT == pytest.approx(
+        fe.RPE_THRESHOLD_SESSION_IF, abs=0.002)
+    neutral = importer._neutral_rpe("threshold", importer.FTP_REFERENCE_HARD_SECONDS["threshold"])
+    assert neutral == 8
+
+    untyped = [fe.Ride(when=NOW - dt.timedelta(days=2 + 4 * i), duration_s=total,
+                       power=power, rpe=8) for i in range(4)]
+    assert fe.rpe_signal(untyped, CURRENT, NOW).estimate == pytest.approx(CURRENT, rel=0.005)
+    # A typed VO2max ride rated at its own neutral (9) is neutral too.
+    typed = [fe.Ride(when=NOW - dt.timedelta(days=2 + 4 * i), duration_s=total,
+                     power=power, rpe=9, neutral_rpe=9) for i in range(4)]
+    assert fe.rpe_signal(typed, CURRENT, NOW).estimate == pytest.approx(CURRENT)
+
+
+@pytest.mark.parametrize("rpe, direction", [(6, "up"), (7, "up"), (8, "unchanged")])
+def test_rpe_on_hard_intervals_reads_against_the_threshold_neutral(rpe, direction):
+    """est3: RPE 8 on 2x20 at FTP read as "down"; past a full threshold dose
+    anything from the neutral up to the curve is neutral."""
+    rides = []
+    for d in (2, 5, 9, 12, 16, 19, 23, 27, 31, 35):
+        p = _two_by_twenty(1.0)
+        rides.append(fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=len(p),
+                             power=p, heartrate=[60 + 0.5 * x for x in p],
+                             cadence=[90.0] * len(p), rpe=rpe))
+    assert fe.estimate_ftp_from_rides(rides, 200.0, NOW).direction == direction
+
+
+def test_power_outliers_and_dropout_spikes_are_rejected():
+    """5000 W for 20 minutes and a single 65535 W sample are faults."""
+    faulty = [_ride(2 + i, [150.0] * 600 + [5000.0] * 1200 + [150.0] * 600)
+              for i in range(3)]
+    spiky = [_ride(8 + i, [150.0] * 1000 + [65535.0] + [150.0] * 1000)
+             for i in range(3)]
+    est = fe.estimate_ftp_from_rides(faulty + spiky, CURRENT, NOW)
+    assert est.direction == "unchanged"
+    text = " ".join(est.reasons + [s.reason for s in est.signals])
+    for absurd in ("5000", "4750", "65535", "1638"):
+        assert absurd not in text
+    assert fe.clean_power([100, None, float("nan"), -5, 2500, 65535]).tolist()[0] == 100
+    assert sum(1 for v in fe.clean_power([100, 2500, 65535]) if v == v) == 1
+
+
+def test_an_implausible_effort_for_its_duration_is_ignored():
+    """1500 W held for 20 minutes is under the spike cap but not an effort."""
+    rides = [_ride(2 + i, [150.0] * 600 + [1500.0] * 1200 + [150.0] * 600)
+             for i in range(3)]
+    sig = fe.power_duration_signal(rides, CURRENT, NOW)
+    assert sig.estimate is None or sig.estimate < CURRENT * 1.5
+
+
+def test_a_single_ride_cannot_raise_ftp():
+    one = [_ride(2, [150.0] * 600 + [400.0] * 120 + [150.0] * 300
+                 + [330.0] * 300 + [150.0] * 300 + [290.0] * 1200 + [150.0] * 600)]
+    sig = fe.power_duration_signal(one, CURRENT, NOW)
+    assert sig.estimate is None
+    assert "2 that agree" in sig.reason
+    assert fe.estimate_ftp_from_rides(one, CURRENT, NOW).direction == "unchanged"
+    # The same effort on two separate days is corroborated.
+    two = one + [fe.Ride(when=NOW - dt.timedelta(days=6), duration_s=one[0].duration_s,
+                         power=one[0].power)]
+    assert fe.power_duration_signal(two, CURRENT, NOW).estimate > CURRENT
+
+
+def test_one_easy_rating_cannot_raise_ftp():
+    rides = [_ride(2, [CURRENT * 0.85] * 3600, rpe=3),
+             _ride(6, [CURRENT * 0.85] * 3600, rpe=8)]
+    sig = fe.rpe_signal(rides, CURRENT, NOW)
+    assert sig.estimate == CURRENT
+    assert "holding" in sig.reason
+
+
+def test_one_low_heart_rate_ride_cannot_raise_ftp():
+    rides = _hr_history(0)
+    # Make only the newest recent ride efficient.
+    rides[-1] = _steady_ride(2, 200, 60 + 0.5 * 200 - 10)
+    sig = fe.hr_efficiency_signal(rides, CURRENT, NOW)
+    assert sig.estimate == pytest.approx(CURRENT)
+
+
+@pytest.mark.parametrize("current", [float(w) for w in range(150, 400, 7)] + [217.0, 212.4])
+def test_rounding_never_exceeds_the_weekly_cap(current):
+    for factor in (1.5, 0.5):
+        est = fe.blend(current, [fe.Signal("power_duration", current * factor, 0.9, "x")])
+        assert abs(est.proposed_ftp - current) <= current * fe.WEEKLY_CAP + 1e-9
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -10.0])
+def test_nan_and_nonsense_ftp_are_rejected(bad, user_id):
+    with pytest.raises(ValueError):
+        fe.blend(bad, [])
+    with pytest.raises(ValueError):
+        fe.estimate_ftp_from_rides([], bad, NOW)
+    with pytest.raises(ValueError):
+        db.record_ftp_clock_reset(user_id, bad, "manual")
+    with pytest.raises(ValueError):
+        db.record_ftp_check(
+            user_id, current_ftp=bad, estimate_ftp=None, proposed_ftp=240.0,
+            direction="unchanged", confidence=0, low_confidence=True,
+            reasons=[], signals=[],
+        )
+    assert db.latest_ftp_check(user_id) is None
+
+
+def test_cadence_is_computed_and_logged_but_weighted_zero(user_id):
+    assert fe.SIGNAL_WEIGHTS["cadence"] == 0.0
+    assert fe.SIGNAL_WEIGHTS["hr_efficiency"] == 0.5
+    assert fe.HR_MAX_SHIFT == 0.05
+    assert fe.WEEKLY_CAP == 0.03
+    rides = [_threshold_ride(20 + i * 6, 8) for i in range(3)]
+    rides += [_threshold_ride(2 + i * 4, 3) for i in range(3)]
+    est = fe.estimate_ftp_from_rides(rides, CURRENT, NOW)
+    cadence = next(s for s in est.signals if s.name == "cadence")
+    assert cadence.estimate > CURRENT          # still computed
+    assert est.direction == "unchanged"        # and moves nothing
+    assert not any(r.startswith("Cadence") for r in est.reasons)
+
+
+def test_check_row_logs_every_signal_and_the_rpe_feedback_proposal(user_id, monkeypatch):
+    """So later ramp tests can score the weekly blend against RPE feedback."""
+    db.set_user_ftp_override(user_id, CURRENT)
+    monkeypatch.setattr(importer, "rpe_feedback_proposal", lambda uid, now: {
+        "current": CURRENT, "proposed": 252.0, "rider_owned": True,
+        "ftp_date": "2026-12-01", "chosen": [], "summary": [{"rpe": 6}],
+    })
+    row = ftp_check.run_weekly_check(user_id, utc_now())
+    stored = db.latest_ftp_check(user_id)
+    assert stored["id"] == row["id"]
+    assert stored["rpe_feedback"] == {
+        "current_ftp": CURRENT, "proposed_ftp": 252.0, "direction": "up",
+        "workouts": [{"rpe": 6}],
+    }
+    names = [s["name"] for s in stored["signals"]]
+    assert names == ["power_duration", "hr_efficiency", "rpe", "cadence"]
+    assert all({"estimate", "confidence", "reason", "rides"} <= set(s) for s in stored["signals"])
+
+
+def test_check_without_rpe_feedback_evidence_logs_none(user_id):
+    db.set_user_ftp_override(user_id, CURRENT)
+    ftp_check.run_weekly_check(user_id, utc_now())
+    assert db.latest_ftp_check(user_id)["rpe_feedback"]["proposed_ftp"] is None
+
+
+def test_rider_without_an_ftp_is_not_checked(user_id):
+    """No placeholder rider: nothing entered, no ramp test, no check."""
+    assert not importer.has_ftp_basis(user_id)
+    assert ftp_check.run_weekly_check(user_id, utc_now(), force=True) is None
+    assert db.latest_ftp_check(user_id) is None
+
+
+def test_every_check_supersedes_a_pending_suggestion(user_id):
+    """One suggestion: even an unchanged check retires an older proposal,
+    including a legacy one RPE feedback filed before #540."""
+    db.set_user_ftp_override(user_id, CURRENT)
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO ftp_suggestions(user_id,current_ftp,suggested_ftp,workouts,"
+            "evidence,created,source) VALUES (?,240,252,2,'[]','2026-12-01','rpe')",
+            (user_id,),
+        )
+        conn.commit()
+    assert db.pending_ftp_suggestion(user_id) is not None
+    row = ftp_check.run_weekly_check(user_id, utc_now())
+    assert row["direction"] == "unchanged"
+    assert db.pending_ftp_suggestion(user_id) is None
+
+
+def test_evaluate_ftp_moving_the_estimate_restarts_the_clock(user_id, monkeypatch):
+    stale = _check(user_id, "up", 247.0)
+    monkeypatch.setattr(importer, "_current_estimate", lambda *a, **k: 251.0)
+    assert importer.evaluate_ftp(user_id, utc_now())
+    latest = db.latest_ftp_check(user_id)
+    assert latest["kind"] == "reset" and latest["source"] == "estimated"
+    assert latest["current_ftp"] == 251.0
+    assert db.pending_ftp_suggestion_by_id(user_id, stale["suggestion_id"]) is None
+    # A sub-watt refresh is not a change worth restarting a week for.
+    monkeypatch.setattr(importer, "_current_estimate", lambda *a, **k: 251.4)
+    importer.evaluate_ftp(user_id, utc_now())
+    assert db.latest_ftp_check(user_id)["id"] == latest["id"]
+
+
+def test_profile_reset_restarts_the_clock_and_retires_the_suggestion(client):
+    db.add_ftp_entry(client.uid, "2026-11-01", 230.0, "manual")
+    row = _check(client.uid, "up", 247.0)
+    r = client.post("/profile/ftp", data={"action": "reset"}, follow_redirects=False)
+    assert r.status_code == 303
+    latest = db.latest_ftp_check(client.uid)
+    assert latest["kind"] == "reset" and latest["source"] == "reset"
+    assert latest["current_ftp"] == 230.0
+    assert db.pending_ftp_suggestion_by_id(client.uid, row["suggestion_id"]) is None
+    # The retired suggestion can no longer be accepted.
+    client.post("/ftp-suggestion", data={
+        "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+    })
+    assert float(importer.current_ftp(client.uid)) == 230.0
+
+
+def test_profile_reset_refuses_to_leave_the_rider_without_an_ftp(client):
+    r = client.post("/profile/ftp", data={"action": "reset"})
+    assert r.status_code == 200
+    assert "no FTP history or estimate to fall back on" in r.text
+    assert db.get_user_settings(client.uid)["ftp"] == CURRENT
+
+
+def test_a_stale_suggestion_is_not_applied_from_the_wrong_base(client):
+    row = _check(client.uid, "up", 247.0)
+    # FTP changed behind the suggestion's back (no reset row written).
+    db.set_user_ftp_override(client.uid, 260.0)
+    r = client.post("/ftp-suggestion", data={
+        "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+    }, follow_redirects=False)
+    assert r.headers["location"] == "/?ftp_suggestion=stale"
+    assert db.get_user_settings(client.uid)["ftp"] == 260.0
+    assert db.pending_ftp_suggestion(client.uid) is None
+    assert "worked out from an FTP you" in client.get(r.headers["location"]).text
+
+
+@pytest.fixture()
+def fresh_client():
+    with TestClient(create_app()) as c:
+        c.post("/register", data={"username": "newrider", "password": "password123"})
+        c.uid = db.get_user_by_username("newrider")["id"]
+        yield c
+
+
+def test_setup_manual_ftp_restarts_the_clock(fresh_client):
+    stale = _check(fresh_client.uid, "up", 247.0)
+    r = fresh_client.post("/setup/complete", data={
+        "weight_kg": "70", "ftp_choice": "manual", "manual_ftp": "255",
+        "zwiftpower": "no",
+    })
+    assert r.status_code == 200
+    latest = db.latest_ftp_check(fresh_client.uid)
+    assert latest["kind"] == "reset" and latest["current_ftp"] == 255.0
+    assert db.pending_ftp_suggestion_by_id(fresh_client.uid, stale["suggestion_id"]) is None
+
+
+def test_setup_offers_a_ramp_test_and_refuses_the_placeholder(fresh_client):
+    page = fresh_client.get("/setup").text
+    assert 'value="ramp_test"' in page
+    refused = fresh_client.post("/setup/complete", data={
+        "weight_kg": "70", "ftp_choice": "estimated", "zwiftpower": "no",
+    })
+    assert refused.status_code == 400
+    done = fresh_client.post("/setup/complete", data={
+        "weight_kg": "70", "ftp_choice": "ramp_test", "zwiftpower": "no",
+    })
+    assert done.status_code == 200
+    assert "Your first ride is the ramp test" in done.text
+    assert db.onboarding_complete(fresh_client.uid)
+    assert not importer.has_ftp_basis(fresh_client.uid)
+
+
+def test_first_ride_without_an_ftp_must_be_the_ramp_test(fresh_client):
+    page = fresh_client.get("/ride").text
+    assert 'id="rideNeedsFtp"' in page
+    with fresh_client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+        first = ws.receive_json()
+    assert first["status"] == "error"
+    assert "Ramp test" in first["error"]
+    from wattracker.prescribe.planner import RAMP_TEST_KEY
+    with fresh_client.websocket_connect(f"/ride/ws?type={RAMP_TEST_KEY}&minutes=30") as ws:
+        assert ws.receive_json()["status"] == "workout"
+    # Simulate records nothing real, so it stays open as a preview.
+    with fresh_client.websocket_connect("/ride/ws?type=endurance&minutes=30&sim=1") as ws:
+        assert ws.receive_json()["status"] == "workout"
+
+    db.set_user_ftp_override(fresh_client.uid, 230.0)
+    assert 'id="rideNeedsFtp"' not in fresh_client.get("/ride").text
+    with fresh_client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+        assert ws.receive_json()["status"] == "workout"

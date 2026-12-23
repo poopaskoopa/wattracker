@@ -4,18 +4,26 @@ The estimate itself is in :mod:`wattracker.ftp_estimate`. This module feeds it
 the rider's recent rides, runs it once every ``CHECK_INTERVAL_DAYS`` from the
 daily maintenance sweep, and records every result in ``ftp_checks`` - up, down
 or unchanged - so the rider can always see that a check happened. An up/down
-result is filed as an ``ftp_suggestions`` row the rider accepts or dismisses;
-nothing here changes the training FTP.
+result is filed as an ``ftp_suggestions`` row the rider accepts or dismisses:
+"wattracker's suggestion", the only FTP suggestion there is. Nothing here
+changes the training FTP.
 
-The rider overwriting FTP themselves (a typed value, an accepted suggestion, an
-accepted ramp test) restarts the clock via :func:`note_rider_set_ftp`.
+The per-workout RPE feedback no longer files suggestions of its own; ratings
+reach FTP through the check's RPE signal. What that feedback WOULD have
+proposed is still computed and stored with each check (``rpe_feedback``),
+beside every signal's own estimate, so a later ramp test can score the two.
+
+Every FTP change restarts the clock: the rider's own (a typed value, an
+accepted suggestion, an accepted ramp test) via :func:`note_rider_set_ftp`,
+the passive estimate and RPE feedback batches inside ``importer``/``db``.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import logging
+import math
 from contextlib import closing
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import db
 from .ftp_estimate import WINDOW_DAYS, Ride, estimate_ftp_from_rides
@@ -40,15 +48,31 @@ def weekly_check_due(user_id: int, now: Optional[_dt.datetime] = None) -> bool:
     return (now.date() - last.date()).days >= CHECK_INTERVAL_DAYS
 
 
-def _ride_ratings(user_id: int) -> Dict[int, int]:
-    """activity id -> the RPE its linked workout was rated (workouts win)."""
-    ratings: Dict[int, int] = {}
+_TYPED_HARD = ("threshold", "sweet_spot", "vo2max")
+
+
+def _ride_ratings(user_id: int) -> Dict[int, Tuple[int, Optional[int]]]:
+    """activity id -> (RPE its linked workout was rated, that workout's neutral).
+
+    Workouts win over the activity's own rating. The neutral is the per-workout
+    feedback's own (``importer._neutral_rpe``), for the hard types it judges.
+    """
+    ratings: Dict[int, Tuple[int, Optional[int]]] = {}
     with closing(db.connect(read_only=True)) as conn:
         for workout in db.completed_workouts_for_ratings(
             conn, user_id, pending_only=False
         ):
-            if workout.get("rpe") is not None:
-                ratings[int(workout["completed_activity_id"])] = int(workout["rpe"])
+            if workout.get("rpe") is None:
+                continue
+            neutral = None
+            if workout.get("type") in _TYPED_HARD:
+                neutral = importer._neutral_rpe(
+                    workout["type"],
+                    importer._zwo_hard_seconds(workout.get("zwo_or_segments")),
+                )
+            ratings[int(workout["completed_activity_id"])] = (
+                int(workout["rpe"]), neutral,
+            )
     return ratings
 
 
@@ -74,7 +98,7 @@ def rides_for_estimate(
         if is_declared_ftp_test(activity):
             continue
         streams = activity.get("streams") or {}
-        rpe = ratings.get(int(activity["id"]), activity.get("rpe"))
+        rpe, neutral = ratings.get(int(activity["id"]), (activity.get("rpe"), None))
         rides.append(Ride(
             when=when,
             duration_s=int(activity.get("duration_s") or 0),
@@ -82,19 +106,53 @@ def rides_for_estimate(
             heartrate=streams.get("heartrate") or (),
             cadence=streams.get("cadence") or (),
             rpe=int(rpe) if rpe is not None else None,
+            neutral_rpe=neutral,
         ))
     return rides
+
+
+def rpe_feedback_baseline(user_id: int, now: _dt.datetime) -> dict:
+    """What the per-workout RPE feedback alone would propose now (logged only)."""
+    proposal = importer.rpe_feedback_proposal(user_id, now)
+    if proposal is None:
+        return {"proposed_ftp": None,
+                "reason": "fewer than 2 unconsumed ratings agree on a direction"}
+    current = float(proposal["current"])
+    proposed = float(proposal["proposed"])
+    return {
+        "current_ftp": round(current, 1),
+        "proposed_ftp": proposed,
+        "direction": ("up" if proposed > current + 0.05 else
+                      "down" if proposed < current - 0.05 else "unchanged"),
+        "workouts": proposal["summary"],
+    }
 
 
 def run_weekly_check(
     user_id: int, now: Optional[_dt.datetime] = None, *, force: bool = False
 ) -> Optional[dict]:
-    """Run the check if it is due (or ``force``); return the recorded row."""
+    """Run the check if it is due (or ``force``); return the recorded row.
+
+    A rider with no FTP of their own yet (nothing entered, no ramp test) is
+    skipped: the only number available is the placeholder, and a check against
+    it would describe nothing. Setup and the ride page make sure that rider
+    enters one or takes a ramp test first.
+    """
     now = now or utc_now()
     if not force and not weekly_check_due(user_id, now):
         return None
+    if not importer.has_ftp_basis(user_id):
+        return None
     current = float(importer.current_ftp(user_id, now=now))
+    if not math.isfinite(current) or current <= 0:
+        return None
     result = estimate_ftp_from_rides(rides_for_estimate(user_id, now), current, now)
+    try:
+        baseline = rpe_feedback_baseline(user_id, now)
+    except Exception:
+        _log.warning("could not compute the RPE feedback baseline for user %s",
+                     user_id, exc_info=True)
+        baseline = {"proposed_ftp": None, "reason": "error"}
     row = db.record_ftp_check(
         user_id,
         current_ftp=result.current_ftp,
@@ -107,6 +165,7 @@ def run_weekly_check(
         signals=result.to_dict()["signals"],
         rides=result.rides,
         checked=now,
+        rpe_feedback=baseline,
     )
     _log.info(
         "weekly FTP check for user %s: %s %.0f -> %.0f W (confidence %.2f)",

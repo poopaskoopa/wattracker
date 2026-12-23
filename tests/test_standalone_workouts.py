@@ -925,6 +925,10 @@ def test_truncated_session_can_still_move_ftp_when_the_rating_is_low_enough(user
 
 
 # ----------------------------------------------- suggestions under manual FTP
+# Owner decision on #540: there is exactly one FTP suggestion, "wattracker's
+# suggestion", and it comes from the weekly check. RPE feedback no longer files
+# suggestions of its own for a rider-owned FTP; its ratings feed the weekly
+# blend, and what it would have proposed is logged with each check.
 def _manual_evidence(user_id, manual=240, rpe=6, effective=230, minutes=60):
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     ids = [_complete(user_id, f"sugg-{n}", rpe, effective=effective,
@@ -933,72 +937,74 @@ def _manual_evidence(user_id, manual=240, rpe=6, effective=230, minutes=60):
     return ids
 
 
-def test_manual_ftp_never_moves_but_the_evidence_becomes_a_suggestion(user_id):
-    ids = _manual_evidence(user_id)
+def _weekly_suggestion(user_id, current=240.0, proposed=247.0):
+    """File a pending weekly suggestion the way the weekly check does."""
+    row = db.record_ftp_check(
+        user_id, current_ftp=current, estimate_ftp=proposed + 3,
+        proposed_ftp=proposed, direction="up" if proposed > current else "down",
+        confidence=0.8, low_confidence=False,
+        reasons=["Power: best efforts fit higher."], signals=[], rides=4,
+    )
+    return db.pending_ftp_suggestion_by_id(user_id, row["suggestion_id"])
 
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) is None
+
+def test_manual_ftp_rating_files_no_suggestion_and_keeps_its_evidence(user_id):
+    ids = _manual_evidence(user_id)
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
     # Nothing moved: not the manual value, not the estimated history row.
     assert db.get_user_settings(user_id)["ftp"] == 240
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
+    # No second suggestion source: the weekly check is the only one.
+    assert db.pending_ftp_suggestion(user_id) is None
+    # Not consumed either: the ratings are still the weekly check's input.
+    assert not any(db.get_standalone_workout(user_id, i)["feedback_applied"] for i in ids)
 
-    suggestion = db.pending_ftp_suggestion(user_id)
-    assert suggestion is not None
-    # Judged against the FTP the rider actually trained at (240), capped at 5%.
-    assert suggestion["current_ftp"] == 240.0
-    assert suggestion["suggested_ftp"] == 252.0
-    assert suggestion["workouts"] == 2
-    assert [item["rpe"] for item in suggestion["evidence"]] == [6, 6]
-    assert {item["type"] for item in suggestion["evidence"]} == {"threshold"}
-    assert all(item["hard_minutes"] == 36 for item in suggestion["evidence"])
-    # The evidence is consumed exactly as the applied path consumes it, so the
-    # same workouts cannot produce a second suggestion.
-    assert all(db.get_standalone_workout(user_id, i)["feedback_applied"] for i in ids)
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) is None
-    assert db.pending_ftp_suggestion(user_id)["id"] == suggestion["id"]
+    # What RPE feedback would have proposed is still computed (and logged with
+    # each weekly check): judged against the FTP trained at (240), capped at 5%.
+    proposal = importer.rpe_feedback_proposal(user_id, now)
+    assert proposal["rider_owned"] is True
+    assert proposal["current"] == 240.0
+    assert proposal["proposed"] == 252.0
+    assert [item["rpe"] for item in proposal["summary"]] == [6, 6]
+    assert {item["type"] for item in proposal["summary"]} == {"threshold"}
+    assert all(item["hard_minutes"] == 36 for item in proposal["summary"])
 
 
 def test_suggestion_survives_a_restart(user_id, tmp_path):
     """It is a row, not process state: a fresh connection still sees it."""
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
+    _weekly_suggestion(user_id)
     conn = sqlite3.connect(db.db_path())
     try:
         row = conn.execute(
-            "SELECT suggested_ftp,status FROM ftp_suggestions WHERE user_id=?",
+            "SELECT suggested_ftp,status,source FROM ftp_suggestions WHERE user_id=?",
             (user_id,),
         ).fetchone()
     finally:
         conn.close()
-    assert row == (252.0, "pending")
+    assert row == (247.0, "pending", "weekly")
 
 
 def test_accepting_a_suggestion_writes_it_as_the_manual_value(user_id):
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
 
     app = create_app()
     with TestClient(app) as client:
         client.post("/login", data={"username": "tester", "password": "password123"})
-        assert "Suggested Training FTP" in client.get("/settings").text
-        assert "Suggested Training FTP" in client.get("/profile").text
+        assert "wattracker's suggestion" in client.get("/settings").text
+        assert "wattracker's suggestion" in client.get("/profile").text
         response = client.post("/ftp-suggestion", data={
             "suggestion_id": suggestion["id"], "action": "use",
             "next_path": "/settings",
         })
         assert response.status_code == 200  # followed the 303
-        assert "Suggested Training FTP" not in response.text
+        assert "wattracker's suggestion" not in response.text
 
-    assert db.get_user_settings(user_id)["ftp"] == 252
-    assert importer.current_ftp(user_id) == 252.0
+    assert db.get_user_settings(user_id)["ftp"] == 247
+    assert importer.current_ftp(user_id) == 247.0
     assert db.pending_ftp_suggestion(user_id) is None
     # Still nothing automatic: the estimated history row was never touched.
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
@@ -1006,10 +1012,7 @@ def test_accepting_a_suggestion_writes_it_as_the_manual_value(user_id):
 
 def test_dismissing_a_suggestion_changes_nothing_and_it_does_not_return(user_id):
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
 
     app = create_app()
     with TestClient(app) as client:
@@ -1019,12 +1022,12 @@ def test_dismissing_a_suggestion_changes_nothing_and_it_does_not_return(user_id)
             "next_path": "/profile",
         })
         assert response.status_code == 200
-        assert "Suggested Training FTP" not in response.text
+        assert "wattracker's suggestion" not in response.text
 
     assert db.get_user_settings(user_id)["ftp"] == 240
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
     assert db.pending_ftp_suggestion(user_id) is None
-    # The same evidence must not immediately produce it again.
+    # RPE feedback cannot bring it back as a suggestion of its own.
     assert importer.apply_rpe_ftp_feedback(
         user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
     ) is None
@@ -1033,10 +1036,7 @@ def test_dismissing_a_suggestion_changes_nothing_and_it_does_not_return(user_id)
 
 def test_a_suggestion_belongs_to_its_owner(user_id):
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
     other = db.create_user("intruder", auth.hash_password("password123"))
 
     assert db.resolve_ftp_suggestion(other, suggestion["id"], "accepted") is None
@@ -1045,8 +1045,7 @@ def test_a_suggestion_belongs_to_its_owner(user_id):
 
 
 def test_evidence_implying_no_change_is_consumed_without_a_suggestion(user_id):
-    """A manual FTP the evidence agrees with produces no banner, and the
-    evidence is still spent rather than re-examined forever."""
+    """A manual FTP the evidence agrees with produces no banner."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     ids = [_complete(user_id, f"agree-{n}", 8, effective=200) for n in range(2)]
     db.set_user_ftp_override(user_id, 240)
@@ -1059,51 +1058,39 @@ def test_evidence_implying_no_change_is_consumed_without_a_suggestion(user_id):
     assert db.pending_ftp_suggestion(user_id) is None
 
 
-def test_correcting_a_rating_retracts_the_suggestion_it_produced(user_id):
+def test_correcting_a_rating_updates_the_rpe_feedback_proposal(user_id):
     ids = _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    assert db.pending_ftp_suggestion(user_id)["suggested_ftp"] == 252.0
-
     now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    # Re-rating one of them releases the batch; the remaining single workout is
-    # no longer enough evidence, so the proposal is withdrawn.
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 252.0
+
+    # Re-rating one of them to neutral leaves a single workout, which is no
+    # longer enough evidence, so RPE feedback proposes nothing.
     assert importer.save_workout_rpe(user_id, "standalone", ids[0], 8, now)
+    assert importer.rpe_feedback_proposal(user_id, now) is None
     assert db.pending_ftp_suggestion(user_id) is None
     assert db.get_user_settings(user_id)["ftp"] == 240
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
-def test_suggestion_is_recomputed_from_the_manual_value_after_it_changes(user_id):
+def test_rpe_feedback_proposal_follows_the_manual_value(user_id):
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    first = db.pending_ftp_suggestion(user_id)
-    # New evidence against a new manual value supersedes the old proposal.
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
     db.set_user_ftp_override(user_id, 200)
-    for n in range(2):
-        _complete(user_id, f"again-{n}", 6, effective=230)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    live = db.pending_ftp_suggestion(user_id)
-    assert live["id"] != first["id"]
-    # Recomputed against the NEW manual value (200), not the old one, and still
-    # capped at one 5% step even though the wattage demonstrated 230.
-    assert live["current_ftp"] == 200.0
-    assert live["suggested_ftp"] == 210.0
+    proposal = importer.rpe_feedback_proposal(user_id, now)
+    # Against the NEW manual value (200), still capped at one 5% step even
+    # though the wattage demonstrated 230.
+    assert proposal["current"] == 200.0
+    assert proposal["proposed"] == 210.0
     assert db.get_user_settings(user_id)["ftp"] == 200
 
 
-def test_the_sweep_files_suggestions_for_a_backlog_of_old_ratings(user_id):
-    """Ratings given before this existed were discarded, not consumed; the
-    daily sweep is what finally gives that backlog a voice."""
-    _manual_evidence(user_id)
+def test_the_sweep_files_no_rpe_suggestion_for_a_rider_owned_ftp(user_id):
+    """The daily sweep no longer turns a rating backlog into a suggestion."""
+    ids = _manual_evidence(user_id)
     importer.run_auto_scan(dt.datetime.fromisoformat(f"{DATE}T20:00:00"))
-    assert db.pending_ftp_suggestion(user_id) is not None
+    assert db.pending_ftp_suggestion(user_id) is None
     assert db.get_user_settings(user_id)["ftp"] == 240
+    assert not any(db.get_standalone_workout(user_id, i)["feedback_applied"] for i in ids)
 
 
 def test_v27_migration_adds_ftp_suggestions_without_losing_rows(tmp_path):
@@ -1142,10 +1129,7 @@ def test_an_out_of_range_suggestion_is_refused_rather_than_clamped(user_id):
     suggester, not a value to round into range.
     """
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
     before = db.get_user_settings(user_id)["ftp"]
     # Force the stored suggestion outside the policy window.
     with db.connect() as conn:
@@ -1171,10 +1155,7 @@ def test_an_out_of_range_suggestion_is_refused_rather_than_clamped(user_id):
 def test_a_refused_suggestion_is_recorded_as_rejected(user_id):
     """A refused suggestion must not disappear as an accepted audit row."""
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
     before = db.get_user_settings(user_id)["ftp"]
     with db.connect() as conn:
         conn.execute(
@@ -1208,10 +1189,7 @@ def test_a_refused_suggestion_is_recorded_as_rejected(user_id):
 def test_using_a_low_suggestion_confirms_it_through_the_shared_policy(user_id):
     """Use is the rider's confirmation for a 20-50 W suggestion."""
     _manual_evidence(user_id)
-    importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    suggestion = db.pending_ftp_suggestion(user_id)
+    suggestion = _weekly_suggestion(user_id)
     with db.connect() as conn:
         conn.execute(
             "UPDATE ftp_suggestions SET suggested_ftp = ? WHERE id = ?",

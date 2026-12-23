@@ -378,6 +378,8 @@ def test_settings_save_refreshes_profile_weight(client):
 
 def test_ftp_override_set_and_clear_refreshes_profile(client):
     uid = _register(client, "ftp-refresh")
+    # Reset falls back to history; with none it is refused (#540).
+    db.add_ftp_entry(uid, "2026-01-01", 230.0, "manual")
     client.post("/profile/ftp", data={"ftp": "280", "action": "save"})
     assert profile_store.for_user(uid).ftp == pytest.approx(280)
     client.post("/profile/ftp", data={"action": "reset"})

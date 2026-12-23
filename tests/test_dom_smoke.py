@@ -1428,13 +1428,14 @@ def test_ride_finish_late_ramp_result_after_rating_keeps_the_outcome(
     _assert_clean(console_errors, "/ride late ramp after rating")
 
 
-def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
+def test_ride_finish_rating_on_rider_owned_ftp_points_to_weekly_check(
     page, live_server, console_errors
 ):
+    """A typed or ramp-tested FTP: the rating feeds wattracker's suggestion."""
     _open_ride_for_finish(page, live_server)
     page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
-        _FTP_MOVED, ftp_after=200.0, ftp_changed=False,
-        ftp_suggestion={"id": 3, "current_ftp": 200.0, "suggested_ftp": 210.0}))
+        _FTP_MOVED, ftp_after=200.0, ftp_changed=False, ftp_weekly=True,
+        ftp_evidence_banked=True))
     _deliver(page, _FINISHED_FRAME)
     page.wait_for_selector("#rideDoneDialog[open]")
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
@@ -1442,11 +1443,11 @@ def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
     page.evaluate("window.__releaseRpe()")
     page.wait_for_function(
         "() => document.getElementById('rideDoneStatus').textContent"
-        ".includes('suggests 210 W')")
+        ".includes(\"wattracker's suggestion\")")
     status = page.locator("#rideDoneStatus").inner_text()
-    assert "ramp test" in status
-    assert "yourself" not in status
-    _assert_clean(console_errors, "/ride suggestion copy")
+    assert "weekly FTP check" in status
+    assert "counts toward FTP" not in status
+    _assert_clean(console_errors, "/ride weekly-check copy")
 
 
 def test_ride_finish_login_page_reply_is_not_reported_as_saved(

@@ -293,10 +293,32 @@ def current_ftp(
     still refused - see ``asserted_ftp``.
     """
     db.init_db()
-    settings = db.get_user_settings(user_id)
-    override = _asserted_override(user_id, settings)
-    if override is not None:
-        return override
+    stored = _stored_ftp(user_id)
+    if stored is not None:
+        return stored
+    ftp = _current_estimate(passive_ftp_evidence(user_id), now, extra_power)
+    if is_plausible_ftp(ftp):
+        return ftp
+    if ftp > 0:
+        _log.warning(
+            "discarding implausible FTP estimate for user %s: %.3f W "
+            "(floor %.0f W); using default %.0f W",
+            user_id, ftp, FTP_PLAUSIBLE_MIN_WATTS, DEFAULT_FTP,
+        )
+    return DEFAULT_FTP
+
+
+def _stored_ftp(user_id: int, *, include_override: bool = True):
+    """The FTP ``current_ftp`` resolves from storage, or None.
+
+    The override, then the latest ``ftp_history`` row - each only when
+    ``current_ftp`` would actually use it (an assertion inside the human
+    range, an estimate above the plausibility floor).
+    """
+    if include_override:
+        override = _asserted_override(user_id)
+        if override is not None:
+            return override
     latest = db.latest_ftp(user_id)
     if latest and latest.get("ftp_watts", 0) > 0:
         stored = float(latest["ftp_watts"])
@@ -316,16 +338,7 @@ def current_ftp(
                 "ignoring implausible stored FTP estimate for user %s: %.3f W "
                 "(floor %.0f W)", user_id, stored, FTP_PLAUSIBLE_MIN_WATTS
             )
-    ftp = _current_estimate(passive_ftp_evidence(user_id), now, extra_power)
-    if is_plausible_ftp(ftp):
-        return ftp
-    if ftp > 0:
-        _log.warning(
-            "discarding implausible FTP estimate for user %s: %.3f W "
-            "(floor %.0f W); using default %.0f W",
-            user_id, ftp, FTP_PLAUSIBLE_MIN_WATTS, DEFAULT_FTP,
-        )
-    return DEFAULT_FTP
+    return None
 
 
 # Backwards-compatible alias.
@@ -397,7 +410,23 @@ def evaluate_ftp(user_id: int, now: Optional[_dt.datetime] = None) -> bool:
     records.
     """
     db.init_db()
-    now = now or utc_now()
+    before = _training_ftp_watts(user_id)
+    changed = _evaluate_ftp(user_id, now or utc_now())
+    after = _training_ftp_watts(user_id)
+    if changed and after is not None and (before is None or abs(after - before) >= 1.0):
+        # A whole-watt move of the training FTP restarts the weekly check's
+        # clock like any other FTP change (and retires a suggestion judged
+        # against the old number). Sub-watt refreshes do not, or a rider who
+        # imports every day would never reach a weekly check.
+        try:
+            db.record_ftp_clock_reset(user_id, after, "estimated")
+        except Exception:
+            _log.warning("could not reset the FTP check clock for user %s",
+                         user_id, exc_info=True)
+    return changed
+
+
+def _evaluate_ftp(user_id: int, now: _dt.datetime) -> bool:
     override = _asserted_override(user_id)
     if override is not None:
         return _record_asserted_ftp(user_id, float(override), now)
@@ -1359,6 +1388,31 @@ def _training_ftp_watts(user_id: int, path: Optional[str] = None) -> Optional[fl
     return None
 
 
+def rider_owns_ftp(user_id: int, path: Optional[str] = None) -> bool:
+    """True when the training FTP is the rider's own: typed in or ramp-tested.
+
+    Such an FTP only ever moves when the rider accepts a change, and the
+    weekly check's "wattracker's suggestion" is the one way one is offered.
+    """
+    settings = db.get_user_settings(user_id, path=path)
+    if settings.get("ftp") and float(settings["ftp"]) > 0:
+        return True
+    latest = db.latest_ftp(user_id, path=path) or {}
+    return latest.get("source") == RAMP_TEST_SOURCE
+
+
+def has_ftp_basis(user_id: int, *, include_override: bool = True) -> bool:
+    """True once the rider has a stored FTP rather than the placeholder.
+
+    A rider enters one or takes a ramp test before their first ride; until
+    then ``current_ftp`` falls back to ``DEFAULT_FTP`` (or a transient
+    estimate nobody chose), and nothing may be trained or judged against it.
+    ``include_override=False`` asks whether one would remain if the manual
+    override were cleared.
+    """
+    return _stored_ftp(user_id, include_override=include_override) is not None
+
+
 def rate_ride(
     user_id: int, activity_id: int, rpe: int, *, path: Optional[str] = None,
 ) -> dict:
@@ -1383,9 +1437,13 @@ def rate_ride(
         "ftp_after": ftp_before,
         "ftp_changed": False,
         "ftp_suggestion": None,
+        # The rider's FTP is their own, so this rating is an input to the
+        # weekly check (wattracker's suggestion) rather than a step now.
+        "ftp_weekly": False,
     }
     if not target.tunes_ftp:
         return outcome
+    outcome["ftp_weekly"] = rider_owns_ftp(user_id, path)
     if target.kind == "plan":
         workout = db.get_plan_workout(user_id, target.record_id, path=path)
     else:
@@ -2177,16 +2235,17 @@ def _evidence_direction(item: dict) -> int:
     return 0
 
 
-def apply_rpe_ftp_feedback(
+def rpe_feedback_proposal(
     user_id: int, now: Optional[_dt.datetime] = None, *,
     path: Optional[str] = None,
-) -> Optional[float]:
-    """Apply one bounded FTP step from multiple new compliant hard workouts.
+) -> Optional[dict]:
+    """What the per-workout RPE feedback proposes from unconsumed ratings.
 
-    Expected effort is type- and dose-aware: VO2 RPE 9 is neutral and threshold
-    and sweet-spot RPE 8 are neutral for a session that delivered its full time
-    in zone, scaled down for one that fell short (see ``_neutral_rpe``).
-    Evidence is consumed in reversible batches.
+    Pure: reads, never writes. Expected effort is type- and dose-aware: VO2
+    RPE 9 is neutral and threshold and sweet-spot RPE 8 are neutral for a
+    session that delivered its full time in zone, scaled down for one that fell
+    short (see ``_neutral_rpe``). It takes ``FTP_FEEDBACK_MIN_WORKOUTS``
+    ratings on the same side of neutral to propose anything.
 
     The step size is driven by how far RPE sits from neutral, not by the
     workout's own realized wattage: an ERG-controlled ride tracks its target
@@ -2196,22 +2255,15 @@ def apply_rpe_ftp_feedback(
     rider needs this to catch. Wattage evidence still applies (via max()) so a
     genuinely higher realized effort (e.g. non-ERG, free ride) isn't ignored.
 
-    A rider who has set a manual FTP gets a *suggestion* instead: the same
-    evidence, the same arithmetic, filed via ``db.record_ftp_suggestion`` for
-    them to accept or dismiss. The training FTP never moves on its own while a
-    manual value is set - the point of setting one is that the rider decides -
-    but the evidence they gave is no longer thrown away. Returns the new FTP
-    when one was applied, and None otherwise (including the manual case, where
-    by definition nothing was applied).
+    Returns None when there is no basis or not enough agreeing evidence, else
+    ``current``, ``proposed``, ``ftp_date``, ``rider_owned`` (a manual or
+    ramp-test FTP), the ``chosen`` evidence rows and their ``summary``.
     """
     now = now or utc_now()
     settings = db.get_user_settings(user_id, path=path)
     latest = db.latest_ftp(user_id, path=path)
     # A measured ramp test is the rider's own number just as a typed one is,
-    # and accepting one deliberately clears ``user_settings.ftp`` - so keying
-    # this on the setting alone dropped that rider into a gap where the
-    # training FTP could not move AND no suggestion was ever filed. They would
-    # be told nothing while their evidence drifted away from the measurement.
+    # and accepting one deliberately clears ``user_settings.ftp``.
     measured = (latest or {}).get("source") == RAMP_TEST_SOURCE
     manual = bool(settings.get("ftp") and float(settings["ftp"]) > 0)
     if manual or measured:
@@ -2248,20 +2300,41 @@ def apply_rpe_ftp_feedback(
         return None
     limit = current * FTP_FEEDBACK_MAX_STEP
     updated = max(50.0, min(600.0, current + max(-limit, min(limit, desired - current))))
-    updated = round(updated, 1)
-    delta = round(updated - current, 1)
-    if manual or measured:
-        # A stated number and a measured one are both the rider's own, and
-        # neither moves on its own - but the evidence is filed as a suggestion
-        # rather than thrown away. Consume it either way: a suggestion the
-        # rider dismisses must not reappear from the same workouts, and
-        # evidence that implies no change has still been used up.
-        db.record_ftp_suggestion(
-            user_id, ftp_date, current, updated, chosen,
-            summary=[_evidence_summary(e) for e in chosen],
-            path=path,
-        )
+    return {
+        "current": current,
+        "proposed": round(updated, 1),
+        "ftp_date": ftp_date,
+        "rider_owned": manual or measured,
+        "chosen": chosen,
+        "summary": [_evidence_summary(e) for e in chosen],
+    }
+
+
+def apply_rpe_ftp_feedback(
+    user_id: int, now: Optional[_dt.datetime] = None, *,
+    path: Optional[str] = None,
+) -> Optional[float]:
+    """Apply one bounded FTP step from multiple new compliant hard workouts.
+
+    Only for a rider on an ESTIMATED FTP; the arithmetic is
+    ``rpe_feedback_proposal``'s, and evidence is consumed in reversible
+    batches. A rider whose FTP is their own - typed in or measured by a ramp
+    test, which every rider now starts with - gets nothing from here: their
+    ratings are one input to the weekly check (``ftp_check``), whose result is
+    the single "wattracker's suggestion". This function used to file a second,
+    competing suggestion for them; the ratings now stay unconsumed, and the
+    weekly check logs what this would have proposed beside its own answer so
+    ramp tests can later score the two. Returns the new FTP when one was
+    applied, and None otherwise.
+    """
+    proposal = rpe_feedback_proposal(user_id, now, path=path)
+    if proposal is None or proposal["rider_owned"]:
         return None
+    current = proposal["current"]
+    updated = proposal["proposed"]
+    chosen = proposal["chosen"]
+    ftp_date = proposal["ftp_date"]
+    delta = round(updated - current, 1)
     if abs(updated - current) < 0.1:
         batch = db.apply_feedback_batch(
             user_id, ftp_date, current, 0.0, chosen, path=path,

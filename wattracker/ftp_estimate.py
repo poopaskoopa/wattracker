@@ -6,9 +6,11 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
 [0, 1] and a one-line reason the rider can read:
 
 1. **Power-duration** - a Critical Power fit over the best 2-20 minute
-   efforts. The anchor: when it shows power above the current FTP, that is
-   direct evidence. Training efforts are rarely maximal, though, so a fit well
-   BELOW the current FTP is treated as uninformative rather than as a decline.
+   efforts. The anchor: when it shows power at or above the current FTP, that
+   is direct evidence. Training efforts are rarely maximal, so they are only a
+   lower bound: a fit BELOW the current FTP is uninformative, never a decline,
+   and two separate rides must each reach the current FTP's curve, so a single
+   ride (or a sensor glitch inside one) cannot raise FTP on its own.
 2. **Heart-rate efficiency** - heart rate at matched power on steady
    sub-threshold sections, recent fortnight against the five weeks before it.
    Lower HR for the same power means more aerobic power, and so does less HR
@@ -17,9 +19,17 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
    illness, fatigue) is discounted rather than trusted.
 3. **RPE vs expected strain** - each rated ride's intensity factor and duration
    predict an RPE; a rider who keeps reporting easier than predicted has an
-   FTP that is too low, and the reverse.
+   FTP that is too low, and the reverse. The prediction is anchored to the
+   same neutral RPE as the per-workout feedback (``importer._neutral_rpe``:
+   RPE 8 for a full-dose threshold session).
 4. **Cadence stability near threshold** - steadier cadence and more time held
-   near threshold. A small nudge only.
+   near threshold. Computed and logged with every check, but weighted 0 in the
+   blend until real ramp tests show it predicts anything.
+
+Power samples above ``POWER_SPIKE_W`` (dropouts and spikes such as a 65535 W
+reading) are discarded before any signal reads the stream, and an effort far
+above what the current FTP makes possible is treated as a sensor fault. A
+signal that moves FTP needs at least two rides that agree on the direction.
 
 The blend weights each signal by confidence, shrinks the move toward the
 current FTP when overall confidence is low, and caps the weekly change at
@@ -44,11 +54,20 @@ RECENT_DAYS = 14            # "recent" vs "baseline" split for trend signals
 WEEKLY_CAP = 0.03           # +/-3% per weekly check
 LOW_CONFIDENCE = 0.35       # combined confidence below this is flagged
 FULL_CONFIDENCE = 0.6       # combined confidence at which no shrinkage applies
+MIN_AGREEING_RIDES = 2      # rides that must point the same way to move FTP
+
+# No human sustains this for even a second inside a 2-20 minute effort; a
+# sample above it is a dropout spike (a 16-bit 65535 W reading) or a fault.
+POWER_SPIKE_W = 2000.0
 
 # Signal 1: power-duration
 PD_DURATIONS = (120, 180, 300, 600, 900, 1200)
 PD_AGE_DISCOUNT_PER_DAY = 0.0015  # an effort 7 weeks old counts ~7% lower
 CP_TO_FTP = 0.96
+# A best effort above this multiple of the current FTP for its duration is a
+# sensor fault, not a breakthrough: even a badly underestimated FTP is not off
+# by this much, and the weekly cap means the truth is reached anyway.
+PD_MAX_RATIO = {120: 2.5, 180: 2.2, 300: 2.0, 600: 1.7, 900: 1.6, 1200: 1.5}
 
 # Signal 2: heart-rate efficiency
 HR_BLOCK_S = 300
@@ -58,17 +77,22 @@ HR_STEADY_MAX_IF = 0.90
 HR_STEADY_MAX_CV = 0.12
 HR_ANOMALY_MIN_BPM = 8.0
 HR_ANOMALY_WEIGHT = 0.2
-HR_MAX_SHIFT = 0.08
+HR_MAX_SHIFT = 0.05
 DECOUPLING_MIN_S = 2400
 DECOUPLING_STEADY_FRACTION = 0.7
 DECOUPLING_GAIN = 0.003   # +0.3% FTP per point of decoupling improvement
 DECOUPLING_MAX_NUDGE = 0.015
 
-# Signal 3: RPE vs expected strain. Expected RPE = 9.5 * IF^2.32 * hours^0.19,
-# calibrated so an hour at IF 0.65 reads ~3.5, at 0.85 ~6.5 and at 1.0 ~9.5,
-# and three hours at IF 0.75 ~6.
-RPE_SCALE = 9.5
+# Signal 3: RPE vs expected strain. Expected RPE = SCALE * IF^2.32 * hours^0.19.
+# SCALE is pinned to the per-workout feedback's own neutral: the planner's
+# full-dose 60-minute threshold session (36 min in zone, IF 0.844) is RPE 8,
+# exactly as ``importer._neutral_rpe`` has it. That puts an hour at IF 0.65 at
+# ~4.4 and a 60-minute VO2max session (IF 0.877) at ~8.8 (neutral 9). A ride
+# linked to a typed hard workout uses ``_neutral_rpe`` itself (``Ride.neutral_rpe``).
+RPE_THRESHOLD_SESSION_IF = 0.844
+RPE_NEUTRAL_THRESHOLD = 8.0
 RPE_IF_EXPONENT = 2.32
+RPE_SCALE = RPE_NEUTRAL_THRESHOLD / RPE_THRESHOLD_SESSION_IF ** RPE_IF_EXPONENT
 RPE_HOURS_EXPONENT = 0.19
 RPE_MIN_DURATION_S = 1200
 RPE_MIN_IF = 0.5
@@ -81,11 +105,14 @@ CAD_MAX_IF = 1.05
 CAD_MAX_NUDGE = 0.01
 
 # Relative weight of each signal in the blend, on top of its confidence.
+# Retuned after a three-ride backtest against ramp tests (n=3: reasoned priors,
+# not proof). Cadence is 0 - still computed and logged per check so future
+# ramp tests can say whether it deserves a weight.
 SIGNAL_WEIGHTS = {
     "power_duration": 1.0,
-    "hr_efficiency": 0.7,
+    "hr_efficiency": 0.5,
     "rpe": 0.7,
-    "cadence": 0.3,
+    "cadence": 0.0,
 }
 
 
@@ -98,6 +125,9 @@ class Ride:
     heartrate: Sequence = ()
     cadence: Sequence = ()
     rpe: Optional[int] = None
+    # The RPE the per-workout feedback expects of this ride at the current
+    # FTP (``importer._neutral_rpe``), when it is a typed hard workout.
+    neutral_rpe: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +136,7 @@ class Signal:
     estimate: Optional[float]
     confidence: float
     reason: str
+    rides: int = 0           # rides behind the estimate
 
     @property
     def weight(self) -> float:
@@ -157,57 +188,131 @@ def _has_channel(values: Sequence) -> bool:
     return arr.size > 0 and bool(np.nanmax(np.nan_to_num(arr, nan=0.0)) > 0)
 
 
+def clean_power(values: Iterable) -> np.ndarray:
+    """A power stream with dropouts and spikes as NaN.
+
+    Missing, non-finite, negative and above-``POWER_SPIKE_W`` samples are all
+    unusable; NaN keeps them out of block means, and ``np.nan_to_num`` turns
+    them into 0 W where a rolling window needs a number.
+    """
+    arr = _arr(values)
+    with np.errstate(invalid="ignore"):
+        bad = ~np.isfinite(arr) | (arr < 0) | (arr > POWER_SPIKE_W)
+    arr[bad] = np.nan
+    return arr
+
+
+def _zeroed(power: np.ndarray) -> list:
+    return np.nan_to_num(power, nan=0.0).tolist()
+
+
+def _require_ftp(current: float) -> float:
+    value = float(current)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"current FTP must be a positive number, not {current!r}")
+    return value
+
+
 # ------------------------------------------------------- 1. power-duration
+def _ride_bests(ride: Ride, current: float, now: _dt.datetime) -> dict:
+    """{duration: age-discounted best power} for one ride, faults removed."""
+    power = clean_power(ride.power or ())
+    if power.size < PD_DURATIONS[0]:
+        return {}
+    stream = _zeroed(power)
+    factor = 1.0 - PD_AGE_DISCOUNT_PER_DAY * _age_days(ride, now)
+    best = {}
+    for d in PD_DURATIONS:
+        if power.size < d:
+            continue
+        raw = best_rolling_power(stream, d)
+        if raw <= 0 or raw > current * PD_MAX_RATIO[d]:
+            continue   # nothing there, or a sensor fault rather than an effort
+        best[d] = raw * factor
+    return best
+
+
+def _combine_bests(per_ride: Sequence[dict]) -> dict:
+    """Best power per duration across rides."""
+    best: dict = {}
+    for bests in per_ride:
+        for d, value in bests.items():
+            if value > best.get(d, 0.0):
+                best[d] = value
+    return best
+
+
+def _pd_fit(best: dict):
+    """(FTP estimate, W' joules or None, basis text) from best efforts, or None."""
+    if len(best) < 3:
+        return None
+    try:
+        cp, wprime = fit_cp_wprime(best)
+        return (cp * CP_TO_FTP, wprime,
+                f"best efforts fit a critical power of {cp:.0f} W")
+    except ValueError:
+        if 1200 not in best:
+            return None
+        return best[1200] * 0.95, None, f"best 20 minutes of {best[1200]:.0f} W"
+
+
+def _ride_reaches(bests: dict, current: float, wprime: Optional[float]) -> bool:
+    """Did this ride alone hold power the current FTP says is out of reach?
+
+    Against the fitted curve moved down to the current FTP (same W', CP at
+    ``current / CP_TO_FTP``); without a curve, the 20-minute rule.
+    """
+    if wprime is None:
+        return bests.get(1200, 0.0) * 0.95 >= current
+    floor_cp = current / CP_TO_FTP
+    return any(value >= floor_cp + wprime / d for d, value in bests.items())
+
+
 def power_duration_signal(
     rides: Sequence[Ride], current: float, now: _dt.datetime
 ) -> Signal:
-    best = {}
-    for ride in rides:
-        power = list(ride.power or ())
-        if len(power) < PD_DURATIONS[0]:
-            continue
-        factor = 1.0 - PD_AGE_DISCOUNT_PER_DAY * _age_days(ride, now)
-        for d in PD_DURATIONS:
-            if len(power) >= d:
-                value = best_rolling_power(power, d) * factor
-                if value > best.get(d, 0.0):
-                    best[d] = value
-    if len(best) < 3:
+    """FTP from the power-duration curve: evidence up, never evidence down.
+
+    Training efforts are a lower bound on what the rider can do - an interval
+    at FTP says FTP is at least that, not that it is exactly that - so the fit
+    counts only when it is AT OR ABOVE the current FTP. Below it, the rider
+    simply did not go all out, and the signal abstains.
+
+    It also takes ``MIN_AGREEING_RIDES`` separate rides that each reached the
+    current FTP's curve on their own, so one hard day, or one ride with a
+    power-meter fault, cannot move FTP by itself.
+    """
+    per_ride = [b for b in (_ride_bests(r, current, now) for r in rides) if b]
+    best = _combine_bests(per_ride)
+    fit = _pd_fit(best)
+    if fit is None:
         return Signal("power_duration", None, 0.0,
-                      "Not enough 2-20 minute efforts in the last 7 weeks "
+                      "Power: not enough 2-20 minute efforts in the last 7 weeks "
                       "to fit a power-duration curve.")
-    try:
-        cp, _ = fit_cp_wprime(best)
-        est = cp * CP_TO_FTP
-        basis = f"best efforts fit a critical power of {cp:.0f} W"
-    except ValueError:
-        if 1200 not in best:
-            return Signal("power_duration", None, 0.0,
-                          "Recent best efforts do not fit a critical-power curve.")
-        est = best[1200] * 0.95
-        basis = f"best 20 minutes of {best[1200]:.0f} W"
+    est, wprime, basis = fit
+    if est < current:
+        return Signal("power_duration", None, 0.0,
+                      f"Power: no efforts at or above your current {current:.0f} W "
+                      f"FTP recently (best fit about {est:.0f} W). Training "
+                      f"efforts are rarely all-out, so this is not read as a drop.")
+    agreeing = sum(1 for b in per_ride if _ride_reaches(b, current, wprime))
+    if agreeing < MIN_AGREEING_RIDES:
+        return Signal("power_duration", None, 0.0,
+                      f"Power: best efforts fit an FTP of about {est:.0f} W, but "
+                      f"only {agreeing} ride reached your current {current:.0f} W "
+                      f"on its own; it takes {MIN_AGREEING_RIDES} that agree.",
+                      rides=agreeing)
     coverage = len(best) / float(len(PD_DURATIONS))
-    ratio = est / current if current > 0 else 1.0
-    if ratio >= 1.0:
-        return Signal("power_duration", est, 0.85 * coverage,
-                      f"Power: {basis}, an FTP of about {est:.0f} W - "
-                      f"above your current {current:.0f} W.")
-    if ratio >= 0.95:
-        return Signal("power_duration", est, 0.6 * coverage,
-                      f"Power: {basis}, an FTP of about {est:.0f} W - "
-                      f"in line with your current {current:.0f} W.")
-    # Training efforts are a lower bound on what the rider can do; a fit well
-    # below FTP usually means they did not go all out, not that FTP fell.
-    return Signal("power_duration", None, 0.0,
-                  f"Power: no near-maximal 2-20 minute efforts recently "
-                  f"(best fit about {est:.0f} W), so power alone cannot tell "
-                  f"whether FTP dropped.")
+    return Signal("power_duration", est, 0.85 * coverage,
+                  f"Power: {basis}, an FTP of about {est:.0f} W - at or above "
+                  f"your current {current:.0f} W ({agreeing} rides).",
+                  rides=agreeing)
 
 
 # --------------------------------------------------- 2. heart-rate efficiency
 def _steady_blocks(ride: Ride, current: float):
     """(power, hr) per steady sub-threshold 5-minute block of one ride."""
-    p = _arr(ride.power)
+    p = clean_power(ride.power)
     h = _arr(ride.heartrate)
     n = min(p.size, h.size)
     blocks = []
@@ -232,7 +337,7 @@ def _steady_blocks(ride: Ride, current: float):
 def _ride_decoupling(ride: Ride, steady: int, possible: int) -> Optional[float]:
     if possible <= 0 or steady / possible < DECOUPLING_STEADY_FRACTION:
         return None
-    p = list(ride.power)[HR_WARMUP_S:]
+    p = _zeroed(clean_power(ride.power))[HR_WARMUP_S:]
     h = list(ride.heartrate)[HR_WARMUP_S:]
     return aerobic_decoupling(p, h, min_seconds=DECOUPLING_MIN_S)
 
@@ -258,7 +363,7 @@ def hr_efficiency_signal(
             if dec is not None:
                 recent_dec.append(dec)
     n_recent = sum(len(b) for _, b in recent_rides)
-    if len(base) < 6 or n_recent < 3:
+    if len(base) < 6 or n_recent < 3 or len(recent_rides) < MIN_AGREEING_RIDES:
         return Signal("hr_efficiency", None, 0.0,
                       "Heart rate: not enough steady rides with heart rate in "
                       "both the last 2 weeks and the 5 weeks before to compare.")
@@ -305,6 +410,14 @@ def hr_efficiency_signal(
     shift = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, shift))
     nudge = 0.0
     dec_note = ""
+    conf = 0.6 * conf_scale * min(1.0, n_recent / 12.0) * min(1.0, len(base) / 12.0)
+    agreeing = sum(1 for x in shifts if x * shift > 0)
+    if shift != 0 and agreeing < MIN_AGREEING_RIDES:
+        # One ride pointing a direction is a day, not a trend.
+        return Signal("hr_efficiency", float(current), 0.5 * conf,
+                      f"Heart rate: {detail}, but only {agreeing} recent ride"
+                      f"{'' if agreeing == 1 else 's'} point that way; holding.",
+                      rides=len(recent_rides))
     if base_dec and recent_dec:
         improvement = float(np.mean(base_dec)) - float(np.mean(recent_dec))
         nudge = max(-DECOUPLING_MAX_NUDGE,
@@ -314,7 +427,6 @@ def hr_efficiency_signal(
                         f"{float(np.mean(recent_dec)):.1f}% vs "
                         f"{float(np.mean(base_dec)):.1f}% before")
     est = current * (1.0 + shift + nudge)
-    conf = 0.6 * conf_scale * min(1.0, n_recent / 12.0) * min(1.0, len(base) / 12.0)
     anomaly_note = ""
     if anomalous:
         anomaly_note = (f"; {anomalous} ride{'s' if anomalous != 1 else ''} with "
@@ -322,45 +434,75 @@ def hr_efficiency_signal(
                         f"or fatigue?) counted less")
     return Signal("hr_efficiency", est, conf,
                   f"Heart rate: {detail} ({(shift + nudge) * 100:+.1f}%)"
-                  f"{dec_note}{anomaly_note}.")
+                  f"{dec_note}{anomaly_note}.", rides=len(recent_rides))
 
 
 # ------------------------------------------------------ 3. RPE vs strain
-def expected_rpe(intensity: float, duration_s: float) -> float:
+def expected_rpe(intensity: float, duration_s: float, scale: float = RPE_SCALE) -> float:
     """The RPE a ride of this intensity factor and duration should feel like."""
     hours = max(duration_s, 1.0) / 3600.0
-    value = RPE_SCALE * max(intensity, 0.0) ** RPE_IF_EXPONENT * hours ** RPE_HOURS_EXPONENT
+    value = scale * max(intensity, 0.0) ** RPE_IF_EXPONENT * hours ** RPE_HOURS_EXPONENT
     return max(1.0, min(10.0, value))
 
 
-def implied_intensity(rpe: float, duration_s: float) -> float:
+def implied_intensity(rpe: float, duration_s: float, scale: float = RPE_SCALE) -> float:
     """Inverse of ``expected_rpe``: the IF a reported RPE says the ride was."""
     hours = max(duration_s, 1.0) / 3600.0
-    return (float(rpe) / (RPE_SCALE * hours ** RPE_HOURS_EXPONENT)) ** (1.0 / RPE_IF_EXPONENT)
+    return (float(rpe) / (scale * hours ** RPE_HOURS_EXPONENT)) ** (1.0 / RPE_IF_EXPONENT)
 
 
 def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Signal:
+    """FTP from how hard rides felt against how hard they should have felt.
+
+    A ride linked to a typed hard workout is expected to feel like its own
+    ``neutral_rpe`` (the per-workout feedback's number); the curve is rescaled
+    for that ride so its neutral rating implies exactly the current FTP. Any
+    other ride uses the curve as calibrated, which agrees with that neutral
+    for a full-dose threshold session.
+
+    Past a full threshold dose the curve keeps climbing, but the per-workout
+    feedback never expects more than its neutral there ("extra time in zone is
+    a different stimulus, not proof"). So for such a ride every rating from
+    that neutral up to the curve's value reads as neutral: below it says FTP is
+    low, above the curve says it is high.
+    """
     ratios, weights, gaps = [], [], []
     for ride in rides:
         if ride.rpe is None or not 1 <= int(ride.rpe) <= 10:
             continue
         if ride.duration_s < RPE_MIN_DURATION_S or not _has_channel(ride.power):
             continue
-        npw = normalized_power([0.0 if v is None else v for v in ride.power])
-        intensity = npw / current if current > 0 else 0.0
+        npw = normalized_power(_zeroed(clean_power(ride.power)))
+        intensity = npw / current
         if intensity < RPE_MIN_IF:
             continue
-        implied_ftp = npw / implied_intensity(int(ride.rpe), ride.duration_s)
-        ratio = max(1 - RPE_RIDE_CLAMP, min(1 + RPE_RIDE_CLAMP, implied_ftp / current))
+        rpe = int(ride.rpe)
+        hours = ride.duration_s / 3600.0
+        # Unclamped, so it inverts exactly.
+        curve = RPE_SCALE * intensity ** RPE_IF_EXPONENT * hours ** RPE_HOURS_EXPONENT
+        if ride.neutral_rpe is not None and 1 <= float(ride.neutral_rpe) <= 10:
+            low = high = float(ride.neutral_rpe)
+        else:
+            low, high = min(curve, RPE_NEUTRAL_THRESHOLD), curve
+        if rpe < low:
+            expected = low
+        elif rpe > high:
+            expected = high
+        else:
+            expected = float(rpe)        # inside the neutral band
+        # The curve rescaled through ``expected`` at this ride's intensity,
+        # inverted at the reported RPE: the FTP that makes it feel like that.
+        implied = (expected / rpe) ** (1.0 / RPE_IF_EXPONENT)
+        ratio = max(1 - RPE_RIDE_CLAMP, min(1 + RPE_RIDE_CLAMP, implied))
         w = recency_weight(_age_days(ride, now))
         w *= min(1.0, (intensity - RPE_MIN_IF) / 0.25)
-        if int(ride.rpe) in (1, 10):   # the scale's ends are censored
+        if rpe in (1, 10):   # the scale's ends are censored
             w *= 0.5
         if w <= 0:
             continue
         ratios.append(ratio)
         weights.append(w)
-        gaps.append(expected_rpe(intensity, ride.duration_s) - int(ride.rpe))
+        gaps.append(expected - rpe)
     if len(ratios) < 2:
         return Signal("rpe", None, 0.0,
                       "Effort ratings: fewer than 2 rated rides of 20+ minutes "
@@ -371,6 +513,12 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
     spread = float(np.sqrt(np.average((r - mean) ** 2, weights=w)))
     conf = 0.6 * min(1.0, len(r) / 6.0) * max(0.3, 1.0 - spread / 0.1)
     gap = float(np.average(gaps, weights=w))
+    agreeing = int(np.sum((r - 1.0) * (mean - 1.0) > 0))
+    if mean != 1.0 and agreeing < MIN_AGREEING_RIDES:
+        return Signal("rpe", float(current), 0.5 * conf,
+                      f"Effort ratings: only {agreeing} of {len(r)} rated rides "
+                      f"point {'up' if mean > 1 else 'down'}; holding.",
+                      rides=len(r))
     est = current * mean
     if abs(gap) < 0.3:
         feel = "about as hard as their intensity and duration predict"
@@ -380,12 +528,12 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
         feel = f"{-gap:.1f} points harder than their intensity and duration predict"
     return Signal("rpe", est, conf,
                   f"Effort ratings: {len(r)} rated rides felt {feel} "
-                  f"(FTP about {est:.0f} W).")
+                  f"(FTP about {est:.0f} W).", rides=len(r))
 
 
 # ------------------------------------------------ 4. cadence stability
 def _threshold_cadence_cvs(ride: Ride, current: float) -> List[float]:
-    p = _arr(ride.power)
+    p = clean_power(ride.power)
     c = _arr(ride.cadence)
     n = min(p.size, c.size)
     out = []
@@ -432,6 +580,7 @@ def cadence_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> 
 
 # ------------------------------------------------------------- blend
 def blend(current: float, signals: Sequence[Signal], rides: int = 0) -> Estimate:
+    current = _require_ftp(current)
     usable = [s for s in signals if s.weight > 0]
     if usable:
         total = sum(s.weight for s in usable)
@@ -444,7 +593,10 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0) -> Estimate
     limit = current * WEEKLY_CAP
     capped = abs(raw - current) > limit
     proposed = current + max(-limit, min(limit, raw - current))
-    proposed_w = int(round(proposed))
+    # Whole watts, rounded INSIDE the cap: 217 W + 3% is 223.5, and rounding
+    # that to 224 would be a 3.2% step.
+    proposed_w = min(math.floor(current + limit),
+                     max(math.ceil(current - limit), int(round(proposed))))
     current_w = int(round(current))
     if proposed_w > current_w:
         direction = "up"
@@ -478,6 +630,7 @@ def estimate_ftp_from_rides(
     rides: Iterable[Ride], current_ftp: float, now: _dt.datetime
 ) -> Estimate:
     """Run all four signals over the window and blend them."""
+    current_ftp = _require_ftp(current_ftp)
     window = in_window(rides, now)
     signals = [
         power_duration_signal(window, current_ftp, now),

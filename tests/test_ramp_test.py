@@ -584,8 +584,15 @@ def test_a_measured_rider_still_gets_told_their_ftp_looks_stale(client):
     assert applied is None
     assert db.latest_ftp(uid)["source"] == ramp_test.SOURCE
     assert float(db.latest_ftp(uid)["ftp_watts"]) == pytest.approx(measured)
-    # ...but they are no longer told nothing.
-    assert db.pending_ftp_suggestion(uid) is not None
+    # ...and they are not told nothing: the ratings stay unconsumed for the
+    # weekly check, whose result is the one suggestion (owner decision, #540),
+    # and RPE feedback's own proposal is what that check logs beside it.
+    assert db.pending_ftp_suggestion(uid) is None
+    proposal = importer.rpe_feedback_proposal(
+        uid, dt.datetime.combine(_test_day(), dt.time(20, 0, 0))
+    )
+    assert proposal["rider_owned"] is True
+    assert proposal["proposed"] > measured
 
 
 def test_accepting_clears_a_typed_settings_override(client):
