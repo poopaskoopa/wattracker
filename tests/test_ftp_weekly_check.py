@@ -97,10 +97,10 @@ def test_anomalous_heart_rate_ride_is_discounted():
     clean = fe.hr_efficiency_signal(_hr_history(0), CURRENT, NOW)
     sick = fe.hr_efficiency_signal(_hr_history(0, anomalous_bpm=30), CURRENT, NOW)
     assert "unusually high heart rate" in sick.reason
-    # One feverish ride must not drag FTP down by anything like its own
-    # 30 bpm worth: it is down-weighted to a fifth.
-    undiscounted_shift = (30 / 0.5) / 180  # ~33% for that ride alone
-    assert (clean.estimate - sick.estimate) / CURRENT < undiscounted_shift * 0.25
+    # One feverish ride among four recent ones must not drag FTP down by its
+    # full share: undiscounted it alone pulls the estimate down 8% (the
+    # signal's clamp); down-weighted to a fifth it costs about 2%.
+    assert 0 < (clean.estimate - sick.estimate) / CURRENT < 0.035
 
 
 def test_rides_without_heart_rate_are_skipped():
