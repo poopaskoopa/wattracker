@@ -3,13 +3,16 @@
 See docs/mobile-parity.md. The check itself is scripts/check_android_parity.py;
 these tests pin which paths oblige the `Desktop:`/`Cloud:`/`iOS:`/`Android:`
 lines, which values satisfy them, and that the workflows carrying it stay wired
-the way the doc says. Issue lookups are faked: nothing here uses the network.
+the way the doc says. Issue lookups are faked: nothing here leaves
+this machine.
 """
 
+import http.server
 import importlib.util
 import io
 import re
 import subprocess
+import threading
 import urllib.error
 from pathlib import Path
 
@@ -56,7 +59,12 @@ def problems(body, paths=(SERVER,), exists=None, own=None):
     ("wattracker_connector/client.py", {DESKTOP}),
     ("packaging/wattracker.spec", {DESKTOP}),
     ("wattracker/cloud/desktop_sync.py", {DESKTOP}),
-    ("wattracker/cloud/snapshot.py", {DESKTOP}),
+    ("wattracker/cloud/snapshot.py", {DESKTOP, CLOUD}),
+    ("pyproject.toml", {DESKTOP, CLOUD}),
+    ("Dockerfile", {DESKTOP}),
+    ("docker-compose.yml", {DESKTOP}),
+    ("start.sh", {DESKTOP}),
+    ("stop.sh", {DESKTOP}),
     ("wattracker/cloud/client.py", {DESKTOP, CLOUD}),
     ("wattracker/cloud/credentials.py", {DESKTOP, CLOUD}),
     ("wattracker/cloud/models.py", {DESKTOP, CLOUD}),
@@ -94,6 +102,7 @@ def test_shared_vectors_require_the_block_but_belong_to_no_component():
     "android/app/src/test/java/com/wattracker/android/XTest.kt",
     "android/app/src/androidTest/java/com/wattracker/android/XTest.kt",
     "scripts/ios_release_secrets.py",
+    "scripts/deploy_cloud.py",
     ".github/workflows/ios-release.yml",
 ])
 def test_docs_tests_and_ci_do_not(path):
@@ -101,9 +110,9 @@ def test_docs_tests_and_ci_do_not(path):
     assert parity.check([path], "", known()) is None
 
 
-def test_every_named_cloud_module_exists():
-    # A rename would silently move the file to the Cloud side of the map.
-    for path in parity._DESKTOP_CLOUD_MODULES | parity._SHARED_CLOUD_MODULES:
+def test_every_file_named_in_the_map_exists():
+    # A rename would silently move the file to its directory's component.
+    for path in parity._FILES:
         assert (ROOT / path).is_file(), path
 
 
@@ -120,9 +129,16 @@ def test_every_named_cloud_module_exists():
     "```\ncode\n```\nAndroid: posted on #198",
     "<!-- note -->\nAndroid: n/a - docs only",
     "Android: N/A: 変更なし",
-    # Prose that looks like an impact line does not spoil the real one.
+    # The last line decides, so prose above the block does not spoil it.
     "- Android: now shows the prompt\nAndroid: #198",
-    "Android: #198\n\n- Android: now shows the prompt",
+    "**Android:** #198",
+    "**Android**: posted on #198",
+    "- **Android:** n/a - docs only",
+    "Android: `#198`",
+    "Android: `n/a` - docs only",
+    "**Android:** `n/a`: docs only",
+    "Android: n/a—docs only",
+    "Android: n/a–docs only",
 ])
 def test_lines_that_pass(line):
     exists = known(195, 196, 197, 198, 199, 419, 502)
@@ -151,6 +167,16 @@ def test_lines_that_pass(line):
     "Android: posted on #<N>",
     "Android: posted on #N",
     "Android: other/repo#198",
+    "Android: n/a—",
+    "Android: n/a—<reason>",
+    "Android: `n/a`",
+    "**Android:**",
+    "**Android**:",
+    # The last line decides, so prose cannot stand in for the block.
+    "- Android: fixes the crash from #198\nAndroid: TODO",
+    "- Android: fixes the crash from #198\nAndroid:",
+    "Android: #198\n**Android:**",
+    "Android: #198\n\n- Android: now shows the prompt",
     "Text\n```\nAndroid: posted on #198\n```\nAndroid:",
     "Text\n```\nAndroid: posted on #198",
     "Text\n<!-- unclosed\nAndroid: posted on #198",
@@ -164,7 +190,59 @@ def test_lines_that_fail(line):
 def test_each_of_the_four_lines_is_required(component):
     assert problems(block()) == []
     found = problems(block(**{component: None}))
-    assert found == [f"{component}: no `{component}:` line, or nothing after it"]
+    assert found == [f"{component}: the last `{component}:` line is blank, or there is none"]
+
+
+def test_summary_bullets_do_not_answer_for_an_unedited_template():
+    summary = (
+        "- Desktop: this PR adds the prompt\n"
+        "- Cloud: builds on #500\n"
+        "- iOS: same behaviour as #502\n"
+        "- Android: regression came from #198\n"
+    )
+    template = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+    found = problems(summary + template, exists=known(198, 500, 502))
+    assert len(found) == 4 and all("is blank" in p for p in found)
+
+
+@pytest.mark.parametrize("path, component", [
+    ("wattracker/server.py", DESKTOP),
+    ("wattracker/cloud/api.py", CLOUD),
+    ("ios/WatTracker/WatTracker/A.swift", IOS),
+    ("android/app/src/main/java/A.kt", ANDROID),
+])
+def test_na_is_refused_for_a_component_the_diff_changes(path, component):
+    values = {name: "n/a - not affected" for name in parity.COMPONENTS}
+    found = problems(block(**values), paths=[path])
+    assert len(found) == 1
+    assert found[0].startswith(f"{component}: it says `n/a`") and path in found[0]
+    for answer in ("this PR", "#502"):
+        assert problems(block(**{**values, component: answer}), paths=[path]) == []
+
+
+def test_na_refusal_lists_a_few_files():
+    paths = [f"ios/WatTracker/WatTracker/{n}.swift" for n in "ABCDE"]
+    found = problems(block(Desktop="n/a - none", iOS="n/a - none"), paths=paths)
+    assert len(found) == 1
+    assert "A.swift" in found[0] and "D.swift" not in found[0] and "... and 2 more" in found[0]
+
+
+def test_files_used_on_both_sides_need_one_of_the_two():
+    paths = ["wattracker/cloud/models.py"]
+    na = "n/a - not affected"
+    found = problems(block(Desktop=na, Cloud=na), paths=paths)
+    assert len(found) == 1 and found[0].startswith("Desktop, Cloud: both say `n/a`")
+    assert "wattracker/cloud/models.py" in found[0]
+    assert problems(block(Desktop="this PR", Cloud=na), paths=paths) == []
+    assert problems(block(Desktop=na, Cloud="this PR"), paths=paths) == []
+    assert problems(block(Desktop=na, Cloud="#502"), paths=paths) == []
+
+
+@pytest.mark.parametrize("path", ["pyproject.toml", "tests/vectors/pairing_code_v1.json"])
+def test_some_files_require_the_block_but_force_no_answer(path):
+    na = "n/a - tooling only"
+    assert len(problems("", paths=[path])) == 4
+    assert problems(block(Desktop=na, Cloud=na, iOS=na, Android=na), paths=[path]) == []
 
 
 def test_all_problems_are_reported_together():
@@ -173,7 +251,7 @@ def test_all_problems_are_reported_together():
     assert "must be `this PR`" in found[0]
     assert "changes no Cloud product files" in found[1]
     assert "#999 is not an issue or pull request" in found[2]
-    assert "no `Android:` line" in found[3]
+    assert "last `Android:` line is blank" in found[3]
 
 
 @pytest.mark.parametrize("path, component, valid", [
@@ -189,10 +267,11 @@ def test_all_problems_are_reported_together():
     ("tests/vectors/pairing_code_v1.json", IOS, False),
 ])
 def test_this_pr_must_match_the_diff(path, component, valid):
-    values = {name: "n/a - not affected" for name in parity.COMPONENTS}
-    for spelling in ("this PR", "This pr.", "this PR (the client half)"):
+    values = {name: "#502" for name in parity.COMPONENTS}
+    for spelling in ("this PR", "This pr.", "`this PR`", "this PR (the client half)"):
         found = problems(block(**{**values, component: spelling}), paths=[path])
         assert (found == []) is valid, (spelling, found)
+        assert valid or f"changes no {component} product files" in found[0]
 
 
 def test_own_number_counts_as_this_pr():
@@ -272,9 +351,38 @@ def test_lookup_missing_deleted_or_transferred(status):
     assert len(opener.requests) == 1
 
 
-def test_lookup_does_not_follow_redirects():
-    # Following one would accept an issue that moved to another repository.
-    assert parity._NoRedirect().redirect_request(None, None, 301, "", {}, "https://x") is None
+def test_default_opener_does_not_follow_redirects():
+    # Following one would accept an issue that moved to another repository, so
+    # this goes through the opener the check really uses, over loopback.
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            moved = self.path.endswith("/7")
+            self.send_response(301 if moved else 200)
+            if moved:
+                self.send_header("Location", "/repositories/2/issues/1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            exists = parity.github_lookup({
+                "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t",
+            })
+            assert exists("8") is True
+            assert exists("7") is False
+        finally:
+            server.shutdown()
+            thread.join()
+    assert asked == ["/repos/o/r/issues/8", "/repos/o/r/issues/7"]
 
 
 @pytest.mark.parametrize("answers, asked", [
@@ -356,6 +464,7 @@ def test_check_failure_names_files_format_and_doc():
                     "  Android: n/a - <reason>\n"):
         assert example in message
     assert "docs/mobile-parity.md" in message
+    assert "last line for each component counts" in message
     # Neither a file name nor the body can start a line with a workflow command.
     assert not re.search(r"(?m)^\s*::", message)
     assert "secret" not in message

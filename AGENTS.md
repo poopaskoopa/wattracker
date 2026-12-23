@@ -460,8 +460,8 @@ is the right outcome.
   #219 did this correctly against #217.
 - Do not start the next item while your PR is unreviewed *if* the next item
   touches the same files. Otherwise carry on; note the dependency in the PR.
-- Answer for all four components in the PR body: `Desktop:`, `Cloud:`, `iOS:`
-  and `Android:`, each `this PR`, `#N` or `n/a <reason>`
+- Answer for all four components at the end of the PR body: `Desktop:`,
+  `Cloud:`, `iOS:` and `Android:`, each `this PR`, `#N` or `n/a <reason>`
   (`docs/mobile-parity.md`; the `android-line` check enforces it).
   - File the follow-up issues those lines reference before the merge, not after.
   - iOS and cloud issues join the work queue through the integrator. Do not

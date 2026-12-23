@@ -27,27 +27,35 @@ import urllib.request
 
 COMPONENTS = ("Desktop", "Cloud", "iOS", "Android")
 
-# wattracker/cloud/ is one package with two sides. Everything in it is Cloud
-# (the server the containers run) except the modules below. The desktop app
-# imports the package too (server.py -> desktop_sync), so a change to a module
-# both sides run counts for either.
-_DESKTOP_CLOUD_MODULES = frozenset({
-    "wattracker/cloud/desktop_sync.py",  # the desktop's sync coordinator
-    "wattracker/cloud/snapshot.py",      # reads the desktop's SQLite database
-})
-_SHARED_CLOUD_MODULES = frozenset({
-    "wattracker/cloud/__init__.py",
-    "wattracker/cloud/client.py",       # sync client; api.py uses its endpoint check
-    "wattracker/cloud/credentials.py",  # writer keychain; admin.py uses its backend
-    "wattracker/cloud/models.py",       # wire models, built by one side, parsed by the other
-    "wattracker/cloud/security.py",     # request signing and its verification
-})
+_EITHER = frozenset({"Desktop", "Cloud"})
+# Exact paths, looked up before _PREFIXES. wattracker/cloud/ is one package with
+# two sides: the server and its operator tools (Cloud), and the sync that the
+# desktop app runs out of it (server.py -> desktop_sync). A file used on both
+# sides may be answered for by either.
+_FILES = {
+    "wattracker/cloud/desktop_sync.py": frozenset({"Desktop"}),
+    "wattracker/cloud/__init__.py": _EITHER,
+    "wattracker/cloud/client.py": _EITHER,       # sync client; api.py uses its endpoint check
+    "wattracker/cloud/credentials.py": _EITHER,  # writer keychain; admin.py uses its backend
+    "wattracker/cloud/models.py": _EITHER,       # wire models, built by one side, parsed by the other
+    "wattracker/cloud/security.py": _EITHER,     # request signing and its verification
+    "wattracker/cloud/snapshot.py": _EITHER,     # publisher; the server loads it through client.py
+    "Dockerfile.cloud": frozenset({"Cloud"}),
+    # The local server's image and launchers.
+    "Dockerfile": frozenset({"Desktop"}),
+    "docker-compose.yml": frozenset({"Desktop"}),
+    "start.sh": frozenset({"Desktop"}),
+    "stop.sh": frozenset({"Desktop"}),
+    # Dependencies of both, beside pytest and packaging settings.
+    "pyproject.toml": _EITHER,
+}
+# Often edited for tooling alone, so a change here does not rule out `n/a`.
+_NEVER_FORCES = frozenset({"pyproject.toml"})
 _PREFIXES = (
     ("ios/", "iOS"),
     ("android/", "Android"),
     ("wattracker/cloud/", "Cloud"),
     ("infra/", "Cloud"),
-    ("Dockerfile.cloud", "Cloud"),
     ("wattracker/", "Desktop"),
     ("wattracker_connector/", "Desktop"),
     ("packaging/", "Desktop"),
@@ -65,9 +73,9 @@ _NOT_PRODUCT = re.compile(
 )
 
 # A line of its own: `<Component>: <value>`, optionally after a list marker so
-# it can sit in a bulleted summary.
+# it can sit in a bulleted list, and optionally with the name in bold.
 _LINE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?(desktop|cloud|ios|android):(.*)$",
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(desktop|cloud|ios|android)(?::\*\*|\*\*:|:)(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 _THIS_PR = re.compile(r"this pr\b", re.IGNORECASE)
@@ -75,9 +83,9 @@ _THIS_PR = re.compile(r"this pr\b", re.IGNORECASE)
 # and `&#39;` is an HTML entity; neither is a reference here.
 _ISSUE_REF = re.compile(r"(?<![\w&])#([0-9]+)(?!\w)")
 # `n/a` and a reason. A bare `n/a`, `n/a.` or `n/abc` is not a reason
-# (`n/a, <reason>` is fine), and neither is a placeholder.
+# (`n/a, <reason>` and `n/a—<reason>` are fine), and neither is a placeholder.
 _NA = re.compile(r"n/a(?!\w)", re.IGNORECASE)
-_NOT_APPLICABLE = re.compile(r"n/a[,:;.]?[ \t]+(.+)", re.IGNORECASE)
+_NOT_APPLICABLE = re.compile(r"n/a(?:[,:;.]?[ \t]+|[—–])(.+)", re.IGNORECASE)
 _PLACEHOLDER = re.compile(r"<[^<>]*>|\b(?:todo|tbd)\b", re.IGNORECASE)
 _WORD = re.compile(r"[^\W_]{2,}|#[0-9]+")
 # Text a reader does not see as a statement: HTML comments (the PR template
@@ -97,7 +105,7 @@ so its description must say what it means for every component. Problems:
 
 {problems}
 
-Put four lines in the description, each on a line of its own, for example:
+End the description with four lines, each on a line of its own, for example:
 
   Desktop: this PR
   Cloud: #<N>
@@ -109,7 +117,11 @@ Each value is one of:
   this PR         this pull request changes that component's product files
   #<N>            the issue or PR in this repository that carries the work
   n/a <reason>    why that component needs nothing
-                  (for example: "n/a - server-only refactor, no client-visible change")
+                  (for example: "n/a - server-only refactor, no client-visible change");
+                  not valid for a component whose product files this one changes
+
+The last line for each component counts, even when it is blank, so put the block
+at the end and nothing that looks like `iOS: ...` after it.
 
 File the follow-up issue first, then reference it. An Android note goes on the
 specific Android screen issue, not the epic. See docs/mobile-parity.md. Edit
@@ -124,10 +136,8 @@ def components_of(path):
     """The components whose product code `path` is part of."""
     if _NOT_PRODUCT.fullmatch(path):
         return frozenset()
-    if path in _DESKTOP_CLOUD_MODULES:
-        return frozenset({"Desktop"})
-    if path in _SHARED_CLOUD_MODULES:
-        return frozenset({"Desktop", "Cloud"})
+    if path in _FILES:
+        return _FILES[path]
     for prefix, component in _PREFIXES:
         if path.startswith(prefix):
             return frozenset({component})
@@ -143,14 +153,17 @@ def product_files(paths):
 
 
 def impact_lines(body):
-    """Every non-empty value given for each component, in body order."""
-    values = {name: [] for name in COMPONENTS}
+    """The value on the last visible line for each component; "" when absent.
+
+    The last line decides even when it is blank: a summary bullet such as
+    "- iOS: same as #502" must not answer for an unfilled block below it.
+    """
+    values = dict.fromkeys(COMPONENTS, "")
     names = {name.lower(): name for name in COMPONENTS}
     visible = _HIDDEN.sub("", (body or "").replace("\r\n", "\n"))
     for match in _LINE.finditer(visible):
-        value = match.group(2).strip()
-        if value:
-            values[names[match.group(1).lower()]].append(value)
+        # Backticks are formatting: "`n/a` - reason" reads as "n/a - reason".
+        values[names[match.group(1).lower()]] = match.group(2).replace("`", "").strip()
     return values
 
 
@@ -159,18 +172,31 @@ def _has_reason(value):
     return bool(match) and bool(_WORD.search(_PLACEHOLDER.sub("", match.group(1))))
 
 
-def _problem(name, value, touched, own_number, exists):
+def _shown(paths, limit):
+    """Paths for the log. ascii(): a newline in one could forge a workflow command."""
+    listed = [ascii(p)[1:-1] for p in paths[:limit]]
+    if len(paths) > limit:
+        listed.append(f"... and {len(paths) - limit} more")
+    return listed
+
+
+def _problem(name, value, paths, own_number, exists):
     """Why `value` does not answer for `name`, or None when it does."""
     refs = list(dict.fromkeys(n.lstrip("0") or "0" for n in _ISSUE_REF.findall(value)))
     not_applicable = bool(_NA.match(value))
     if not_applicable and not _has_reason(value):
         return "`n/a` needs a real reason after it"
+    own_files = [p for p in paths if components_of(p) == {name}]
+    if not_applicable and own_files:
+        return (f"it says `n/a`, but this pull request changes {name} files: "
+                f"{', '.join(_shown(own_files, 3))}. If the change is internal to "
+                f"{name}, `this PR` is the answer")
     this_pr = bool(_THIS_PR.match(value))
     if not (not_applicable or this_pr or refs):
         return "the value must be `this PR`, `#<N>`, or `n/a <reason>`"
     # Naming this pull request's own number is `this PR` by another spelling.
     if this_pr or (not not_applicable and refs == [own_number]):
-        if name not in touched:
+        if not any(name in components_of(p) for p in paths):
             return (f"it says `this PR`, but this pull request changes no {name} "
                     "product files (docs and tests do not count)")
     for number in refs:
@@ -187,8 +213,7 @@ def _problem(name, value, touched, own_number, exists):
 
 
 def find_problems(paths, body, exists, own_number=None):
-    """One message per component that is not answered for."""
-    touched = frozenset().union(*(components_of(p) for p in paths))
+    """Every way the description fails to answer for the components."""
     cache = {}
 
     def lookup(number):
@@ -208,19 +233,19 @@ def find_problems(paths, body, exists, own_number=None):
         return cache[number]
 
     problems = []
-    for name, values in impact_lines(body).items():
-        if not values:
-            problems.append(f"{name}: no `{name}:` line, or nothing after it")
+    values = impact_lines(body)
+    for name, value in values.items():
+        if not value:
+            problems.append(f"{name}: the last `{name}:` line is blank, or there is none")
             continue
-        # One good line is enough: prose such as "- iOS: now shows X" elsewhere
-        # in the description also looks like an impact line. When none is good,
-        # report the last, because the template puts the block at the end.
-        for value in values:
-            problem = _problem(name, value, touched, own_number, lookup)
-            if problem is None:
-                break
-        else:
+        problem = _problem(name, value, paths, own_number, lookup)
+        if problem:
             problems.append(f"{name}: {problem}")
+    either = [p for p in paths if components_of(p) == _EITHER and p not in _NEVER_FORCES]
+    if either and all(_NA.match(values[name]) for name in _EITHER):
+        problems.append("Desktop, Cloud: both say `n/a`, but this pull request changes files "
+                        f"used on both sides: {', '.join(_shown(either, 3))}. At least one "
+                        "must be `this PR` or `#<N>`")
     return problems
 
 
@@ -300,10 +325,7 @@ def check(paths, body, exists, own_number=None):
     problems = find_problems(paths, body, exists, own_number)
     if not problems:
         return None
-    # ascii(): a path may hold a newline, which could forge a workflow command.
-    files = "".join(f"  {ascii(p)[1:-1]}\n" for p in product[:10])
-    if len(product) > 10:
-        files += f"  ... and {len(product) - 10} more\n"
+    files = "".join(f"  {p}\n" for p in _shown(product, 10))
     return FAILURE.format(files=files, problems="\n".join(f"  - {p}" for p in problems))
 
 

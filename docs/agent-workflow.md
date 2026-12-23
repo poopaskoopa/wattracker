@@ -131,13 +131,13 @@ These have all cost real time here before.
 A feature usually starts in one component, and the others fall behind unless
 someone asks. Android most of all: it is built by a human contributor, taksmon,
 who cannot see what an agent changed elsewhere unless someone tells him.
-`docs/mobile-parity.md` is the full rule. For any PR that touches product code
-(`wattracker/`, `wattracker_connector/`, `packaging/`, `infra/`,
-`Dockerfile.cloud`, `ios/`, `android/` or `tests/vectors/`):
+`docs/mobile-parity.md` is the full rule and lists the paths. For any PR that
+touches product code:
 
-- **Put four lines in the PR body**: `Desktop:`, `Cloud:`, `iOS:` and
-  `Android:`, each `this PR`, `#N`, or `n/a <reason>`. CI fails without them,
-  and `gh pr create --body` skips the PR template, so they have to be typed.
+- **End the PR body with four lines**: `Desktop:`, `Cloud:`, `iOS:` and
+  `Android:`, each `this PR`, `#N`, or `n/a <reason>`. The last line for each
+  component counts. CI fails without them, and `gh pr create --body` skips the
+  PR template, so they have to be typed.
 - **File the follow-up issue before referencing it.** `AGENTS.md` says who
   queues it.
 - **Post an Android note** on the matching Android issue (#195 pairing, #196
