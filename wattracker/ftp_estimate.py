@@ -15,8 +15,9 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
    sub-threshold sections, recent fortnight against the five weeks before it.
    Lower HR for the same power means more aerobic power, and so does less HR
    drift (aerobic decoupling) on long steady rides. Rides with no HR are
-   skipped; a ride whose HR is far above what its power predicts (heat,
-   illness, fatigue) is discounted rather than trusted.
+   skipped; a ride more than ``HR_IMPLAUSIBLE_BPM`` off its prediction is left
+   out as a sensor fault or illness, and one well above it but inside that
+   limit (heat, fatigue) is discounted and never counts toward agreement.
 3. **RPE vs expected strain** - each rated ride's intensity factor and duration
    predict an RPE; a rider who keeps reporting easier than predicted has an
    FTP that is too low, and the reverse. The prediction is anchored to the
@@ -27,22 +28,25 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
    blend until real ramp tests show it predicts anything.
 
 Power samples above ``POWER_SPIKE_W`` (dropouts and spikes such as a 65535 W
-reading) are discarded before any signal reads the stream, and an effort far
-above what the current FTP makes possible is treated as a sensor fault. A
-signal that moves FTP needs at least two rides that agree on the direction.
+reading) are discarded, and isolated samples far above the 30 s around them
+are replaced by that local median, before any signal or the floor reads the
+stream. An effort far above what the current FTP makes possible is treated as
+a sensor fault. A signal that moves FTP needs at least two rides that agree on
+the direction.
 
 The blend weights each signal by confidence, shrinks the move toward the
 current FTP when overall confidence is low, and caps the weekly change at
-``WEEKLY_CAP``. One floor sits under it: when ``MIN_AGREEING_RIDES`` rides in
-the last ``RECENT_DAYS`` each held ``FLOOR_FRACTION`` of the current FTP for 20
-minutes, the result cannot go below the current FTP. Sustained work at
-threshold proves the FTP; heart rate and effort ratings alone cannot overrule
-it. Everything here is pure: no database, no clock.
+``WEEKLY_CAP``. One floor sits under it: holding P watts for 20 minutes shows
+an FTP of at least ``FLOOR_FRACTION`` * P, so the result cannot go below that
+for the second-best 20-minute hold of the last ``RECENT_DAYS`` (the second
+best, so one ride cannot set it alone). Everything here is pure: no database,
+no clock.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import math
+import warnings
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, List, Optional, Sequence
 
@@ -59,8 +63,9 @@ WEEKLY_CAP = 0.03           # +/-3% per weekly check
 LOW_CONFIDENCE = 0.35       # combined confidence below this is flagged
 FULL_CONFIDENCE = 0.6       # combined confidence at which no shrinkage applies
 MIN_AGREEING_RIDES = 2      # rides that must point the same way to move FTP
-# The threshold floor: a ride that held this share of the current FTP for
-# FLOOR_HOLD_S (dropouts aside) counts toward it.
+# The 20-minute floor: holding P for FLOOR_HOLD_S shows an FTP of at least
+# FLOOR_FRACTION * P (the standard 20-minute-test conversion). The floor uses
+# the second-best recent hold, so it takes MIN_AGREEING_RIDES rides.
 FLOOR_FRACTION = 0.95
 FLOOR_HOLD_S = 1200
 FLOOR_MIN_VALID = 0.95      # share of the 20 minutes that must be real samples
@@ -68,6 +73,12 @@ FLOOR_MIN_VALID = 0.95      # share of the 20 minutes that must be real samples
 # No human sustains this for even a second inside a 2-20 minute effort; a
 # sample above it is a dropout spike (a 16-bit 65535 W reading) or a fault.
 POWER_SPIKE_W = 2000.0
+# Under that cutoff, a sample this many times the median of the 30 s around it
+# is a spike, not an effort. The median is taken as at least
+# SPIKE_MEDIAN_MIN_W so a pedal stroke after coasting (median 0 W) is kept.
+SPIKE_MEDIAN_RATIO = 2.5
+SPIKE_MEDIAN_WINDOW_S = 31
+SPIKE_MEDIAN_MIN_W = 100.0
 
 # Signal 1: power-duration
 PD_DURATIONS = (120, 180, 300, 600, 900, 1200)
@@ -87,10 +98,14 @@ HR_STEADY_MAX_CV = 0.12
 HR_ANOMALY_MIN_BPM = 8.0
 HR_ANOMALY_WEIGHT = 0.2
 # Heart rate at matched power does not move this far in a fortnight from
-# fitness: a shift this large is a strap fault, illness or heat, and the
-# signal abstains rather than read it as a change in FTP.
+# fitness: a ride this far off is a strap fault, illness or heat, and is left
+# out (per ride, before averaging) rather than read as a change in FTP.
 HR_IMPLAUSIBLE_BPM = 12.0
 HR_IMPLAUSIBLE_EF = 0.08    # the same limit for the power-per-beat fallback
+# A ride's own offset must round to at least 1 bpm (or 0.3% in power per
+# beat) before it counts as pointing a direction.
+HR_POINT_MIN_BPM = 0.5
+HR_POINT_MIN_EF = 0.003
 HR_MAX_SHIFT = 0.05
 DECOUPLING_MIN_S = 2400
 DECOUPLING_STEADY_FRACTION = 0.7
@@ -207,17 +222,38 @@ def _has_channel(values: Sequence) -> bool:
     return arr.size > 0 and bool(np.nanmax(np.nan_to_num(arr, nan=0.0)) > 0)
 
 
+def _rolling_median(arr: np.ndarray, window: int) -> np.ndarray:
+    """Centred NaN-aware rolling median; NaN where the window holds no sample."""
+    half = window // 2
+    padded = np.concatenate((np.full(half, np.nan), arr, np.full(half, np.nan)))
+    view = np.lib.stride_tricks.sliding_window_view(padded, 2 * half + 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # all-NaN windows
+        return np.nanmedian(view, axis=1)
+
+
 def clean_power(values: Iterable) -> np.ndarray:
-    """A power stream with dropouts and spikes as NaN.
+    """A power stream with dropouts as NaN and spikes replaced.
 
     Missing, non-finite, negative and above-``POWER_SPIKE_W`` samples are all
     unusable; NaN keeps them out of block means, and ``np.nan_to_num`` turns
     them into 0 W where a rolling window needs a number.
+
+    A sample more than ``SPIKE_MEDIAN_RATIO`` times the median of the
+    ``SPIKE_MEDIAN_WINDOW_S`` around it is a spike under the absolute cutoff
+    (1999 W in a 150 W ride), and is replaced by that median. A real effort
+    longer than half the window carries its own median with it, so only
+    isolated samples are touched; every signal and the floor read this stream.
     """
     arr = _arr(values)
     with np.errstate(invalid="ignore"):
         bad = ~np.isfinite(arr) | (arr < 0) | (arr > POWER_SPIKE_W)
     arr[bad] = np.nan
+    if arr.size:
+        med = _rolling_median(arr, SPIKE_MEDIAN_WINDOW_S)
+        with np.errstate(invalid="ignore"):
+            spike = arr > SPIKE_MEDIAN_RATIO * np.maximum(med, SPIKE_MEDIAN_MIN_W)
+        arr[spike] = med[spike]
     return arr
 
 
@@ -364,9 +400,19 @@ def _ride_decoupling(ride: Ride, steady: int, possible: int) -> Optional[float]:
 def hr_efficiency_signal(
     rides: Sequence[Ride], current: float, now: _dt.datetime
 ) -> Signal:
+    """FTP from heart rate at matched power, recent fortnight vs before.
+
+    Each recent ride gets its own offset from the baseline. A ride more than
+    ``HR_IMPLAUSIBLE_BPM`` off (either way) is left out as a sensor fault or
+    illness before anything is averaged, so two opposite faults cannot cancel
+    into a clean-looking mean. A ride well above its prediction but inside
+    that limit is anomalous: it counts at ``HR_ANOMALY_WEIGHT`` and never
+    toward the rides that must agree on a direction. A mean offset that rounds
+    to 0 bpm is neutral.
+    """
     base = []                      # (power, hr, weight)
-    recent_rides = []              # (age, [(p, hr)])
-    base_dec, recent_dec = [], []
+    recent_rides = []              # (age, [(p, hr)], decoupling or None)
+    base_dec = []
     for ride in rides:
         if not (_has_channel(ride.heartrate) and _has_channel(ride.power)):
             continue
@@ -378,14 +424,13 @@ def hr_efficiency_signal(
             if dec is not None:
                 base_dec.append(dec)
         elif blocks:
-            recent_rides.append((age, blocks))
-            if dec is not None:
-                recent_dec.append(dec)
-    n_recent = sum(len(b) for _, b in recent_rides)
-    if len(base) < 6 or n_recent < 3 or len(recent_rides) < MIN_AGREEING_RIDES:
+            recent_rides.append((age, blocks, dec))
+    if (len(base) < 6 or sum(len(b) for _, b, _ in recent_rides) < 3
+            or len(recent_rides) < MIN_AGREEING_RIDES):
         return Signal("hr_efficiency", None, 0.0,
                       "Heart rate: not enough steady rides with heart rate in "
                       "both the last 2 weeks and the 5 weeks before to compare.")
+    total = len(recent_rides)
     bp = np.array([b[0] for b in base])
     bh = np.array([b[1] for b in base])
     bw = np.array([b[2] for b in base])
@@ -394,81 +439,110 @@ def hr_efficiency_signal(
         slope, intercept = np.polyfit(bp, bh, 1, w=np.sqrt(bw))
         if not 0.05 <= slope <= 1.5:
             slope = intercept = None
-    anomalous = 0
-    shifts, weights, resids = [], [], []
+
+    # Per recent ride: (age, blocks, dec, offset bpm or None, shift, status)
+    per_ride = []
     if slope is not None:
         resid_sd = max(2.0, float(np.sqrt(np.average(
             (bh - (intercept + slope * bp)) ** 2, weights=bw))))
         threshold = max(2.5 * resid_sd, HR_ANOMALY_MIN_BPM)
-        raw_weights = []
-        for age, blocks in recent_rides:
+        for age, blocks, dec in recent_rides:
             rp = np.array([b[0] for b in blocks])
             rh = np.array([b[1] for b in blocks])
             resid = float(np.mean(rh - (intercept + slope * rp)))
-            w = recency_weight(age) * len(blocks)
-            raw_weights.append(w)
-            if resid > threshold:
-                anomalous += 1
-                w *= HR_ANOMALY_WEIGHT
             # bpm lower at matched power -> watts more at matched HR
-            shifts.append((-resid / slope) / float(np.mean(rp)))
-            weights.append(w)
-            resids.append(resid)
-        raw_resid = float(np.average(resids, weights=raw_weights))
-        if abs(raw_resid) > HR_IMPLAUSIBLE_BPM:
-            return Signal("hr_efficiency", None, 0.0,
-                          f"Heart rate: {abs(raw_resid):.0f} bpm "
-                          f"{'lower' if raw_resid < 0 else 'higher'} at matched "
-                          f"power than 2-7 weeks ago - more than fitness changes "
-                          f"in two weeks, so it reads as a sensor fault or "
-                          f"illness; heart rate is not used this week.",
-                          rides=len(recent_rides))
-        clean = len(recent_rides) - anomalous
-        if anomalous and (anomalous * 2 > len(recent_rides)
-                          or clean < MIN_AGREEING_RIDES):
-            return Signal("hr_efficiency", None, 0.0,
-                          f"Heart rate: {anomalous} of {len(recent_rides)} recent "
-                          f"rides had heart rate well above what their power "
-                          f"predicts (heat, illness or a strap fault?); heart "
-                          f"rate is not used this week.",
-                          rides=len(recent_rides))
-        mean_resid = float(np.average(resids, weights=weights))
-        detail = (f"at matched power your heart rate is "
-                  f"{abs(mean_resid):.0f} bpm {'lower' if mean_resid < 0 else 'higher'} "
-                  f"than 2-7 weeks ago")
-        # The discount is in confidence too, not only in weight relative to
-        # the other recent rides: a week with sick rides in it says less.
-        conf_scale = clean / float(len(recent_rides))
+            shift = (-resid / slope) / float(np.mean(rp))
+            if abs(resid) > HR_IMPLAUSIBLE_BPM:
+                status = "excluded"
+            elif resid > threshold:
+                status = "anomalous"
+            else:
+                status = "clean"
+            per_ride.append((age, blocks, dec, resid, shift, status))
     else:
         ef_base = float(np.average(bp / bh, weights=bw))
-        for age, blocks in recent_rides:
-            ef = float(np.mean([p / h for p, h in blocks]))
-            shifts.append(ef / ef_base - 1.0)
-            weights.append(recency_weight(age) * len(blocks))
-        raw_shift = float(np.average(shifts, weights=weights))
-        if abs(raw_shift) > HR_IMPLAUSIBLE_EF:
-            return Signal("hr_efficiency", None, 0.0,
-                          f"Heart rate: power per heartbeat "
-                          f"{abs(raw_shift) * 100:.0f}% "
-                          f"{'higher' if raw_shift > 0 else 'lower'} than 2-7 "
-                          f"weeks ago - more than fitness changes in two weeks, "
-                          f"so it reads as a sensor fault or illness; heart rate "
-                          f"is not used this week.",
-                          rides=len(recent_rides))
+        for age, blocks, dec in recent_rides:
+            shift = float(np.mean([p / h for p, h in blocks])) / ef_base - 1.0
+            status = "excluded" if abs(shift) > HR_IMPLAUSIBLE_EF else "clean"
+            per_ride.append((age, blocks, dec, None, shift, status))
+
+    kept = [r for r in per_ride if r[5] != "excluded"]
+    excluded = total - len(kept)
+    anomalous = sum(1 for r in kept if r[5] == "anomalous")
+    clean = len(kept) - anomalous
+    limit = (f"{HR_IMPLAUSIBLE_BPM:.0f} bpm" if slope is not None
+             else f"{HR_IMPLAUSIBLE_EF * 100:.0f}% in power per heartbeat")
+    if len(kept) < MIN_AGREEING_RIDES:
+        return Signal("hr_efficiency", None, 0.0,
+                      f"Heart rate: {excluded} of {total} recent rides were "
+                      f"more than {limit} off what their power predicts - more "
+                      f"than fitness changes in two weeks, so they read as a "
+                      f"sensor fault or illness; heart rate is not used this "
+                      f"week.", rides=total)
+    if anomalous and (anomalous * 2 > len(kept) or clean < MIN_AGREEING_RIDES):
+        off = (f" and {excluded} more {'were' if excluded != 1 else 'was'} more "
+               f"than {limit} off" if excluded else "")
+        return Signal("hr_efficiency", None, 0.0,
+                      f"Heart rate: {anomalous} of {total} recent rides had "
+                      f"heart rate well above what their power predicts{off} "
+                      f"(heat, illness or a strap fault?); heart rate is not "
+                      f"used this week.", rides=total)
+
+    weights = [recency_weight(r[0]) * len(r[1])
+               * (HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0) for r in kept]
+    shift = float(np.average([r[4] for r in kept], weights=weights))
+    if slope is not None:
+        mean_resid = float(np.average([r[3] for r in kept], weights=weights))
+        if round(abs(mean_resid)) < 1:
+            shift = 0.0
+            detail = ("at matched power your heart rate is the same as 2-7 "
+                      "weeks ago")
+        else:
+            detail = (f"at matched power your heart rate is "
+                      f"{abs(mean_resid):.0f} bpm "
+                      f"{'lower' if mean_resid < 0 else 'higher'} than 2-7 "
+                      f"weeks ago")
+        # Left-out and anomalous rides cut confidence too, not only their
+        # weight relative to the other recent rides.
+        conf_scale = clean / float(total)
+    else:
         detail = "power per heartbeat compared with 2-7 weeks ago"
-        conf_scale = 0.8
-    shift = float(np.average(shifts, weights=weights))
+        conf_scale = 0.8 * clean / float(total)
     shift = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, shift))
-    nudge = 0.0
-    dec_note = ""
+    n_recent = sum(len(r[1]) for r in kept)
     conf = 0.6 * conf_scale * min(1.0, n_recent / 12.0) * min(1.0, len(base) / 12.0)
-    agreeing = sum(1 for x in shifts if x * shift > 0)
+
+    notes = ""
+    if anomalous:
+        # True by construction: anomalous rides carry HR_ANOMALY_WEIGHT of
+        # their weight in the mean above.
+        notes += (f"; {anomalous} ride{'s' if anomalous != 1 else ''} with "
+                  f"unusually high heart rate for the power (heat, illness or "
+                  f"fatigue?) counted less")
+    if excluded:
+        notes += (f"; {excluded} ride{'s' if excluded != 1 else ''} more than "
+                  f"{limit} off left out as a sensor fault or illness")
+
+    # Only rides with normal heart rate can agree on a direction, and only
+    # when their own offset is big enough to point one (it rounds to >= 1 bpm).
+    def _points(r) -> bool:
+        if r[5] != "clean":
+            return False
+        if r[3] is not None:
+            return abs(r[3]) >= HR_POINT_MIN_BPM and -r[3] * shift > 0
+        return abs(r[4]) >= HR_POINT_MIN_EF and r[4] * shift > 0
+
+    agreeing = sum(1 for r in kept if _points(r))
     if shift != 0 and agreeing < MIN_AGREEING_RIDES:
         # One ride pointing a direction is a day, not a trend.
         return Signal("hr_efficiency", float(current), 0.5 * conf,
-                      f"Heart rate: {detail}, but only {agreeing} recent ride"
-                      f"{'' if agreeing == 1 else 's'} point that way; holding.",
-                      rides=len(recent_rides))
+                      f"Heart rate: {detail}, but only {agreeing} of the "
+                      f"{clean} rides with normal heart rate point that way; "
+                      f"holding{notes}.", rides=total)
+
+    nudge = 0.0
+    dec_note = ""
+    recent_dec = [r[2] for r in kept if r[2] is not None]
     if base_dec and recent_dec:
         improvement = float(np.mean(base_dec)) - float(np.mean(recent_dec))
         nudge = max(-DECOUPLING_MAX_NUDGE,
@@ -478,16 +552,9 @@ def hr_efficiency_signal(
                         f"{float(np.mean(recent_dec)):.1f}% vs "
                         f"{float(np.mean(base_dec)):.1f}% before")
     est = current * (1.0 + shift + nudge)
-    anomaly_note = ""
-    if anomalous:
-        # True by construction: anomalous rides carry HR_ANOMALY_WEIGHT of
-        # their weight and cut the signal's confidence by their share.
-        anomaly_note = (f"; {anomalous} ride{'s' if anomalous != 1 else ''} with "
-                        f"unusually high heart rate for the power (heat, illness "
-                        f"or fatigue?) counted less")
+    pct = f" ({(shift + nudge) * 100:+.1f}%)" if abs(shift + nudge) >= 0.0005 else ""
     return Signal("hr_efficiency", est, conf,
-                  f"Heart rate: {detail} ({(shift + nudge) * 100:+.1f}%)"
-                  f"{dec_note}{anomaly_note}.", rides=len(recent_rides))
+                  f"Heart rate: {detail}{pct}{dec_note}{notes}.", rides=total)
 
 
 # ------------------------------------------------------ 3. RPE vs strain
@@ -657,9 +724,11 @@ def held_for_20(ride: Ride) -> float:
 def threshold_holds(
     rides: Sequence[Ride], current: float, now: _dt.datetime
 ) -> List[float]:
-    """20-minute holds at or near FTP in the last ``RECENT_DAYS``, one per ride.
+    """Best 20-minute hold of each ride in the last ``RECENT_DAYS``.
 
-    A hold above the 20-minute sensor-fault ratio is left out like any other
+    Any hold counts, whatever its share of the current FTP: the floor it sets
+    (``threshold_floor``) is relative to the hold, not to the FTP. A hold
+    above the 20-minute sensor-fault ratio is left out like any other
     implausible effort.
     """
     current = _require_ftp(current)
@@ -668,9 +737,33 @@ def threshold_holds(
         if _age_days(ride, now) > RECENT_DAYS:
             continue
         held = held_for_20(ride)
-        if FLOOR_FRACTION * current <= held <= PD_MAX_RATIO[1200] * current:
+        if 0 < held <= PD_MAX_RATIO[1200] * current:
             holds.append(held)
     return holds
+
+
+def _usable_holds(holds: Iterable[float]) -> List[float]:
+    out = []
+    for h in holds or ():
+        try:
+            value = float(h)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            out.append(value)
+    return sorted(out, reverse=True)
+
+
+def threshold_floor(holds: Iterable[float]) -> Optional[float]:
+    """The lowest FTP the recent 20-minute holds allow, or None.
+
+    ``FLOOR_FRACTION`` of the second-best hold: one ride cannot set the floor
+    on its own. NaN, infinite and non-positive holds are ignored.
+    """
+    usable = _usable_holds(holds)
+    if len(usable) < MIN_AGREEING_RIDES:
+        return None
+    return FLOOR_FRACTION * usable[MIN_AGREEING_RIDES - 1]
 
 
 # ------------------------------------------------------------- blend
@@ -678,9 +771,9 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
           holds: Sequence[float] = ()) -> Estimate:
     """Blend the signals into one proposal.
 
-    ``holds`` are the recent 20-minute efforts at or near FTP
-    (``threshold_holds``); ``MIN_AGREEING_RIDES`` of them put a floor at the
-    current FTP under the result.
+    ``holds`` are the recent 20-minute holds, one per ride
+    (``threshold_holds``); the result cannot go below ``threshold_floor`` of
+    them.
     """
     current = _require_ftp(current)
     usable = [s for s in signals if s.weight > 0]
@@ -692,16 +785,25 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
         blended, confidence = float(current), 0.0
     shrink = min(1.0, confidence / FULL_CONFIDENCE)
     raw = current + (blended - current) * shrink
-    floored = len(holds) >= MIN_AGREEING_RIDES and raw < current
+    floor = threshold_floor(holds)
+    floored = floor is not None and raw < floor
     if floored:
-        raw = float(current)
+        raw = floor
+        ranked_holds = _usable_holds(holds)
+        held = ranked_holds[MIN_AGREEING_RIDES - 1]
+        on = sum(1 for h in ranked_holds if h >= held)
     limit = current * WEEKLY_CAP
     capped = abs(raw - current) > limit
     proposed = current + max(-limit, min(limit, raw - current))
     # Whole watts, rounded INSIDE the cap: 217 W + 3% is 223.5, and rounding
     # that to 224 would be a 3.2% step.
-    proposed_w = min(math.floor(current + limit),
-                     max(math.ceil(current - limit), int(round(proposed))))
+    # And at or above the floor: 0.95 * 190 W is 180.5, and round() makes
+    # that 180.
+    hi = math.floor(current + limit)
+    lo = math.ceil(current - limit)
+    if floor is not None:
+        lo = max(lo, min(hi, math.ceil(floor - 1e-9)))
+    proposed_w = min(hi, max(lo, int(round(proposed))))
     current_w = int(round(current))
     if proposed_w > current_w:
         direction = "up"
@@ -713,11 +815,8 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
     ranked = sorted(usable, key=lambda s: s.weight, reverse=True)
     reasons = [s.reason for s in ranked[:3]]
     if floored:
-        reasons.insert(0, (
-            f"Held {min(holds):.0f} W for 20 min on {len(holds)} rides in the "
-            f"last {RECENT_DAYS} days, at or near your {current:.0f} W FTP. "
-            f"Sustained work at threshold proves the FTP, so heart rate and "
-            f"effort ratings alone cannot lower it."))
+        reasons.insert(0, f"Held {held:.0f} W for 20 min on {on} rides "
+                          f"→ FTP at least {floor:.0f} W.")
     if capped:
         reasons.append(f"Change limited to {WEEKLY_CAP * 100:.0f}% per week "
                        f"(the evidence points to about {raw:.0f} W).")

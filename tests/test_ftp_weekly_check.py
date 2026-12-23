@@ -94,13 +94,14 @@ def test_unchanged_heart_rate_keeps_estimate():
 
 
 def test_anomalous_heart_rate_ride_is_discounted():
-    clean = fe.hr_efficiency_signal(_hr_history(0), CURRENT, NOW)
-    sick = fe.hr_efficiency_signal(_hr_history(0, anomalous_bpm=30), CURRENT, NOW)
+    """A ride 10 bpm high (inside the 12 bpm fault limit) among three 4 bpm
+    high ones counts at a fifth of its weight: undiscounted it would move the
+    estimate a further ~1.7%, discounted ~0.5%."""
+    clean = fe.hr_efficiency_signal(_hr_history(+4), CURRENT, NOW)
+    sick = fe.hr_efficiency_signal(_hr_history(+4, anomalous_bpm=10), CURRENT, NOW)
     assert "unusually high heart rate" in sick.reason
-    # One feverish ride among four recent ones must not drag FTP down by its
-    # full share: undiscounted it alone pulls the estimate down 8% (the
-    # signal's clamp); down-weighted to a fifth it costs about 2%.
-    assert 0 < (clean.estimate - sick.estimate) / CURRENT < 0.035
+    assert "counted less" in sick.reason
+    assert 0 < (clean.estimate - sick.estimate) / CURRENT < 0.01
 
 
 def test_rides_without_heart_rate_are_skipped():
@@ -890,25 +891,29 @@ def _at_ftp_rides(recent_rpe, recent_hr_bump, recent_days=(2, 5, 9, 12)):
 
 @pytest.mark.parametrize("rpe, bump", [(9, 5), (10, 0), (10, 5), (8, 5)])
 def test_riding_at_ftp_floors_the_result_against_hr_and_rpe(rpe, bump):
-    est = fe.estimate_ftp_from_rides(_at_ftp_rides(rpe, bump), 200.0, NOW)
-    assert est.direction == "unchanged"
-    assert est.proposed_ftp == 200.0
-    assert est.reasons[0].startswith("Held 200 W for 20 min on 4 rides")
+    """Revision 4: holding 200 W for 20 minutes shows FTP >= 190 W, not >=
+    200 W. Hotter, harder-rated rides may take one capped step this week, and
+    repeated weekly checks on the same rides stop at the floor."""
+    rides = _at_ftp_rides(rpe, bump)
+    est = fe.estimate_ftp_from_rides(rides, 200.0, NOW)
+    assert est.proposed_ftp >= 194.0
+    current = 200.0
+    for _ in range(8):
+        current = fe.estimate_ftp_from_rides(rides, current, NOW).proposed_ftp
+    assert current >= 190.0
 
 
 def test_floor_needs_two_recent_threshold_rides():
     """One hold is a day, and holds older than a fortnight are not current:
     neither stops HR and RPE evidence from lowering FTP."""
-    down = [fe.Signal("rpe", 185.0, 0.6, "hard"),
-            fe.Signal("hr_efficiency", 185.0, 0.6, "hr high")]
-    assert fe.blend(200.0, down, holds=[200.0]).direction == "down"
-    assert fe.blend(200.0, down, holds=[200.0, 200.0]).direction == "unchanged"
+    down = [fe.Signal("rpe", 170.0, 0.6, "hard"),
+            fe.Signal("hr_efficiency", 170.0, 0.6, "hr high")]
+    # 192 W FTP, evidence at 170 W: the cap alone allows 187 W.
+    assert fe.blend(192.0, down, holds=[200.0]).proposed_ftp == 187.0
+    # Two 200 W holds: FTP is at least 190 W.
+    assert fe.blend(192.0, down, holds=[200.0, 200.0]).proposed_ftp == 190.0
     one_recent = _at_ftp_rides(10, 5, recent_days=(2,))
     assert fe.threshold_holds(one_recent, 200.0, NOW) == [200.0]
-    # Under 95% of FTP is not a hold at threshold.
-    easy = [fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=4200,
-                    power=_two_by_twenty(0.94)) for d in (2, 5)]
-    assert fe.threshold_holds(easy, 200.0, NOW) == []
 
 
 def test_floor_never_caps_an_increase():
@@ -942,7 +947,7 @@ def test_most_rides_with_anomalous_hr_make_the_signal_abstain():
 
 def test_one_anomalous_ride_lowers_hr_confidence_in_absolute_terms():
     clean = fe.hr_efficiency_signal(_hr_history(0), CURRENT, NOW)
-    sick = fe.hr_efficiency_signal(_hr_history(0, anomalous_bpm=30), CURRENT, NOW)
+    sick = fe.hr_efficiency_signal(_hr_history(0, anomalous_bpm=10), CURRENT, NOW)
     assert "counted less" in sick.reason
     assert sick.confidence < clean.confidence * 0.8
 
@@ -971,3 +976,200 @@ def test_blend_ignores_non_finite_signals(bad):
     good = fe.Signal("rpe", 210.0, 0.6, "y")
     est = fe.blend(200.0, [fe.Signal("power_duration", bad, 0.9, "x"), good])
     assert est.proposed_ftp == fe.blend(200.0, [good]).proposed_ftp
+
+
+# ============================================================ revision 4
+# Verifier round 4 on #540 (probe scripts h.py, p.py, s.py).
+def _hr_offsets(offsets, watts=(160, 180, 200, 170, 190, 150)):
+    """h.py: the six-ride baseline plus one recent ride per offset (bpm)."""
+    rides = [_steady_ride(20 + i * 4, w, 60 + 0.5 * w)
+             for i, w in enumerate((150, 170, 190, 160, 180, 200))]
+    rides += [_steady_ride(2 + i * 3, watts[i], 60 + 0.5 * watts[i] + off)
+              for i, off in enumerate(offsets)]
+    return rides
+
+
+@pytest.mark.parametrize("offsets", [(-30, -30, 20, 20), (-13, -13, -13),
+                                     (12.5, 12.5, 12.5)])
+def test_hr_faults_are_excluded_per_ride_before_averaging(offsets):
+    """-30,-30,+20,+20 averaged to a plausible -5 bpm (after the anomaly
+    weighting, -23) and raised FTP; each ride is now checked on its own."""
+    sig = fe.hr_efficiency_signal(_hr_offsets(offsets), CURRENT, NOW)
+    assert sig.estimate is None and sig.confidence == 0.0
+    assert "sensor fault or illness" in sig.reason
+    assert fe.blend(CURRENT, [sig]).direction == "unchanged"
+
+
+@pytest.mark.parametrize("offsets", [(-15, -15, 0, 0), (15, 15, 0, 0, 0)])
+def test_hr_figure_comes_from_the_clean_rides_only(offsets):
+    """-15,-15,0,0 read as "8 bpm lower" and +5%; the two clean rides say
+    nothing changed."""
+    sig = fe.hr_efficiency_signal(_hr_offsets(offsets), CURRENT, NOW)
+    assert sig.estimate == pytest.approx(CURRENT)
+    assert "left out" in sig.reason
+    assert "lower" not in sig.reason and "higher" not in sig.reason
+    assert "counted less" not in sig.reason
+    assert fe.blend(CURRENT, [sig]).direction == "unchanged"
+
+
+def test_hr_left_out_rides_do_not_cancel_into_a_false_zero():
+    """+15,+15,-2,-2,-2 read as "0 bpm higher ... counted less" and down."""
+    sig = fe.hr_efficiency_signal(_hr_offsets((15, 15, -2, -2, -2)), CURRENT, NOW)
+    assert sig.estimate > CURRENT
+    assert "2 bpm lower" in sig.reason
+    assert "2 rides more than 12 bpm off left out" in sig.reason
+    assert "counted less" not in sig.reason
+
+
+@pytest.mark.parametrize("offsets", [(0, 0, 11, 11), (0, 0, 0, 11, 11),
+                                     (-1, -1, 11, 11)])
+def test_anomalous_rides_do_not_count_toward_agreement(offsets):
+    """0,0,+11,+11: two rides with fever-high HR were the only ones pointing
+    down, and still lowered FTP."""
+    sig = fe.hr_efficiency_signal(_hr_offsets(offsets), CURRENT, NOW)
+    assert sig.estimate == pytest.approx(CURRENT)
+    assert "holding" in sig.reason
+    assert fe.blend(CURRENT, [sig]).direction == "unchanged"
+
+
+def test_hr_under_one_bpm_is_neutral():
+    """A mean offset that rounds to 0 bpm neither claims a direction nor
+    moves the estimate (+0.4 bpm used to give "0 bpm higher" and -0.4%)."""
+    sig = fe.hr_efficiency_signal(_hr_offsets((0.4, 0.4, 0.4)), CURRENT, NOW)
+    assert sig.estimate == pytest.approx(CURRENT)
+    assert "same as 2-7 weeks ago" in sig.reason
+    assert "0 bpm" not in sig.reason
+    assert "%" not in sig.reason
+
+
+def test_counted_less_only_when_a_ride_was_down_weighted():
+    plain = fe.hr_efficiency_signal(_hr_offsets((3, 3, 3)), CURRENT, NOW)
+    assert "counted less" not in plain.reason
+    left_out = fe.hr_efficiency_signal(_hr_offsets((3, 3, 3, 30)), CURRENT, NOW)
+    assert "counted less" not in left_out.reason
+    assert "left out" in left_out.reason
+    discounted = fe.hr_efficiency_signal(_hr_offsets((3, 3, 3, 10)), CURRENT, NOW)
+    assert "counted less" in discounted.reason
+
+
+def test_floor_is_95_percent_of_the_second_best_hold():
+    assert fe.threshold_floor([150.0, 200.0, 190.0]) == pytest.approx(180.5)
+    assert fe.threshold_floor([300.0]) is None        # one ride cannot set it
+    assert fe.threshold_floor([]) is None
+
+
+def test_floor_has_no_qualification_gate():
+    """Any 20-minute hold counts: 94% of FTP used to be thrown away."""
+    easy = [fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=4200,
+                    power=_two_by_twenty(0.94)) for d in (2, 5)]
+    assert fe.threshold_holds(easy, 200.0, NOW) == [188.0, 188.0]
+
+
+def test_floor_reason_names_the_hold_and_the_floor():
+    down = [fe.Signal("rpe", 150.0, 0.9, "hard")]
+    est = fe.blend(185.0, down, holds=[190.0, 190.0, 170.0])
+    assert est.reasons[0] == "Held 190 W for 20 min on 2 rides → FTP at least 180 W."
+    # 180.5 W is the floor: whole watts round up to it, not down past it.
+    assert est.proposed_ftp == 181.0
+
+
+def _overstated_rides():
+    """p.py F6: FTP set 8% high (true ~185 W). Planned 2x20 at 95% (190 W),
+    rated 10 with HR 7 bpm up in the last fortnight."""
+    rides = []
+    for d in (2, 5, 9, 12):
+        p = _two_by_twenty(0.95)
+        rides.append(fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=len(p),
+                             power=p, heartrate=[60 + 0.5 * x + 7 for x in p],
+                             rpe=10))
+    for d in (16, 19, 23, 27, 31, 35):
+        p = _two_by_twenty(0.95)
+        rides.append(fe.Ride(when=NOW - dt.timedelta(days=d), duration_s=len(p),
+                             power=p, heartrate=[60 + 0.5 * x for x in p], rpe=9))
+    return rides
+
+
+def test_detrained_rider_holding_190_can_come_down_to_about_180():
+    """The old floor held this rider at 200 W for good, because 190 W was
+    within 95% of FTP. Holding 190 W shows FTP >= 180.5 W, so weekly checks
+    step down to it and stop there."""
+    rides = _overstated_rides()
+    first = fe.estimate_ftp_from_rides(rides, 200.0, NOW)
+    assert first.direction == "down" and first.proposed_ftp == 194.0
+    current = 200.0
+    for _ in range(8):
+        est = fe.estimate_ftp_from_rides(rides, current, NOW)
+        current = est.proposed_ftp
+    assert current == 181.0
+    assert est.reasons[0] == "Held 190 W for 20 min on 4 rides → FTP at least 180 W."
+
+
+def test_floor_can_lift_the_result():
+    """Two 230 W holds show FTP >= 218.5 W; with no other evidence the check
+    still moves up, one capped step."""
+    est = fe.blend(200.0, [], holds=[230.0, 230.0])
+    assert est.direction == "up" and est.proposed_ftp == 206.0
+    assert est.reasons[0].startswith("Held 230 W for 20 min on 2 rides")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0])
+def test_blend_ignores_non_finite_holds(bad):
+    """p.py F7: two NaN holds floored the result and printed "Held nan W"."""
+    down = [fe.Signal("hr_efficiency", 190.0, 0.6, "x")]
+    est = fe.blend(200.0, down, holds=[bad, bad])
+    assert est.direction == "down"
+    assert not any("nan" in r or "inf" in r for r in est.reasons)
+    # One real hold and a NaN is still one hold: no floor.
+    assert fe.blend(200.0, down, holds=[bad, 200.0]).direction == "down"
+
+
+def _spiky(watts, every, n=3600):
+    p = [float(watts)] * n
+    for i in range(0, n, every):
+        p[i] = 1999.0
+    return p
+
+
+@pytest.mark.parametrize("every", [20, 30, 40, 60])
+def test_spikes_under_the_cutoff_do_not_inflate_a_hold(every):
+    """s.py / p.py F4: 1999 W samples every 30 s lifted a 150 W ride to a
+    212 W hold (every 20 s: 242 W)."""
+    ride = fe.Ride(when=NOW - dt.timedelta(days=1), duration_s=3600,
+                   power=_spiky(150.0, every))
+    assert fe.held_for_20(ride) == pytest.approx(150.0)
+
+
+def test_random_spikes_on_three_percent_of_samples_are_removed():
+    import random
+    rng = random.Random(540)
+    p = [150.0] * 3600
+    for i in rng.sample(range(3600), 108):
+        p[i] = 1999.0
+    assert fe.held_for_20(fe.Ride(when=NOW, duration_s=3600, power=p)) == \
+        pytest.approx(150.0)
+
+
+@pytest.mark.parametrize("every", [30, 40, 60])
+def test_spikes_do_not_move_any_signal(every):
+    """s.py: the same week with spikes came out "up" on power and with
+    heart rate and RPE silenced; without them it is "down"."""
+    def week(spiky):
+        p = _spiky(150.0, every) if spiky else [150.0] * 3600
+        rides = [_ride(d, p, hr=[60 + 0.5 * 150 + 6] * 3600, rpe=9)
+                 for d in (1, 4, 8, 11)]
+        rides += [_ride(d, [150.0] * 3600, hr=[60 + 0.5 * 150] * 3600, rpe=6)
+                  for d in (18, 22, 26, 30, 34, 38)]
+        return fe.estimate_ftp_from_rides(rides, 200.0, NOW)
+    with_spikes, without = week(True), week(False)
+    assert with_spikes.direction == without.direction == "down"
+    assert with_spikes.proposed_ftp == without.proposed_ftp
+    for a, b in zip(with_spikes.signals, without.signals):
+        assert a.estimate == pytest.approx(b.estimate), a.name
+
+
+def test_spike_cleaning_keeps_real_efforts():
+    """A 20 s sprint, a 2-minute effort and a pedal stroke after coasting are
+    the rider, not spikes."""
+    p = ([150.0] * 300 + [600.0] * 20 + [150.0] * 300 + [450.0] * 120
+         + [150.0] * 300 + [0.0] * 60 + [240.0] + [0.0] * 60)
+    assert fe.clean_power(p).tolist() == p
