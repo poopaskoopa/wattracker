@@ -18,6 +18,8 @@ def _load_script():
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # A finished deploy records itself on GitHub. No test may reach the real gh.
+    module.GH_PATH = Path("/nonexistent/gh")
     return module
 
 
@@ -427,3 +429,263 @@ def test_always_deploy_flag_reaches_deploy(monkeypatch, deploy_cloud, tmp_path):
     assert seen["always_deploy"] is True
     assert module.main([str(tmp_path / "p"), "--resource-group", "rg"]) == 0
     assert seen["always_deploy"] is False
+
+
+class FakeGitHub:
+    """Stand in for _run_gh: answer deployment writes and commit comparisons."""
+
+    def __init__(self, module, *, fail_on=None, behind=0, sha=None):
+        self.module, self.fail_on, self.behind, self.sha = module, fail_on, behind, sha
+        self.writes = []
+
+    def __call__(self, args, input_text=None):
+        path = next(arg for arg in args if arg.startswith("repos/"))
+        if "POST" not in args:
+            if path.endswith("/commits/main"):
+                return json.dumps({"sha": SHA})
+            assert "/compare/" in path
+            return json.dumps({"ahead_by": 0, "behind_by": self.behind})
+        assert args == ["api", "--method", "POST", path, "--input", "-"]
+        body = json.loads(input_text)
+        self.writes.append((path, body))
+        if self.fail_on and path.endswith(self.fail_on):
+            raise self.module.DeployError("GitHub CLI failed; inspect its diagnostics and retry")
+        if path.endswith("/statuses"):
+            return json.dumps({"id": 2, "state": body["state"]})
+        return json.dumps({"id": 7, "sha": self.sha or body["ref"]})
+
+
+def _github(monkeypatch, module, **kwargs):
+    github = FakeGitHub(module, **kwargs)
+    monkeypatch.setattr(module, "_run_gh", github)
+    return github
+
+
+def _expected_writes(image, template):
+    base = "repos/poopaskoopa/wattracker/deployments"
+    return [
+        (base, {
+            "ref": image,
+            "environment": "cloud-production",
+            "description": "Cloud deployment recorded by scripts/deploy_cloud.py",
+            "payload": {"schema": 1, "image_commit": image, "template_commit": template},
+            "auto_merge": False,
+            "required_contexts": [],
+            "transient_environment": False,
+            "production_environment": True,
+        }),
+        (f"{base}/7/statuses", {
+            "state": "success",
+            "description": "Running commit confirmed",
+            "auto_inactive": False,
+        }),
+    ]
+
+
+def _patch_existing_pins(monkeypatch, module, running):
+    monkeypatch.setattr(module, "_require_clean_main", lambda *_: SHA)
+    monkeypatch.setattr(module, "_check_drift", lambda *_: _initial_drift())
+    monkeypatch.setattr(module, "_changed_paths", lambda *_: ["infra/azure/main.bicep"])
+    monkeypatch.setattr(module, "_running_commit", lambda: running)
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *_: None)
+
+
+def test_repin_deploy_records_the_running_and_template_commits(
+    monkeypatch, capsys, deploy_cloud, tmp_path
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    _patch_image_deploy(monkeypatch, module)
+    github = _github(monkeypatch, module)
+    # Nothing is recorded until Azure has finished.
+    monkeypatch.setattr(
+        module, "_run_azure_deployment", lambda *_: github.writes and pytest.fail("early")
+    )
+
+    assert module.deploy(path, "secret-rg", "secret-deployment") == 0
+
+    # Exact bodies: nothing about the endpoint, group or parameters is published.
+    assert github.writes == _expected_writes(SHA, SHA)
+    captured = capsys.readouterr()
+    assert "recorded the deployment on GitHub" in captured.out
+    assert captured.err == ""
+
+
+def test_always_deploy_records_the_old_image_with_the_new_template(
+    monkeypatch, deploy_cloud, tmp_path
+):
+    module = deploy_cloud
+    _patch_existing_pins(monkeypatch, module, PUBLISHED_SHA)
+    github = _github(monkeypatch, module)
+
+    assert module.deploy(_param_file(tmp_path), "rg", "deployment", always_deploy=True) == 0
+    assert github.writes == _expected_writes(PUBLISHED_SHA, SHA)
+
+
+@pytest.mark.parametrize("fail_on", ["/deployments", "/statuses"])
+def test_recording_failure_keeps_the_pins_and_prints_the_retry(
+    monkeypatch, capsys, deploy_cloud, tmp_path, fail_on
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    _patch_image_deploy(monkeypatch, module)
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *_: None)
+    _github(monkeypatch, module, fail_on=fail_on)
+
+    assert module.deploy(path, "rg", "deployment") == 0
+    assert path.read_text().count(NEW_REF) == 2
+    captured = capsys.readouterr()
+    assert "succeeded but was NOT recorded" in captured.err
+    assert f"--record-only --template-commit {SHA}" in captured.err
+    assert "recorded the deployment" not in captured.out
+
+
+@pytest.mark.parametrize("error", [ValueError("secret-detail"), KeyboardInterrupt()])
+def test_unexpected_recording_error_never_rolls_back_the_pins(
+    monkeypatch, capsys, deploy_cloud, tmp_path, error
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    _patch_image_deploy(monkeypatch, module)
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *_: None)
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(module, "_run_gh", fail)
+    if isinstance(error, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            module.deploy(path, "rg", "deployment")
+    else:
+        assert module.deploy(path, "rg", "deployment") == 0
+    assert path.read_text().count(NEW_REF) == 2
+    assert "secret-detail" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("running", ["source", PUBLISHED_SHA])
+def test_repin_deploy_does_not_record_an_unexpected_running_commit(
+    monkeypatch, capsys, deploy_cloud, tmp_path, running
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    _patch_image_deploy(monkeypatch, module)
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *_: None)
+    monkeypatch.setattr(module, "_running_commit", lambda: running)
+    github = _github(monkeypatch, module)
+
+    assert module.deploy(path, "rg", "deployment") == 0
+    assert github.writes == []
+    assert path.read_text().count(NEW_REF) == 2
+    assert f"the running commit is {running}, not the expected {SHA}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("running", ["source", SHA])
+def test_always_deploy_does_not_record_an_unexpected_running_commit(
+    monkeypatch, deploy_cloud, tmp_path, running
+):
+    module = deploy_cloud
+    _patch_existing_pins(monkeypatch, module, running)
+    github = _github(monkeypatch, module)
+
+    assert module.deploy(_param_file(tmp_path), "rg", "deployment", always_deploy=True) == 0
+    assert github.writes == []
+
+
+def test_failed_deploy_records_nothing(monkeypatch, deploy_cloud, tmp_path):
+    module = deploy_cloud
+    _patch_image_deploy(monkeypatch, module)
+    github = _github(monkeypatch, module)
+
+    def fail(*_args):
+        raise module.DeployError("Azure deployment failed")
+
+    monkeypatch.setattr(module, "_run_azure_deployment", fail)
+    with pytest.raises(module.DeployError):
+        module.deploy(_param_file(tmp_path), "rg", "deployment")
+    assert github.writes == []
+
+
+def _patch_record_only(monkeypatch, module, running=PUBLISHED_SHA):
+    monkeypatch.setattr(module, "_running_commit", lambda: running)
+    monkeypatch.setattr(module, "deploy", lambda *_a, **_k: pytest.fail("deployed"))
+    monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: pytest.fail("ran a process"))
+
+
+@pytest.mark.parametrize("template", [None, SHA])
+def test_record_only_records_the_running_commit_without_azure(
+    monkeypatch, capsys, deploy_cloud, template
+):
+    module = deploy_cloud
+    _patch_record_only(monkeypatch, module)
+    github = _github(monkeypatch, module)
+    argv = ["--record-only"] + (["--template-commit", template] if template else [])
+
+    assert module.main(argv) == 0
+    assert github.writes == _expected_writes(PUBLISHED_SHA, template)
+    assert f"template commit {template or 'unknown'}" in capsys.readouterr().out
+
+
+def test_record_only_refuses_a_source_build(monkeypatch, capsys, deploy_cloud):
+    module = deploy_cloud
+    _patch_record_only(monkeypatch, module, running="source")
+    github = _github(monkeypatch, module)
+    assert module.main(["--record-only"]) == 1
+    assert github.writes == []
+    assert "source build" in capsys.readouterr().err
+
+
+def test_record_only_refuses_a_commit_that_is_not_on_main(monkeypatch, capsys, deploy_cloud):
+    module = deploy_cloud
+    _patch_record_only(monkeypatch, module)
+    github = _github(monkeypatch, module, behind=1)
+    assert module.main(["--record-only"]) == 1
+    assert module.main(["--record-only", "--template-commit", SHA]) == 1
+    assert github.writes == []
+    assert "template commit is not on main" in capsys.readouterr().err
+
+
+def test_record_only_reports_a_failed_write(monkeypatch, deploy_cloud):
+    module = deploy_cloud
+    _patch_record_only(monkeypatch, module)
+    _github(monkeypatch, module, fail_on="/statuses")
+    assert module.main(["--record-only"]) == 1
+
+
+def test_a_record_for_another_commit_gets_no_success_status(monkeypatch, deploy_cloud):
+    module = deploy_cloud
+    github = _github(monkeypatch, module, sha=PUBLISHED_SHA)
+    with pytest.raises(module.DeployError, match="unexpected deployment record"):
+        module._create_deployment_record(SHA, None)
+    assert len(github.writes) == 1
+
+
+@pytest.mark.parametrize("argv", [
+    ["--record-only", "params"],
+    ["--record-only", "--dry-run"],
+    ["--record-only", "--always-deploy"],
+    ["--record-only", "--template-commit", "abc123"],
+    ["params", "--resource-group", "rg", "--template-commit", SHA],
+    ["--resource-group", "rg"],
+])
+def test_invalid_record_only_combinations_do_nothing(monkeypatch, deploy_cloud, argv):
+    module = deploy_cloud
+    _patch_record_only(monkeypatch, module)
+    github = _github(monkeypatch, module)
+    assert module.main(argv) == 1
+    assert github.writes == []
+
+
+def test_dry_run_records_nothing(monkeypatch, deploy_cloud, tmp_path):
+    module = deploy_cloud
+    _patch_image_deploy(monkeypatch, module)
+    monkeypatch.setattr(module, "_require_clean_main", lambda *_a, **_k: SHA)
+    github = _github(monkeypatch, module)
+    path = _param_file(tmp_path)
+    for always_deploy in (False, True):
+        assert module.deploy(path, "rg", "d", dry_run=True, always_deploy=always_deploy) == 0
+    assert github.writes == []
+
+
+def test_dependency_changes_count_as_image_changes(deploy_cloud):
+    assert deploy_cloud._is_image_path("pyproject.toml")
+    assert not deploy_cloud._is_image_path("README.md")

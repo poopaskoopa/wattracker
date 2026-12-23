@@ -1,0 +1,36 @@
+name: Cloud deploy drift
+
+# Deploying the cloud is a manual owner step. This keeps one tracking issue open
+# while the last recorded deployment is behind main. It never contacts Azure and
+# holds no operator or Azure credential.
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: read
+  issues: write
+
+# Two overlapping runs could each create the tracking issue.
+concurrency:
+  group: cloud-deploy-drift
+  cancel-in-progress: false
+
+jobs:
+  check-drift:
+    # A manual dispatch can select another ref; only main is compared.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the recorded deployment with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/check_cloud_deploy_drift.py --update-issue
