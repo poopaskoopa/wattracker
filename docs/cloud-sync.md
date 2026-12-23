@@ -85,7 +85,14 @@ desktop enrolls against the read endpoint, stores the HTTPS sync endpoint in
 the enrollment response, and sends only `/api/v1/sync/*` requests there. The
 sync URL is deployment configuration, not a rider-editable form field. A
 migrated installation keeps its old endpoint as the read endpoint and reports
-that the sync endpoint is not configured until it is enrolled again. From there, phones are
+that the sync endpoint is not configured until it is enrolled again. Every
+invitation creates a new, empty installation, so enrolling again (after restoring
+a database on a new machine, or to leave a persistent `409` stale revision)
+republishes that rider's whole snapshot. Phones paired with the old installation
+must be paired again. The old installation is not deleted: once its writer
+credential has been replaced, the desktop can no longer wipe it, so wipe first if
+its data should go. If enrollment is interrupted part-way, sync reports the same
+missing sync endpoint; enroll again with a new invitation. From there, phones are
 paired by the desktop with the normal pairing flow. Operators can audit the enrolled writer
 installations with `list-installations` and revoke one with
 `revoke-installation <operator_handle-or-credential-id>`. The list's

@@ -280,6 +280,12 @@ class DesktopCloudSync:
         ] = {}
         self._edit_schedule_lock = threading.Lock()
         self._edit_schedules: dict[int, EditPullSchedule] = {}
+        # Serializes one rider's sync cycle against replacing that rider's
+        # installation. ``_replacing`` asks a running cycle to stop at its next
+        # page so enrollment does not wait for the whole upload.
+        self._installation_locks_guard = threading.Lock()
+        self._installation_locks: dict[int, threading.Lock] = {}
+        self._replacing: set[int] = set()
 
     @staticmethod
     def _user_id(user_id: int) -> int:
@@ -471,22 +477,64 @@ class DesktopCloudSync:
             raise
         credentials = enrollment.credentials
         sync_endpoint = enrollment.sync_endpoint
-        # The single credential record is written only after a valid server
-        # response.  The endpoints contain no credential material and are
-        # persisted only after keyring storage succeeds.
-        self.credential_store.save_writer(credentials, user_id=user_id)
-        db.save_cloud_sync_state(
-            user_id,
-            {
-                "read_endpoint": read_endpoint,
-                "sync_endpoint": sync_endpoint,
-                "last_error": None,
-                "retry_count": 0,
-                "next_retry_at": None,
-            },
-            path=self.path,
-        )
+        self._replacing.add(user_id)
+        with self._installation_lock(user_id):
+            self._replacing.discard(user_id)
+            # Every invitation names a new, empty server scope, so the ledger
+            # describes a cloud the new writer will never talk to.  SQLite and
+            # the keyring cannot commit together, so an absent sync endpoint
+            # marks the swap as unfinished: publication then refuses with a
+            # visible error, instead of trusting the old ledger and uploading
+            # nothing, if this process dies part-way.
+            previous_sync_endpoint = db.get_cloud_sync_state(
+                user_id, path=self.path,
+            )["sync_endpoint"]
+            db.save_cloud_sync_state(
+                user_id, {"sync_endpoint": None}, path=self.path,
+            )
+            # The single credential record is written only after a valid server
+            # response.  The endpoints contain no credential material and are
+            # persisted only after keyring storage succeeds.
+            try:
+                self.credential_store.save_writer(credentials, user_id=user_id)
+            except Exception:
+                # A backend can store the value and then raise.  Reopen the old
+                # installation only when its credential is provably in place.
+                if self.credential_store.load_writer(user_id=user_id) != credentials:
+                    db.save_cloud_sync_state(
+                        user_id, {"sync_endpoint": previous_sync_endpoint},
+                        path=self.path,
+                    )
+                raise
+            # Keeps the revision high-water mark (a new scope starts at zero).
+            # Applied RPE edit ids also stay: they guard local ratings.
+            clear_snapshot_publication(self.path, user_id)
+            db.save_cloud_sync_state(
+                user_id,
+                {
+                    "read_endpoint": read_endpoint,
+                    "sync_endpoint": sync_endpoint,
+                    "last_success_at": None,
+                    "last_error": None,
+                    "retry_count": 0,
+                    "next_retry_at": None,
+                },
+                path=self.path,
+            )
+            with self._snapshot_gate_lock:
+                self._snapshot_gate_baseline.pop(user_id, None)
+            # Pull backoff and paired devices also belong to the old scope.
+            with self._edit_schedule_lock:
+                self._edit_schedules.pop(user_id, None)
+            self._devices_cache.pop(user_id, None)
         return self.status(user_id)
+
+    def _installation_lock(self, user_id: int) -> threading.Lock:
+        with self._installation_locks_guard:
+            return self._installation_locks.setdefault(user_id, threading.Lock())
+
+    def _may_publish(self, user_id: int) -> bool:
+        return user_id not in self._replacing and self._state_enabled(user_id)
 
     def _state_enabled(self, user_id: int) -> bool:
         try:
@@ -589,6 +637,10 @@ class DesktopCloudSync:
     def sync_once(self, user_id: int) -> list[SyncResult]:
         """Pull edits before the snapshot gate, then publish and acknowledge."""
         user_id = self._user_id(user_id)
+        with self._installation_lock(user_id):
+            return self._sync_once_locked(user_id)
+
+    def _sync_once_locked(self, user_id: int) -> list[SyncResult]:
         if not self._state_enabled(user_id):
             return []
         now = float(self.clock())
@@ -691,7 +743,7 @@ class DesktopCloudSync:
 
         def should_continue() -> bool:
             nonlocal snapshot_token
-            if not self._state_enabled(user_id):
+            if not self._may_publish(user_id):
                 return False
             snapshot_token = self._snapshot_gate_token(user_id)
             return True
@@ -710,7 +762,7 @@ class DesktopCloudSync:
             if self._state_enabled(user_id):
                 self._record_failure(user_id, str(exc)[:2048])
             return []
-        if not self._state_enabled(user_id):
+        if not self._may_publish(user_id):
             return results
         failed = next((result for result in results if not result.ok), None)
         if failed is None:
