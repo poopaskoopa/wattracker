@@ -12,6 +12,7 @@ const SERIES_TIPS = {
     ATL: "Acute Training Load — 7-day average of training stress; your 'fatigue'.",
     TSB: "Training Stress Balance — CTL minus ATL; your 'form' (positive = fresh).",
     "Training FTP": "Training FTP — best 20-min power x 0.95, adjusted for inactivity (plus recorded points).",
+    "FTP checks": "Weekly FTP checks — the FTP each check proposed: ▲ up, ▼ down, ● unchanged.",
 };
 
 // The fitness block is two stacked panels sharing one x axis (docs/ui-refresh
@@ -69,7 +70,17 @@ const LEGEND_GROUPS = [
     { label: "TSB", panel: "load", datasets: [2], token: "--s-3" },
     // estimated line + recorded points, one unit
     { label: "Training FTP", panel: "ftp", datasets: [0, 1], token: "--s-4" },
+    { label: "FTP checks", panel: "ftp", datasets: [2], token: "--ok" },
 ];
+
+// Marker style for one weekly FTP check (#539): a triangle pointing the way
+// the check went, a dot when it found FTP unchanged.
+function ftpCheckStyle(check) {
+    if (!check) return { style: "circle", rotation: 0, color: cssVar("--muted") };
+    if (check.direction === "up") return { style: "triangle", rotation: 0, color: cssVar("--ok") };
+    if (check.direction === "down") return { style: "triangle", rotation: 180, color: cssVar("--alert") };
+    return { style: "circle", rotation: 0, color: cssVar("--muted") };
+}
 
 // The legend units for the fitness block, resolved against the live charts.
 function panelLegendUnits() {
@@ -274,7 +285,11 @@ function panelZoomPlugins() {
 function buildMainChart(load, ftpSeries) {
     const est = (ftpSeries && ftpSeries.estimated) || [];
     const recorded = (ftpSeries && ftpSeries.recorded) || [];
-    const labels = unionDates(load, est, recorded);
+    const checks = (ftpSeries && ftpSeries.checks) || [];
+    const labels = unionDates(load, est, recorded, checks);
+    const checkByDate = {};
+    checks.forEach((c) => { checkByDate[c.date] = c; });
+    const checkStyles = labels.map((l) => ftpCheckStyle(checkByDate[l]));
 
     const loadCanvas = document.getElementById("mainChart");
     const ftpCanvas = document.getElementById("ftpChart");
@@ -345,6 +360,13 @@ function buildMainChart(load, ftpSeries) {
                   borderColor: ftpColor, backgroundColor: ftpColor,
                   pointBorderColor: cssVar("--panel"), pointBorderWidth: 2,
                   showLine: false, pointRadius: 4.5, pointHitRadius: 8, spanGaps: true },
+                { label: "FTP check",
+                  data: alignedFrom(labels, checks, "proposed_ftp"),
+                  showLine: false, spanGaps: true, pointRadius: 6, pointHitRadius: 9,
+                  pointStyle: checkStyles.map((s) => s.style),
+                  rotation: checkStyles.map((s) => s.rotation),
+                  backgroundColor: checkStyles.map((s) => s.color),
+                  borderColor: checkStyles.map((s) => s.color) },
             ],
         },
         options: {

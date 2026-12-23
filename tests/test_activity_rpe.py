@@ -131,7 +131,7 @@ def test_v38_migration_creates_applied_edit_table_and_preserves_ratings(tmp_path
 
     conn = db.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 39
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert conn.execute(
             "SELECT rpe FROM plan_workouts WHERE id=?", (plan_workout,),
         ).fetchone()[0] == 6

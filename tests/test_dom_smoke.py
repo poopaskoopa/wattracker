@@ -32,6 +32,7 @@ import uvicorn  # noqa: E402
 from wattracker import db  # noqa: E402
 from wattracker.prescribe.planner import VARIANTS, WORKOUT_TYPE_KEYS  # noqa: E402
 from wattracker.server import DEFAULT_AUDIO_CUE_VOLUME, create_app  # noqa: E402
+from wattracker.timeutil import utc_now  # noqa: E402
 
 pytestmark = pytest.mark.browser
 
@@ -519,6 +520,41 @@ def test_dashboard_charts_render_without_console_errors(page, live_server,
         assert state["ok"], f"#{canvas_id} did not render: {state}"
 
     _assert_clean(console_errors, "dashboard")
+
+
+def test_dashboard_shows_weekly_ftp_check_banner_badge_and_chart_markers(
+        page, live_server, console_errors):
+    """#539: a weekly FTP check is visible three ways - the banner (even when
+    the result is "unchanged"), the FTP tile badge, and a marker per check on
+    the FTP chart pointing the way it went."""
+    now = utc_now().replace(microsecond=0)
+    for checked, direction, proposed in (
+        (now - dt.timedelta(days=7), "up", 205.0),
+        (now, "unchanged", 200.0),
+    ):
+        db.record_ftp_check(
+            live_server.uid, current_ftp=200.0, estimate_ftp=proposed,
+            proposed_ftp=proposed, direction=direction, confidence=0.5,
+            low_confidence=False, reasons=["Effort ratings: as predicted."],
+            signals=[], rides=4, checked=checked,
+        )
+    page.goto(f"{live_server.base}/")
+    _wait_for_charts(page, "mainChart", "ftpChart")
+
+    banner = page.locator("section.ftp-check")
+    assert banner.is_visible()
+    assert "Unchanged at 200 W" in banner.inner_text()
+    assert banner.get_attribute("data-direction") == "unchanged"
+    assert "unchanged" in page.locator(".dash-tile-ftp .ftp-check-badge").inner_text()
+
+    markers = page.evaluate("""() => {
+        const c = Chart.getChart('ftpChart');
+        const ds = c.data.datasets[2];
+        return ds.data.map((v, i) => v == null ? null
+            : [v, ds.pointStyle[i], ds.rotation[i]]).filter(Boolean);
+    }""")
+    assert markers == [[205, "triangle", 0], [200, "circle", 0]], markers
+    _assert_clean(console_errors, "dashboard FTP check")
 
 
 def test_dashboard_hero_shows_readiness_once_as_a_ring_beside_the_banner(

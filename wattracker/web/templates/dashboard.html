@@ -13,6 +13,8 @@
 {% set rating_next = '/' %}
 {% include "_pending_ratings.html" %}
 
+{% include "_ftp_check.html" %}
+
 {# Hero row: the status banner (its ok/warn/danger level is the inset bar,
    the icon/headline colour and a faint level tint) beside the readiness
    ring. Readiness lives only here, not again in the tiles below. #}
@@ -74,7 +76,18 @@
 
 <section class="cards dash-tiles">
     <div class="card dash-tile-ftp" title="Training FTP — your inactivity-adjusted FTP estimate; it drives workout targets and training zones.">
-        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span></div>
+        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span>
+        {% set badge = ftp_check.badge if ftp_check else none %}
+        {% if badge %}
+        <span class="ftp-check-badge ftp-check-badge-{{ badge.direction }}"
+              title="{% if badge.kind == 'reset' %}FTP set by you{% else %}Weekly FTP check{% endif %} on {{ badge.checked_date }}; next check around {{ badge.next_check }}.">
+            {%- if badge.kind == 'reset' -%}&#9679; set {{ badge.checked_label }}
+            {%- elif badge.direction == 'up' -%}&#9650; +{{ badge.delta }} W suggested
+            {%- elif badge.direction == 'down' -%}&#9660; {{ badge.delta }} W suggested
+            {%- else -%}&#9679; unchanged &middot; checked {{ badge.checked_label }}{%- endif -%}
+        </span>
+        {% endif %}
+    </div>
     <div class="card" title="Critical Power — the power you could theoretically hold indefinitely; the asymptote of your power–duration curve.">
         <span class="label">CP</span><span class="value">{{ state.cp if state.cp is not none else '&mdash;'|safe }} W</span></div>
     <div class="card" title="W-prime — your finite anaerobic work capacity (in joules) available above Critical Power before exhaustion.">

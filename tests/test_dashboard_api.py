@@ -58,7 +58,7 @@ def test_api_load_months_filters(client):
 def test_api_ftp_series_shape_and_content(client):
     _setup(client)
     data = client.get("/api/ftp_series").json()
-    assert set(data.keys()) == {"estimated", "recorded"}
+    assert set(data.keys()) == {"estimated", "recorded", "checks"}
     assert isinstance(data["estimated"], list)
     assert len(data["estimated"]) > 0
     for p in data["estimated"]:
@@ -69,7 +69,7 @@ def test_api_ftp_series_months_param_accepted(client):
     _setup(client)
     r = client.get("/api/ftp_series?months=1")
     assert r.status_code == 200
-    assert set(r.json().keys()) == {"estimated", "recorded"}
+    assert set(r.json().keys()) == {"estimated", "recorded", "checks"}
 
 
 def test_api_ftp_still_returns_recorded_list(client):
@@ -84,5 +84,5 @@ def test_api_ftp_still_returns_recorded_list(client):
 def test_api_endpoints_empty_user_no_error(client):
     client.post("/register", data={"username": "fresh", "password": "password123"})
     assert client.get("/api/load").json() == []
-    assert client.get("/api/ftp_series").json() == {"estimated": [], "recorded": []}
+    assert client.get("/api/ftp_series").json() == {"estimated": [], "recorded": [], "checks": []}
     assert client.get("/api/ftp").json() == []

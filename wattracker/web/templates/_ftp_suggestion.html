@@ -12,6 +12,16 @@ the number looks right to you.</p>
     <span class="status-body">
         <strong class="status-headline" id="ftpSuggestionTitle">Suggested Training FTP:
             {{ ftp_suggestion.suggested_ftp|round|int }} W</strong>
+        {% if ftp_suggestion.source == 'weekly' %}
+        <span class="status-detail">This week's FTP check estimates your training FTP of
+            {{ ftp_suggestion.current_ftp|round|int }} W is
+            {% if ftp_suggestion.suggested_ftp > ftp_suggestion.current_ftp %}too low{% else %}too high{% endif %}.
+            It has not been changed &mdash; only you change it.</span>
+        {% if ftp_suggestion.evidence %}
+        <span class="status-detail muted">Why:
+            {% for item in ftp_suggestion.evidence %}{{ item.reason }}{% if not loop.last %} {% endif %}{% endfor %}</span>
+        {% endif %}
+        {% else %}
         <span class="status-detail">Your ratings say your training FTP of
             {{ ftp_suggestion.current_ftp|round|int }} W is
             {% if ftp_suggestion.suggested_ftp > ftp_suggestion.current_ftp %}too low{% else %}too high{% endif %}.
@@ -22,6 +32,7 @@ the number looks right to you.</p>
                 {{ item.type|replace('_', ' ') }}
                 ({{ item.hard_minutes }} min in zone) rated {{ item.rpe }}/10,
                 expected {{ item.neutral_rpe }}{% if not loop.last %}; {% endif %}{% endfor %}{% endif %}.</span>
+        {% endif %}
         <form method="post" action="/ftp-suggestion" class="ftp-suggestion-actions">
             <input type="hidden" name="suggestion_id" value="{{ ftp_suggestion.id }}">
             <input type="hidden" name="next_path" value="{{ ftp_suggestion_next }}">

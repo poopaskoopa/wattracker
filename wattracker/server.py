@@ -46,6 +46,7 @@ from . import (
     credstore,
     db,
     exporter,
+    ftp_check,
     paths,
     rpc,
     power_corrections,
@@ -556,6 +557,7 @@ def run_daily_maintenance() -> dict:
     totals["race_skipped"] = 0
     totals["reflowed"] = 0
     totals["exported"] = 0
+    totals["ftp_checked"] = 0
     # Daily safety snapshot of the whole DB (once per ~day even if the sweep
     # runs more often). Never let a backup failure abort maintenance.
     try:
@@ -582,6 +584,14 @@ def run_daily_maintenance() -> dict:
             totals["races"] += 1
         except Exception:
             _log.warning("race refresh failed for user %s", uid, exc_info=True)
+        # Weekly test-free FTP re-estimation (#539). Gated on its own 7-day
+        # clock, so the daily sweep only runs it once a week; it files a
+        # suggestion at most and never changes the training FTP itself.
+        try:
+            if ftp_check.run_weekly_check(uid) is not None:
+                totals["ftp_checked"] += 1
+        except Exception:
+            _log.warning("weekly FTP check failed for user %s", uid, exc_info=True)
         # None when the state could not be built; adaptation then reads as
         # "progress" and changes nothing, which is the right failure mode.
         state = None
@@ -2143,6 +2153,9 @@ def create_app() -> FastAPI:
                 banner=banner,
                 onboarding_complete=complete,
                 body_weight=body_weight,
+                ftp_check=ftp_check.dashboard_context(
+                    uid, weight_settings.get("timezone")
+                ),
                 **setup_ctx,
             ),
         )
@@ -2362,6 +2375,7 @@ def create_app() -> FastAPI:
             watts = parsed.watts
             db.save_user_settings(uid, {"ftp": watts})
             db.add_ftp_entry(uid, utc_today().isoformat(), watts, "manual")
+            ftp_check.note_rider_set_ftp(uid, watts, "manual")
         elif choice == "estimated":
             watts = importer.recent_best_effort_ftp(uid)
             db.set_user_ftp_override(uid, None)
@@ -2760,6 +2774,7 @@ def create_app() -> FastAPI:
                 request, parsed.error, confirm_required=parsed.needs_confirmation
             )
         db.set_user_ftp_override(uid, parsed.watts)
+        ftp_check.note_rider_set_ftp(uid, parsed.watts, "manual")
         try:
             profile_store.refresh(uid)
         except Exception:
@@ -2783,7 +2798,9 @@ def create_app() -> FastAPI:
         is recorded as rejected rather than falsely accepted.
         """
         uid = _uid(request)
-        target = next_path if next_path in ("/settings", "/profile") else "/settings"
+        target = (
+            next_path if next_path in ("/", "/settings", "/profile") else "/settings"
+        )
         row = db.pending_ftp_suggestion_by_id(uid, suggestion_id)
         if row is None:
             return RedirectResponse(target, status_code=303)
@@ -2810,6 +2827,7 @@ def create_app() -> FastAPI:
                 if db.resolve_ftp_suggestion(uid, suggestion_id, "accepted") is None:
                     return RedirectResponse(target, status_code=303)
                 db.set_user_ftp_override(uid, parsed.watts)
+                ftp_check.note_rider_set_ftp(uid, parsed.watts, "suggestion")
                 outcome = "used"
                 try:
                     profile_store.refresh(uid)
@@ -2819,7 +2837,17 @@ def create_app() -> FastAPI:
                     )
         elif db.resolve_ftp_suggestion(uid, suggestion_id, "dismissed") is None:
             return RedirectResponse(target, status_code=303)
+        db.dismiss_ftp_checks_for_suggestion(uid, suggestion_id)
         return RedirectResponse(f"{target}?ftp_suggestion={outcome}", status_code=303)
+
+    @app.post("/ftp-check/dismiss")
+    def ftp_check_dismiss(request: Request, check_id: int = Form(...)):
+        """Hide the weekly FTP check notice (and dismiss its suggestion)."""
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
+        uid = _uid(request)
+        outcome = "dismissed" if db.dismiss_ftp_check(uid, check_id) else "gone"
+        return RedirectResponse(f"/?ftp_check={outcome}", status_code=303)
 
     @app.post("/profile/hr-max", response_class=HTMLResponse)
     def profile_hr_max_save(
@@ -3169,6 +3197,7 @@ def create_app() -> FastAPI:
         previous_override = db.get_user_settings(uid).get("ftp")
         if previous_override is not None:
             db.set_user_ftp_override(uid, None, path=config.db_path())
+        ftp_check.note_rider_set_ftp(uid, result["ftp"], ramp_test_mod.SOURCE)
         importer.profile_store.refresh(uid)
         effective = importer.current_ftp(uid)
         return JSONResponse({
@@ -5144,6 +5173,7 @@ def create_app() -> FastAPI:
         anthropic_api_key: str = Form(""),
     ):
         uid = _uid(request)
+        previous_ftp = db.get_user_settings(uid).get("ftp")
         # The FTP field is a SCORING BASIS, so it gets the same policy as every
         # other place a rider types one (wattracker.ftp_input, issue #64). A
         # rejected value is reported and left unsaved; the rest of the form is
@@ -5227,6 +5257,10 @@ def create_app() -> FastAPI:
         # A manual FTP entry records a source='manual' row for today (per user).
         if ftp_value is not None:
             db.add_ftp_entry(uid, utc_today().isoformat(), ftp_value, "manual")
+            # The settings form re-submits the FTP field on every save; only a
+            # changed value is the rider overwriting FTP.
+            if previous_ftp is None or abs(float(previous_ftp) - ftp_value) >= 0.05:
+                ftp_check.note_rider_set_ftp(uid, ftp_value, "manual")
         # A typed weight is a measurement: a manual log for the rider's local
         # today. record_weight re-syncs the legacy scalar to it (a fresh manual
         # log is always the latest-dated row), so scalar readers stay current.
@@ -7199,9 +7233,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/ftp_series")
     def api_ftp_series(request: Request, months: Optional[float] = None):
-        return JSONResponse(
-            pipeline.ftp_rolling_series(_uid(request), months=months)
+        uid = _uid(request)
+        series = pipeline.ftp_rolling_series(uid, months=months)
+        series["checks"] = pipeline._filter_by_months(
+            ftp_check.chart_markers(uid), months
         )
+        return JSONResponse(series)
 
     return app
 

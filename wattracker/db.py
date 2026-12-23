@@ -31,7 +31,7 @@ from .timeutil import (
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 
 
 def _restrict_db_files(path: str) -> None:
@@ -519,6 +519,14 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         "PRIMARY KEY(user_id, edit_id), "
         "FOREIGN KEY(user_id) REFERENCES users(id))",
     ],
+    39: [
+        # Weekly FTP re-estimation (#539). Suggestions now say where they came
+        # from - existing rows were all filed by RPE feedback - and the new
+        # ftp_checks table (created by _SCHEMA after migrating) records every
+        # weekly check and every manual/ramp-test reset of its clock. Nothing
+        # to backfill: no check has ever run.
+        "ALTER TABLE ftp_suggestions ADD COLUMN source TEXT NOT NULL DEFAULT 'rpe'",
+    ],
 }
 
 _DROP = """
@@ -530,6 +538,7 @@ DROP TABLE IF EXISTS cloud_sync_state;
 DROP TABLE IF EXISTS weight_history;
 DROP TABLE IF EXISTS connector_devices;
 DROP TABLE IF EXISTS curve_cache;
+DROP TABLE IF EXISTS ftp_checks;
 DROP TABLE IF EXISTS ftp_suggestions;
 DROP TABLE IF EXISTS ooto_adjustments;
 DROP TABLE IF EXISTS power_sample_corrections;
@@ -766,10 +775,39 @@ CREATE TABLE IF NOT EXISTS ftp_suggestions (
     status        TEXT NOT NULL DEFAULT 'pending',
     created       TEXT NOT NULL,
     resolved      TEXT,
+    -- 'rpe' (RPE feedback against a manual/measured FTP) or 'weekly' (the
+    -- weekly test-free re-estimation, see ftp_checks).
+    source        TEXT NOT NULL DEFAULT 'rpe',
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS idx_ftp_suggestions_user_status
     ON ftp_suggestions(user_id, status);
+
+-- Every weekly FTP re-estimation (kind='check'), and every time the rider
+-- overwrote FTP themselves (kind='reset': manual entry, accepted suggestion or
+-- ramp test), which restarts the weekly clock. A check whose direction is up
+-- or down also files a pending ftp_suggestions row (suggestion_id); an
+-- unchanged check files none but is still shown until dismissed.
+CREATE TABLE IF NOT EXISTS ftp_checks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL,
+    checked        TEXT NOT NULL,
+    kind           TEXT NOT NULL CHECK (kind IN ('check','reset')),
+    current_ftp    REAL NOT NULL,
+    estimate_ftp   REAL,
+    proposed_ftp   REAL NOT NULL,
+    direction      TEXT NOT NULL CHECK (direction IN ('up','down','unchanged','set')),
+    confidence     REAL NOT NULL DEFAULT 0,
+    low_confidence INTEGER NOT NULL DEFAULT 0,
+    reasons        TEXT NOT NULL DEFAULT '[]',
+    signals        TEXT NOT NULL DEFAULT '[]',
+    source         TEXT,
+    suggestion_id  INTEGER,
+    dismissed      INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_ftp_checks_user
+    ON ftp_checks(user_id, id);
 
 CREATE TABLE IF NOT EXISTS race_results (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4207,6 +4245,205 @@ def rollback_feedback_for_workout(
     finally:
         if owned:
             conn.close()
+
+
+def _ftp_check_row(row: sqlite3.Row) -> dict:
+    out = dict(row)
+    for key in ("reasons", "signals"):
+        try:
+            out[key] = json.loads(out.get(key) or "[]")
+        except (TypeError, ValueError):
+            out[key] = []
+    out["low_confidence"] = bool(out.get("low_confidence"))
+    out["dismissed"] = bool(out.get("dismissed"))
+    return out
+
+
+def record_ftp_check(
+    user_id: int, *, current_ftp: float, estimate_ftp: Optional[float],
+    proposed_ftp: float, direction: str, confidence: float,
+    low_confidence: bool, reasons: List[str], signals: List[dict],
+    rides: int = 0, checked: Optional[_dt.datetime] = None,
+    path: Optional[str] = None,
+) -> dict:
+    """Record one weekly FTP check and, for an up/down result, its suggestion.
+
+    The suggestion goes through the ordinary ``ftp_suggestions`` lifecycle
+    (accept writes the manual override, dismiss changes nothing), so a weekly
+    check never moves FTP on its own. One live suggestion per rider: a new
+    up/down check supersedes whatever was pending, and so does an unchanged
+    one if the pending proposal came from an earlier weekly check - it is
+    stale the moment a newer check disagrees with it. Older check notices are
+    retired so only the newest one is shown.
+    """
+    if direction not in ("up", "down", "unchanged"):
+        raise ValueError(f"bad FTP check direction {direction!r}")
+    when = (checked or utc_now()).isoformat()
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE ftp_checks SET dismissed=1 WHERE user_id=? AND dismissed=0",
+            (user_id,),
+        )
+        stale = "" if direction != "unchanged" else " AND source='weekly'"
+        conn.execute(
+            "UPDATE ftp_suggestions SET status='superseded',resolved=? "
+            f"WHERE user_id=? AND status='pending'{stale}",
+            (when, user_id),
+        )
+        suggestion_id = None
+        if direction != "unchanged":
+            cur = conn.execute(
+                "INSERT INTO ftp_suggestions(user_id,batch_id,current_ftp,"
+                "suggested_ftp,workouts,evidence,status,created,source) "
+                "VALUES (?,NULL,?,?,?,?,'pending',?,'weekly')",
+                (
+                    user_id, float(current_ftp), float(proposed_ftp), int(rides),
+                    json.dumps([{"reason": r} for r in reasons]), when,
+                ),
+            )
+            suggestion_id = int(cur.lastrowid)
+        cur = conn.execute(
+            "INSERT INTO ftp_checks(user_id,checked,kind,current_ftp,estimate_ftp,"
+            "proposed_ftp,direction,confidence,low_confidence,reasons,signals,"
+            "source,suggestion_id) VALUES (?,?,'check',?,?,?,?,?,?,?,?,'weekly',?)",
+            (
+                user_id, when, float(current_ftp),
+                None if estimate_ftp is None else float(estimate_ftp),
+                float(proposed_ftp), direction, float(confidence),
+                1 if low_confidence else 0, json.dumps(list(reasons)),
+                json.dumps(list(signals)), suggestion_id,
+            ),
+        )
+        check_id = int(cur.lastrowid)
+        row = conn.execute(
+            "SELECT * FROM ftp_checks WHERE id=?", (check_id,)
+        ).fetchone()
+        conn.commit()
+        return _ftp_check_row(row)
+    finally:
+        conn.close()
+
+
+def record_ftp_clock_reset(
+    user_id: int, ftp: float, source: str,
+    when: Optional[_dt.datetime] = None, path: Optional[str] = None,
+) -> int:
+    """The rider overwrote FTP themselves: restart the weekly clock.
+
+    A manual entry, an accepted suggestion and an accepted ramp test all
+    replace whatever the last check proposed, so the pending weekly proposal
+    and any visible check notice are retired with it - they describe an FTP
+    the rider is no longer on.
+    """
+    stamp = (when or utc_now()).isoformat()
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE ftp_checks SET dismissed=1 WHERE user_id=? AND dismissed=0",
+            (user_id,),
+        )
+        conn.execute(
+            "UPDATE ftp_suggestions SET status='superseded',resolved=? "
+            "WHERE user_id=? AND status='pending' AND source='weekly'",
+            (stamp, user_id),
+        )
+        cur = conn.execute(
+            "INSERT INTO ftp_checks(user_id,checked,kind,current_ftp,proposed_ftp,"
+            "direction,source,dismissed) VALUES (?,?,'reset',?,?,'set',?,1)",
+            (user_id, stamp, float(ftp), float(ftp), source),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def latest_ftp_check(
+    user_id: int, kind: Optional[str] = None, path: Optional[str] = None
+) -> Optional[dict]:
+    """The newest ftp_checks row (of ``kind``, if given), or None."""
+    conn = connect(path)
+    try:
+        if kind is None:
+            row = conn.execute(
+                "SELECT * FROM ftp_checks WHERE user_id=? ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM ftp_checks WHERE user_id=? AND kind=? "
+                "ORDER BY id DESC LIMIT 1",
+                (user_id, kind),
+            ).fetchone()
+        return _ftp_check_row(row) if row else None
+    finally:
+        conn.close()
+
+
+def ftp_checks_list(
+    user_id: int, since: Optional[str] = None, path: Optional[str] = None
+) -> List[dict]:
+    """Weekly checks (not resets), oldest first, optionally from ``since``."""
+    conn = connect(path)
+    try:
+        sql = "SELECT * FROM ftp_checks WHERE user_id=? AND kind='check'"
+        args: list = [user_id]
+        if since:
+            sql += " AND checked >= ?"
+            args.append(since)
+        rows = conn.execute(sql + " ORDER BY id", args).fetchall()
+        return [_ftp_check_row(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def dismiss_ftp_check(
+    user_id: int, check_id: int, path: Optional[str] = None
+) -> bool:
+    """Hide a check notice; a still-pending suggestion from it is dismissed too."""
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT suggestion_id FROM ftp_checks WHERE id=? AND user_id=? "
+            "AND dismissed=0",
+            (check_id, user_id),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return False
+        conn.execute(
+            "UPDATE ftp_checks SET dismissed=1 WHERE id=? AND user_id=?",
+            (check_id, user_id),
+        )
+        if row["suggestion_id"] is not None:
+            conn.execute(
+                "UPDATE ftp_suggestions SET status='dismissed',resolved=? "
+                "WHERE id=? AND user_id=? AND status='pending'",
+                (utc_now().isoformat(), row["suggestion_id"], user_id),
+            )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def dismiss_ftp_checks_for_suggestion(
+    user_id: int, suggestion_id: int, path: Optional[str] = None
+) -> None:
+    """The rider resolved a weekly suggestion elsewhere; retire its notice."""
+    conn = connect(path)
+    try:
+        conn.execute(
+            "UPDATE ftp_checks SET dismissed=1 WHERE user_id=? AND suggestion_id=?",
+            (user_id, suggestion_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def activity_start_time(
