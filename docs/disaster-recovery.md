@@ -404,18 +404,28 @@ pairing and invitation, then lets a normal redeploy create it again, empty.
 
    It must list `CloudAuth`, `CloudControl`, `CloudObjects` and `CloudReplay`. If
    not, stop. Delete only `CloudAuth`: `CloudControl` keeps the API off.
-2. **The point of no return:**
+2. **Before deleting anything, check that you can redeploy.** Run
+   [3A](#3a-redeploy-storage-intact) now, with the API still off. Go on only if it
+   ends with `cloud deployment completed`. If it does not, stop and fix that first:
+   nothing has been lost yet.
+3. **The point of no return:**
 
    ```sh
    az rest --method delete --url "$TABLES/CloudAuth?api-version=2023-05-01"
    ```
 
-3. Wait five minutes, then redeploy with [3A](#3a-redeploy-storage-intact) and your
-   saved secrets. Azure can take 10 minutes to apply the permissions, so
-   `admin version` may fail at first. The API stays off.
-4. Turn the API on. `admin list-installations` must print `{"installations": []}`.
-   That proves the missing device is cut off. If it does not, turn the API off again.
-5. Enroll the riders one at a time, and write down each handle.
+4. Wait five minutes, then run [3A](#3a-redeploy-storage-intact) again with the same
+   secrets. **If it fails, do not stop here:** wait ten minutes and run it again.
+   Repeating it is safe. The API stays off.
+5. Wait ten minutes for Azure to apply the permissions, then turn the API on.
+   `admin list-installations` must print `{"installations": []}`. That proves the
+   missing device is cut off.
+   - **If it prints an error,** the permissions may not be ready. Turn the API off,
+     wait ten minutes and try again. If it still fails, turn the API off and run 3A
+     again.
+   - **If it lists any installation,** the reset did not work. Turn the API off and
+     leave it off.
+6. Enroll the riders one at a time, and write down each handle.
 
 ### If the operator token leaks
 
@@ -522,9 +532,10 @@ their IDs come from those three. The old roles can outlive what you deleted, so 
 different name will probably stop the deployment with
 `RoleDefinitionWithSameNameExists`. A deleted storage name can also stay reserved,
 reportedly for about 14 days. `az storage account check-name --name 'YOUR_STORAGE_NAME'`
-shows whether it is free. If you cannot reuse the names, the old roles, all named
-`Wattracker …`, must be deleted first or the template changed. None of this has been
-tested.
+shows whether it is free. If you cannot reuse the names, the template must be
+changed, or the old roles, all named `Wattracker …`, deleted first. **Delete them
+only if the old cloud is gone for good.** If Azure says a role still has
+assignments, stop: a running cloud may be using it. None of this has been tested.
 
 Every enrollment and pairing is gone. Each desktop needs a new invitation and
 each phone a new pairing.
