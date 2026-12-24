@@ -76,8 +76,9 @@ password and the cloud credential. Both are replaced during recovery.
 > say **Merged**. Ignore the date on the release page: it does not change when
 > the files do. Copy the commit after "built from main commit" there, open
 > `https://github.com/poopaskoopa/wattracker/commits/COMMIT`, and look for
-> `#541` and `#542` in the list. If either is missing or you are unsure, build
-> from `main` as below.
+> `#541` and `#542` in the list. If they are not on the first page, click
+> **Older** and keep looking until you pass the date each one was merged. If
+> either is missing or you are unsure, build from `main` as below.
 
 The published builds are unsigned. On macOS, download both
 `desktop-preview-…-macos.dmg` and `desktop-preview-…-SHA256SUMS.txt`, then check
@@ -274,13 +275,23 @@ read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOK
   commands read `WATTRACKER_CLOUD_OPERATOR_TOKEN`.
 - The first call after a quiet period can time out while the app starts. Try
   again once.
+- If the cloud accepts only Cloudflare, `READ_APP_HOST` is your custom domain
+  everywhere in this guide, including the address you give riders. The Azure
+  hostname answers `403`; restarting the apps does not fix that.
 - The list shows no names or dates. Run it before and after each enrollment: the
   handle that appears is the new one. Write down whose it is.
 - <a id="find-the-old-handle"></a>**To find a rider's old handle,** use those
-  notes. Without notes, rule out the handle that appeared at the new enrollment
-  and any you know belong to other riders; the old one is among the other
-  `active` handles. If several remain and a phone was stolen, revoke them all.
-  Anyone cut off by mistake enrolls again with a new invitation.
+  notes. **Without notes, be careful: the list cannot tell you whose a handle
+  is, and revoking cannot be undone.** Rule out the handle that appeared at the
+  new enrollment and any you know belong to other riders. If one `active` handle
+  remains, that is the old one.
+  - **Several remain, and a phone was lost or stolen:** revoke them all now. This
+    may also cut off riders who did nothing wrong, so warn everyone.
+  - **Several remain, and no phone is missing:** do not guess. Leave them until
+    you can work out whose they are.
+  - **A rider cut off by mistake** still sees **Enrolled**, but with `cloud sync
+    failed (401)`. They need a new invitation, and must then remove and pair
+    every phone again.
 - Revoking cuts off that desktop and all its phones. It does not delete their
   cloud data, and a revoked desktop can no longer delete it either.
 - **If the operator token leaks,** replace it: someone holding it can enroll
@@ -334,7 +345,7 @@ Paste each saved secret at its silent prompt. To replace one, run the matching
 `openssl` command in 3B, **save the output in the password manager first**, then
 paste it.
 
-**If the script ends with `cloud admin version command failed`,** the deployment
+**If the script says `cloud admin version command failed`,** the deployment
 itself has finished; only the final check failed. The app may have been slow to
 start, or, if you replaced the operator token, may still hold the old one.
 
@@ -390,6 +401,13 @@ each phone a new pairing.
    `main.bicepparam` to that name and replace every `TODO_`. Even in a
    restored file, update `budgetHookHost`, `budgetHookFunctionAppName`,
    `budgetHookPrincipalId`, `budgetStartDate` and `budgetEndDate`.
+
+   If the file sets `readCustomDomain` and the container apps environment is gone
+   too, set `restrictIngressToCloudflare = false` and set `readCustomDomain`,
+   `syncCustomDomain` and `customDomainCertificateName` to `''` for now. After
+   step 8, follow `docs/cloudflare-front-door.md` again (added by
+   [#549](https://github.com/poopaskoopa/wattracker/pull/549)) before connecting
+   any desktop. If only the storage account was lost, leave them as they are.
 4. **Image.** Get the current digest and verify it, using
    [Immutable cloud image handoff](../infra/azure/DEPLOY.md#immutable-cloud-image-handoff).
    For `COMMIT`, use the output of `git rev-parse HEAD` on current `main`.
@@ -419,11 +437,14 @@ each phone a new pairing.
 
    It publishes the hook, then turns the public API off and on again to prove
    the switch works. Add `--dry-run` to see the commands first.
-7. **Read the new address:**
+7. **Read the new address.** This prints the custom domain if the cloud accepts
+   only Cloudflare, and the Azure hostname otherwise:
 
    ```sh
    export WATTRACKER_CLOUD_READ_ENDPOINT="https://$(az containerapp show --name wattracker-read \
-     --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
+     --resource-group "$RESOURCE_GROUP" \
+     --query 'properties.configuration.ingress.[ipSecurityRestrictions && customDomains[0].name || fqdn] | [0]' --output tsv)"
+   echo "$WATTRACKER_CLOUD_READ_ENDPOINT"
    ```
 
 8. **Check.** `admin version` prints a commit, and `admin list-installations`
@@ -433,7 +454,13 @@ each phone a new pairing.
 ### 3C. If the cloud address changed
 
 The phone apps have the address built in, so pairing again is not enough.
-Compare the new address with the one you had. If it differs:
+Compare the new address with the one you had.
+
+**If your phones use a custom domain through Cloudflare,** do not change the
+apps. Point the domain's DNS records at the new Azure hostnames as in
+`docs/cloudflare-front-door.md`, then go to step 3.
+
+Otherwise, if the address differs:
 
 1. Set the new host, without `https://`, in both release environments. Each
    command prompts for the value:
@@ -445,7 +472,7 @@ Compare the new address with the one you had. If it differs:
 
 2. Ship new builds: [rebuilding the phone apps](#rebuilding-the-phone-apps).
 3. Give every desktop a new invitation (step 4), and pair every phone again
-   with the new build (step 5).
+   (step 5), with the new build if you shipped one.
 
 ### Kill switch
 
@@ -489,7 +516,8 @@ enroll again:
 
 1. **Lost or stolen phone?** Have the owner revoke the old handle
    [**now**](#lost-or-stolen-phone).
-2. **Owner, required:** revoke the old handle in every case.
+2. **Owner, required:** revoke the old handle as soon as you are sure which one
+   it is.
    [Find it](#find-the-old-handle), then run
    `admin revoke-installation HANDLE`. This cuts off the old phones. It does not
    delete the old installation's cloud data, and there is no command that does.
