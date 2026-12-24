@@ -1,0 +1,561 @@
+# Putting Cloudflare in front of the cloud
+
+This runbook makes strangers' traffic stop at Cloudflare instead of waking the
+Azure apps. At the end, both Container Apps accept connections only from
+Cloudflare's addresses, and Cloudflare forwards only the paths the API serves.
+
+Nothing here has been run against Azure or Cloudflare. Bicep was compiled and
+evaluated offline; everything marked **unverified** below is confirmed only when
+you run it.
+
+**The one rule: do Part F last.** Until then the old Azure hostname keeps
+working, so you can stop after any step and nothing breaks. Part F turns the
+Azure hostname off for everyone.
+
+| | Before | After |
+|---|---|---|
+| Phones, desktop enrollment and pairing, operator CLI | Azure hostname of `wattracker-read` | `cloud.wattracker.com` |
+| Desktop uploads | Azure hostname of `wattracker-sync` | `sync.wattracker.com` |
+
+Replace `wattracker.com` with your own domain if it differs. Do not use
+`api.wattracker.com`: it is the checked-in placeholder, and the iOS release
+refuses it. Never commit or paste the real `*.azurecontainerapps.io` hostnames
+into GitHub.
+
+Run one command at a time, from the repository root, in one terminal window.
+
+## Before you start
+
+- [ ] PR #541 ("Republish everything after a desktop re-enrolls") is merged,
+      **and** the desktop app you run was built after it. Without it, Part E
+      reports success and leaves the cloud empty.
+- [ ] The domain is active in Cloudflare on the Free plan or higher.
+- [ ] Your `infra/azure/main.local.bicepparam` works today with
+      `scripts/deploy_cloud.py`, and the secrets it reads are exported
+      (see [DEPLOY.md](../infra/azure/DEPLOY.md)).
+
+```sh
+az login
+```
+
+```sh
+export RESOURCE_GROUP='TODO_RESOURCE_GROUP'
+```
+
+Record the installation you have now. You revoke it at the end of Part E.
+
+```sh
+.venv/bin/python -m wattracker.cloud.admin list-installations
+```
+
+## Part A. Certificate between Cloudflare and Azure
+
+Cloudflare issues a free Origin CA certificate that only Cloudflare trusts. It
+is uploaded to the Container Apps environment by hand, and the template refers
+to it by name. The private key is made on your Mac, goes to Azure over TLS, and
+is then deleted. It is never in the repository, the parameter file or a command
+argument.
+
+Azure's own free managed certificate does not work here. Microsoft says a CNAME
+through Cloudflare "blocks certificate issuance and renewal", and that DigiCert
+must be able to reach the app, which Part F prevents
+([requirements](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-managed-certificates#free-certificate-requirements)).
+
+1. Make a private folder.
+
+   ```sh
+   export CERT_DIR="$(mktemp -d)"
+   ```
+
+2. Make the key and the signing request.
+
+   ```sh
+   openssl req -new -newkey rsa:2048 -nodes -keyout "$CERT_DIR/origin.key" -out "$CERT_DIR/origin.csr" -subj "/CN=cloud.wattracker.com"
+   ```
+
+3. Copy the request. It holds no secret.
+
+   ```sh
+   pbcopy < "$CERT_DIR/origin.csr"
+   ```
+
+4. In Cloudflare, open the domain, then **SSL/TLS > Origin Server > Create
+   Certificate**.
+   - Choose **Use my private key and CSR** and paste.
+   - Replace the default hostnames with exactly these two:
+     `cloud.wattracker.com` and `sync.wattracker.com`.
+   - Keep the longest validity and write the expiry date in your calendar.
+     Cloudflare sends no reminder, and an expired certificate is an outage.
+   - Select **Create**, keep the **PEM** format, and copy the certificate.
+
+5. Save what you copied.
+
+   ```sh
+   pbpaste > "$CERT_DIR/origin.crt"
+   ```
+
+6. Check that it belongs to your key. This must print `match`.
+
+   ```sh
+   diff <(openssl x509 -in "$CERT_DIR/origin.crt" -pubkey -noout) <(openssl pkey -in "$CERT_DIR/origin.key" -pubout) && echo match
+   ```
+
+7. Join the certificate and the key into one file.
+
+   ```sh
+   { cat "$CERT_DIR/origin.crt"; echo; cat "$CERT_DIR/origin.key"; } > "$CERT_DIR/origin.pem"
+   ```
+
+8. Upload it. (**Unverified:** the CLI accepts this file format, but Azure has
+   not been asked to.)
+
+   ```sh
+   az containerapp env certificate upload --name wattracker-aca-env --resource-group "$RESOURCE_GROUP" --certificate-file "$CERT_DIR/origin.pem" --certificate-name wattracker-cloudflare-origin --query properties.provisioningState --output tsv
+   ```
+
+9. Confirm the name, state and expiry.
+
+   ```sh
+   az containerapp env certificate list --name wattracker-aca-env --resource-group "$RESOURCE_GROUP" --query "[].{name:name, state:properties.provisioningState, expires:properties.expirationDate}" --output table
+   ```
+
+10. Delete the local copy. If you ever need it again, make a new one.
+
+    ```sh
+    rm -rf -- "${CERT_DIR:?}"
+    ```
+
+## Part B. Prove to Azure that you own the names
+
+1. Get the verification code. It is the same for both apps; if the two lines
+   differ, use each app's own.
+
+   ```sh
+   az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.customDomainVerificationId --output tsv
+   ```
+
+   ```sh
+   az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query properties.customDomainVerificationId --output tsv
+   ```
+
+2. In Cloudflare, **DNS > Records**, add two **TXT** records with that code as
+   the content: `asuid.cloud` and `asuid.sync`.
+
+3. Wait until both print the code.
+
+   ```sh
+   dig +short TXT asuid.cloud.wattracker.com
+   ```
+
+   ```sh
+   dig +short TXT asuid.sync.wattracker.com
+   ```
+
+4. In `infra/azure/main.local.bicepparam`, add these lines. Leave the
+   restriction off.
+
+   ```bicep
+   param readCustomDomain = 'cloud.wattracker.com'
+   param syncCustomDomain = 'sync.wattracker.com'
+   param customDomainCertificateName = 'wattracker-cloudflare-origin'
+   param restrictIngressToCloudflare = false
+   ```
+
+   The first three go together. If one is missing, the deployment stops before
+   it changes anything. From now on keep them in the file: a deployment without
+   them removes the names from the apps.
+
+5. Deploy from an up-to-date, clean `main`. `--always-deploy` is needed because
+   no new image is involved.
+
+   ```sh
+   .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP" --always-deploy
+   ```
+
+6. Confirm both names show `SniEnabled`.
+
+   ```sh
+   az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.customDomains[].{name:name, binding:bindingType}" --output table
+   ```
+
+   ```sh
+   az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.customDomains[].{name:name, binding:bindingType}" --output table
+   ```
+
+Phones and desktops still use the Azure hostname and notice nothing. New
+desktop enrollments now receive `https://sync.wattracker.com`.
+
+## Part C. Cloudflare rules, before any traffic arrives
+
+Set these up before the DNS records in Part D, so the names are never open
+without them. They fit the Free plan, which allows 5 custom rules, 10
+configuration rules, 10 cache rules and 1 rate limiting rule. This uses one of
+each.
+
+Leave zone-wide settings alone where a rule can do the job; a zone-wide change
+also hits any other site on the domain.
+
+1. **Bot Fight Mode: off** (**Security > Settings**). It applies to the whole
+   domain, no rule can exempt a hostname from it, and it "may challenge API or
+   mobile app traffic". The apps cannot answer a challenge.
+
+2. **Configuration rule** (**Rules > Overview > Create rule > Configuration
+   Rule**). Match with this expression:
+
+   ```text
+   http.host in {"cloud.wattracker.com" "sync.wattracker.com"}
+   ```
+
+   Then set:
+   - **SSL: Strict**. Cloudflare checks Azure's certificate, and a missing
+     binding becomes an error instead of an answer from the wrong place.
+   - **Browser Integrity Check: Off**. It blocks Python's default user agent
+     with error 1010, and installed desktop apps still send that one.
+   - **I'm Under Attack: Off**, if it is offered.
+
+3. **Cache rule** (**Caching > Cache Rules**), same expression, **Cache
+   eligibility: Bypass cache**. JSON is not cached by default and the API sends
+   `no-store`; this rule keeps rider data out of the edge even if either changes.
+
+4. **Custom rule** (**Security > Security rules > Custom rules**), action
+   **Block**. It refuses plain HTTP and every path the API does not serve, so
+   scanners asking for `/` or `/.env` never reach Azure. Choose **Edit
+   expression** and paste:
+
+   ```text
+   (http.host in {"cloud.wattracker.com" "sync.wattracker.com"} and not ssl)
+   or (http.host eq "cloud.wattracker.com" and not (
+     starts_with(http.request.uri.path, "/api/v1/account/wipe")
+     or starts_with(http.request.uri.path, "/api/v1/admin/")
+     or starts_with(http.request.uri.path, "/api/v1/context")
+     or starts_with(http.request.uri.path, "/api/v1/devices")
+     or starts_with(http.request.uri.path, "/api/v1/edits")
+     or starts_with(http.request.uri.path, "/api/v1/enrollment/")
+   ))
+   or (http.host eq "sync.wattracker.com" and not (
+     starts_with(http.request.uri.path, "/api/v1/admin/version")
+     or starts_with(http.request.uri.path, "/api/v1/sync/")
+   ))
+   ```
+
+   `tests/test_cloudflare_ingress.py` compares this block with the routes the
+   app really serves. A new route family needs a line here and in Cloudflare.
+
+5. **Rate limiting rule** (**Security > Security rules > Rate limiting
+   rules**). The Free plan matches on path only, so it covers the whole domain:
+
+   ```text
+   starts_with(http.request.uri.path, "/api/v1/")
+   ```
+
+   - Same characteristics: **IP**
+   - When rate exceeds: **300 requests** per **10 seconds**
+   - Action: **Block**, for **10 seconds**
+
+   Why 300: the desktop uploads one page at a time and the phones read one page
+   at a time (two while a ride opens). At an optimistic 100 ms per request that
+   is about 100 requests in 10 seconds per device, so a first full upload plus
+   two phones refreshing behind one home address still fits. Real requests wait
+   on storage and are slower. A limited phone or desktop backs off and retries;
+   it is never unpaired.
+
+## Part D. Point the names at Azure and check them
+
+1. Get the two Azure hostnames.
+
+   ```sh
+   az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv
+   ```
+
+   ```sh
+   az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv
+   ```
+
+2. In Cloudflare, **DNS > Records**, add two **CNAME** records with **Proxy
+   status: Proxied** (orange cloud): `cloud` to the first hostname and `sync` to
+   the second. Keep them proxied. Phones do not trust the Origin CA certificate
+   they would see with the orange cloud off.
+
+3. The read app answers through Cloudflare. Expect `HTTP/2 404`, a `cf-ray`
+   header, `cf-cache-status` absent, `DYNAMIC` or `BYPASS` (never `HIT`), and
+   the body `{"detail":"not found"}`. The first try can take 40 seconds while
+   Azure wakes up.
+
+   ```sh
+   curl -sSi https://cloud.wattracker.com/api/v1/context
+   ```
+
+4. The sync app answers. Expect `401` and
+   `{"detail":"writer authorization required"}`.
+
+   ```sh
+   curl -sSi https://sync.wattracker.com/api/v1/sync/status
+   ```
+
+5. Unknown paths are blocked. Expect `403`.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' https://cloud.wattracker.com/
+   ```
+
+6. The operator CLI works on both. Each prints the running commit.
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin version --endpoint https://cloud.wattracker.com
+   ```
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin version --endpoint https://sync.wattracker.com
+   ```
+
+7. An installed desktop's user agent is let through. Expect `404`; a `403` here
+   means Browser Integrity Check or Bot Fight Mode is still on.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' -A 'Python-urllib/3.12' https://cloud.wattracker.com/api/v1/context
+   ```
+
+8. Use the new name for the operator CLI from now on. Change it wherever your
+   shell sets it too.
+
+   ```sh
+   export WATTRACKER_CLOUD_READ_ENDPOINT='https://cloud.wattracker.com'
+   ```
+
+If a step fails, see [What an error means](#what-an-error-means). Nobody
+depends on the new names yet.
+
+## Part E. Move every client
+
+Do all of this before Part F. A client left on the Azure hostname stops working
+there.
+
+1. **iOS.** Set the release host. Type `cloud.wattracker.com` at the prompt.
+
+   ```sh
+   /opt/homebrew/bin/gh secret set WATTRACKER_IOS_API_HOST --env ios-code-signing
+   ```
+
+   Changing a secret does not ship a build. Push the next `ios-v*` tag on the
+   tip of `main`, as in [ios-testflight.md](ios-testflight.md). If
+   `ios/WatTracker/Config/Production.local.xcconfig` exists on your Mac, change
+   its `WATTRACKER_API_HOST` as well.
+
+2. **Android**, if anyone uses it. Same value, then a new release, as in
+   [android-distribution.md](android-distribution.md).
+
+   ```sh
+   /opt/homebrew/bin/gh secret set WATTRACKER_ANDROID_CLOUD_AUTHORITY --env android-code-signing
+   ```
+
+3. Install the new build on every phone. **Settings** should show
+   `cloud.wattracker.com`. The pairing survives the update, so the phone should
+   still load data.
+
+4. **Each desktop.** It stored the Azure hostnames when it enrolled, and today
+   the only way to change them is to enroll again. Print an invitation:
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin invite
+   ```
+
+   In the desktop app, **Settings > Cloud sync**, set the read endpoint to
+   `https://cloud.wattracker.com`, paste the invitation, and save. Then select
+   **Sync now** and wait for **Last successful push** to change and **Pending
+   objects** to reach 0. This first upload sends everything again.
+
+5. **Pair every phone again.** Enrolling creates a new, separate cloud space,
+   and phones paired before it stay on the old one. Generate a code on the
+   desktop and pair as usual, then check that a recent ride appears.
+
+6. Revoke the old installation. Compare with the list you saved at the start,
+   and revoke only a handle that was already on it.
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin list-installations
+   ```
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin revoke-installation TODO_OLD_OPERATOR_HANDLE
+   ```
+
+   This also cuts off anything still paired to the old space. Its stored data
+   stays in Azure until it is wiped.
+
+**Could the desktop change its address without enrolling again?** Yes, safely.
+The signature covers the method, path, body, time and account, not the hostname,
+and both names reach the same apps and storage. An "edit endpoint" control in the
+desktop would keep every pairing. It does not exist yet; do not edit the
+database by hand instead.
+
+## Part F. Close the Azure hostname
+
+Only start when every desktop and phone works through the new names.
+
+1. Check that the checked-in Cloudflare ranges are current.
+
+   ```sh
+   .venv/bin/python scripts/check_cloudflare_ips.py
+   ```
+
+2. In `infra/azure/main.local.bicepparam`, change one line:
+
+   ```bicep
+   param restrictIngressToCloudflare = true
+   ```
+
+3. Deploy. The script checks the running version through
+   `cloud.wattracker.com`, because the Azure hostname no longer answers.
+
+   ```sh
+   .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP" --always-deploy
+   ```
+
+4. The Azure hostname is closed. Expect `403` from both.
+
+   ```sh
+   export READ_FQDN="$(az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
+   ```
+
+   ```sh
+   export SYNC_FQDN="$(az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
+   ```
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' "https://$READ_FQDN/api/v1/context"
+   ```
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' "https://$SYNC_FQDN/api/v1/sync/status"
+   ```
+
+5. A forged Cloudflare address does not open it. Expect `403`. If this prints
+   `404`, the lock can be bypassed: say so on the pull request or an issue.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' -H 'X-Forwarded-For: 173.245.48.1' "https://$READ_FQDN/api/v1/context"
+   ```
+
+6. Repeat Part D steps 3 to 6. Then select **Sync now** on the desktop and pull
+   to refresh on a phone.
+
+### Does a refused request still wake Azure?
+
+Microsoft does not say whether a request refused by an IP rule starts a replica
+or counts as a billed request. This shows the first part.
+
+1. Leave the phones and desktops alone for ten minutes. Repeat until this
+   prints `0`.
+
+   ```sh
+   az containerapp replica list --name wattracker-read --resource-group "$RESOURCE_GROUP" --query 'length(@)' --output tsv
+   ```
+
+2. Send 20 refused requests.
+
+   ```sh
+   for i in {1..20}; do curl -sS -o /dev/null -w '%{http_code} ' "https://$READ_FQDN/api/v1/context"; done
+   ```
+
+3. Run the command from step 1 again right away, and once a minute for three
+   minutes. Still `0` means a refused request costs no compute. `1` means it
+   does, and the lock then protects the app but not the bill.
+
+For billing, look at the app's **Metrics > Requests** in the Azure portal for
+the same minutes. If the 20 requests appear there, assume they count toward the
+2 million free requests a month.
+
+## Undo
+
+- **Part F.** Set `restrictIngressToCloudflare = false` and deploy again with
+  the same command. The template then sends an empty rule list, which opens the
+  Azure hostname. The custom names keep working.
+- **A Cloudflare rule.** Turn that rule off in the dashboard. It takes effect in
+  seconds. If the custom rule blocks something real, turning it off is safe.
+- **Cloudflare itself is down.** Undo Part F so the Azure hostname answers. The
+  operator CLI can use it at once. Desktops need a new enrollment against it and
+  phones need a build with the old host, so for a short outage waiting is better:
+  the desktop is the source of truth and catches up by itself.
+- **Everything.** Undo Part F first, move the clients back, and only then remove
+  the three custom-domain lines and the DNS records. Never remove them while
+  phones still use the names.
+
+## What an error means
+
+| You see | Where it comes from | Do this |
+|---|---|---|
+| `403` and `RBAC: access denied` | Azure refused the address | You used the Azure hostname, or a Cloudflare range is missing: run `scripts/check_cloudflare_ips.py` |
+| `403` and `error code: 1010` | Browser Integrity Check | Part C step 2 |
+| `403` with a "Just a moment" page | A Cloudflare challenge | Part C steps 1 and 2 |
+| `403` with a Cloudflare block page | The custom rule | Check the path against Part C step 4; **Security > Analytics** names the rule |
+| `429` and `error code: 1015` | The rate limit | Wait 10 seconds; raise the limit if it was you |
+| `525` or `526` | The certificate or the binding | Part B step 6, and the expiry from Part A step 9 |
+| `522` or `524` | Azure did not answer in time | Try again; it may have been starting |
+| `503` and `public API unavailable`, or a JSON `403` saying `disabled` | The budget kill switch | [DEPLOY.md](../infra/azure/DEPLOY.md), section 4 |
+
+Phones treat 403, 429 and 5xx as "try later" and keep showing saved data. Only
+repeated 404 answers unpair a phone, and neither Cloudflare nor the lock sends
+one.
+
+## Keeping it working
+
+- `.github/workflows/cloudflare-ip-drift.yml` compares
+  `infra/azure/cloudflare-ipv4.json` with Cloudflare's published list every day
+  and fails if they differ. Treat that as urgent: update the file, merge, and
+  deploy with `--always-deploy`.
+- To renew the certificate, repeat Part A with a new `--certificate-name`, change
+  `customDomainCertificateName`, and deploy. Delete the old certificate after.
+- Do not change custom domains or IP rules with `az` or in the portal. The next
+  deployment overwrites them with what the parameter file says.
+
+## What this does not stop
+
+- **Someone who targets the API on purpose.** The paths are public in this
+  repository. One request to a valid path every few minutes, from one address,
+  still keeps an app awake through Cloudflare. The rate limit caps a flood from
+  one address; it does not stop a slow drip or many addresses at once. Each app
+  is capped at one replica, so the worst case is both running all month: about
+  1.3 million vCPU-seconds each, against 180,000 free ones they share. The $10
+  budget alarm switches the API off inside the app, but requests can still wake
+  it to hear "unavailable".
+- **Other Cloudflare customers.** The allowed addresses are shared by all of
+  them. Anyone who learns the Azure hostname may be able to send traffic to it
+  through their own Cloudflare account, past these rules. Older app builds
+  contain that hostname, so treat it as known. It gives no access to data.
+- **Cloudflare can read the traffic.** It decrypts and re-encrypts every
+  request, including ride data, pairing codes and the operator token. Request
+  signing stops changes to signed requests, not reading.
+- **Unknown billing for refused requests.** See the test above.
+
+Data access does not depend on any of this. It is still by invitation, and the
+app checks every request itself.
+
+Not included, worth considering later: having the 100% budget action disable
+ingress in Azure, which would stop the wake-ups, and throttling unauthenticated
+requests inside the app.
+
+## Limits compared with the apps
+
+| | Cloudflare | WatTracker |
+|---|---|---|
+| Request body | 100 MB (Free) | 8 MB enforced by the app |
+| Time to answer | 125 s, then `524` | Desktop 30 s to read, 90 s to upload; phones 60 s idle, 120 s total |
+| Redirects | None from these rules | Desktop, operator CLI and Android refuse them; iOS would follow one, so add no redirect rule for these names |
+| CORS | Not changed | `allowedOrigin` names the web app, not the API, so it stays the same |
+
+The budget Function writes to storage and never calls the apps, and Container
+Apps health probes run inside the environment, so the lock affects neither.
+`scripts/migrate_budget_hook.py` probes through the custom domain once the lock
+is on.
+
+Sources, read 2026-12-24:
+[IP restrictions](https://learn.microsoft.com/en-us/azure/container-apps/ip-restrictions),
+[own certificates](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-certificates),
+[billing](https://learn.microsoft.com/en-us/azure/container-apps/billing),
+[Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/),
+[Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/),
+[custom rules](https://developers.cloudflare.com/waf/custom-rules/),
+[rate limiting](https://developers.cloudflare.com/waf/rate-limiting-rules/),
+[Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/bot-fight-mode/),
+[Browser Integrity Check](https://developers.cloudflare.com/waf/tools/browser-integrity-check/),
+[connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/).

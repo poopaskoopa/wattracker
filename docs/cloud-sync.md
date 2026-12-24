@@ -79,6 +79,10 @@ seconds, it reports that it may be scaling up from zero and should be retried;
 it does not retry automatically. Other transport failures remain the generic
 `cloud admin request failed` message.
 
+When the deployment is restricted to Cloudflare
+([cloudflare-front-door.md](cloudflare-front-door.md)), the endpoint must be the
+custom domain. The Azure hostname answers `403`, and the CLI says so.
+
 The operator gives the printed, one-time invitation to the rider. The rider
 pastes it into the desktop cloud settings with the printed read endpoint. The
 desktop enrolls against the read endpoint, stores the HTTPS sync endpoint in

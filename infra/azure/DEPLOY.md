@@ -88,6 +88,13 @@ the desktop.
   --resource-group "$RESOURCE_GROUP"
 ```
 
+To put Cloudflare in front of the apps, so strangers cannot wake them, follow
+[`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md) after a
+normal deployment works. Once `restrictIngressToCloudflare` is on, the generated
+Azure hostnames answer `403`, so use the custom domain wherever this runbook
+uses the read app's `fqdn`. `deploy_cloud.py` does that for its version check by
+itself.
+
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
 digest only from a successful `cloud-publish.yml` run for current `main`,
