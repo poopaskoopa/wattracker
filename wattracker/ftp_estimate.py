@@ -815,7 +815,13 @@ def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
     rpe_down, hr_down = _points_down(rpe, current), _points_down(hr, current)
     if rpe_down and hr_down:
         return None
-    hr_abstain = (hr.abstain or "no_data") if hr is None or hr.estimate is None else ""
+    # A missing heart-rate signal is no heart-rate data, not an anomaly.
+    if hr is None:
+        hr_abstain = "no_data"
+    elif hr.estimate is None:
+        hr_abstain = hr.abstain or "no_data"
+    else:
+        hr_abstain = ""
     if rpe_down:
         if hr_abstain == "no_data":
             if rpe.agreeing >= RPE_ONLY_DROP_RIDES:
@@ -870,12 +876,14 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
     # that to 224 would be a 3.2% step.
     # And at or above the floor: 0.95 * 190 W is 180.5, and round() makes
     # that 180.
+    # The floor never reaches above the whole-watt current FTP: at 250.4 W,
+    # ceil(250.4) is 251, which would turn a floored drop into a raise.
+    current_w = int(round(current))
     hi = math.floor(current + limit)
     lo = math.ceil(current - limit)
     if floor is not None:
-        lo = max(lo, min(hi, math.ceil(floor - 1e-9)))
+        lo = max(lo, min(hi, current_w, math.ceil(floor - 1e-9)))
     proposed_w = min(hi, max(lo, int(round(proposed))))
-    current_w = int(round(current))
     held_back = (drop_held_back(signals, current)
                  if proposed_w < current_w else None)
     if held_back:

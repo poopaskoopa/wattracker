@@ -1412,6 +1412,16 @@ def test_floor_cannot_lift_the_result():
     assert not any(r.startswith("Held ") for r in est.reasons)
 
 
+def test_floor_rounding_never_turns_a_drop_into_a_raise():
+    """At 250.4 W the floor is capped at 250.4, and ceil() of that is 251:
+    a floored drop came out as "up" 251 W. The floor's whole-watt bound
+    stops at the rounded current FTP."""
+    down = [fe.Signal("rpe", 235.0, 0.8, "r", agreeing=3),
+            fe.Signal("hr_efficiency", 235.0, 0.8, "h", agreeing=3)]
+    est = fe.blend(250.4, down, holds=[266.0, 265.0])
+    assert est.direction == "unchanged" and est.proposed_ftp == 250.0
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0])
 def test_blend_ignores_non_finite_holds(bad):
     """p.py F7: two NaN holds floored the result and printed "Held nan W"."""
@@ -1550,6 +1560,19 @@ def test_heart_rate_set_aside_as_anomalous_blocks_a_ratings_drop():
     assert hr.estimate is None and hr.abstain == "anomalous"
     assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
     assert "heart rate was set aside" in est.reasons[0]
+
+
+def test_rpe_alone_with_no_heart_rate_signal_at_all():
+    """No hr_efficiency signal in the list is no heart-rate data: RPE alone
+    drops only with RPE_ONLY_DROP_RIDES agreeing rides (it used to raise
+    AttributeError)."""
+    three = fe.blend(250.0, [fe.Signal("rpe", 200.0, 0.8, "r",
+                                       agreeing=fe.RPE_ONLY_DROP_RIDES)])
+    assert three.direction == "down" and three.proposed_ftp < 250.0
+    two = fe.blend(250.0, [fe.Signal("rpe", 200.0, 0.8, "r",
+                                     agreeing=fe.RPE_ONLY_DROP_RIDES - 1)])
+    assert two.direction == "unchanged" and two.proposed_ftp == 250.0
+    assert "a drop needs 3" in two.reasons[0]
 
 
 def test_raises_are_not_gated_on_heart_rate():
