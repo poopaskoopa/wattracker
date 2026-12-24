@@ -171,6 +171,18 @@ def test_drift_check_runs_on_a_schedule_without_credentials():
     assert "run: python3 scripts/check_cloudflare_ips.py" in workflow
     assert "secrets." not in workflow
     assert re.search(r"(?m)^permissions:\n  contents: read\n\njobs:", workflow)
+    assert workflow.count("permissions:") == 1
+    assert "persist-credentials: false" in workflow
+
+
+def test_a_pull_request_that_edits_the_ranges_is_compared_with_cloudflare():
+    """`pull_request`, never `pull_request_target`: a fork's code runs without secrets."""
+    workflow = (ROOT / ".github/workflows/cloudflare-ip-drift.yml").read_text()
+    assert (
+        "\n  pull_request:\n    paths:\n      - infra/azure/cloudflare-ipv4.json\n  schedule:\n"
+    ) in workflow
+    assert "pull_request_target" not in workflow
+    assert "${{" not in workflow
 
 
 # --- the runbook -----------------------------------------------------------
@@ -305,6 +317,20 @@ def test_undoing_the_lock_while_cloudflare_is_down_uses_the_azure_host_first():
         "-m wattracker.cloud.admin version",
     )]
     assert order == sorted(order)
+
+
+def test_the_emergency_deployment_validates_first_and_names_no_secret():
+    step = RUNBOOK.split("**The deployment script refuses to run", 1)[1].split("\n- **", 1)[0]
+    commands = re.findall(r"```sh\n(.*?)```", step, re.DOTALL)
+    validate, create = (c.strip() for c in commands if "az deployment group" in c)
+    common = '--resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam'
+    # The name is deploy_cloud.py's default, so its printed status command still works.
+    assert validate.startswith(f"az deployment group validate {common} --query ")
+    assert create.startswith(f"az deployment group create --name wattracker-cloud {common} --query ")
+    for command in commands:
+        assert "SECRET" not in command and "TOKEN" not in command
+    for name in ("WATTRACKER_CLOUD_SERVER_SECRET", "WATTRACKER_OPERATOR_TOKEN", "readImage", "syncImage"):
+        assert f"`{name}`" in step, name
 
 
 def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():

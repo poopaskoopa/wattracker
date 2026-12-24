@@ -1,8 +1,15 @@
 # Putting Cloudflare in front of the cloud
 
-This runbook makes strangers' traffic stop at Cloudflare instead of waking the
-Azure apps. At the end, both Container Apps accept connections only from
-Cloudflare's addresses, and Cloudflare forwards only the paths the API serves.
+This runbook makes ordinary strangers' traffic, such as scanners, stop at
+Cloudflare instead of waking the Azure apps. At the end, both Container Apps
+accept connections only from Cloudflare's addresses, and Cloudflare forwards
+only the API's paths.
+
+**It is a filter, not a wall.** All Cloudflare customers share those addresses.
+Anyone who knows an Azure hostname can send requests to it through their own
+Cloudflare account, past every rule below. That can cost you money. It gives no
+access to data: the app still checks every request itself. See
+[What this does not stop](#what-this-does-not-stop).
 
 Nothing here has been run against Azure or Cloudflare. Bicep was compiled and
 evaluated offline; everything marked **unverified** below is confirmed only when
@@ -34,7 +41,10 @@ Run one command at a time, from the repository root, in one terminal window.
 - [ ] Your `infra/azure/main.local.bicepparam` works today with
       `scripts/deploy_cloud.py` (see [DEPLOY.md](../infra/azure/DEPLOY.md)).
 
-Then set up this terminal window. If you open a new one later, do this again.
+Then set up this terminal window. If you open a new one later, do this again,
+but once Part D is done use `https://cloud.wattracker.com` for
+`WATTRACKER_CLOUD_READ_ENDPOINT`. The window holds two secrets, so close it when
+you finish.
 
 ```sh
 az login
@@ -234,6 +244,21 @@ must be able to reach the app, which Part F prevents
    confirmed, do not undo anything. Run the check it prints. The app may still
    have been starting.
 
+   **Unverified:** that Azure accepts the names with only the TXT records, before
+   the CNAME records of Part D exist. If the deployment **failed**, nobody is
+   locked out: the restriction is off and the Azure hostnames still work. See
+   why:
+
+   ```sh
+   az deployment group show --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --query properties.error --output json
+   ```
+
+   If it is about a domain or a TXT record, repeat step 3, wait ten minutes and
+   deploy once more. If Azure still refuses, set the three domain parameters back
+   to `''`, deploy, and stop here. That removes the names again, and phones and
+   desktops notice nothing. The error can contain your subscription ID, so do not
+   post it publicly.
+
 6. Confirm both names show `SniEnabled`.
 
    ```sh
@@ -286,8 +311,8 @@ also hits any other site on the domain.
    if either changes.
 
 4. **Custom rule** (**Security > Security rules > Custom rules**), action
-   **Block**. It refuses plain HTTP and every path the API does not serve, so
-   scanners asking for `/` or `/.env` never reach Azure. Choose **Edit
+   **Block**. It refuses plain HTTP and every path that does not start like an
+   API path, so scanners asking for `/` or `/.env` never reach Azure. Choose **Edit
    expression** and paste:
 
    ```text
@@ -534,7 +559,8 @@ Only start when every desktop and phone works through the new names.
    ```
 
 5. A forged Cloudflare address does not open it. Expect `403`. If this prints
-   `404`, the lock can be bypassed: say so on the pull request or an issue.
+   `404`, the lock can be bypassed. Do not post that publicly: record it in a
+   draft advisory on GitHub, under **Security > Advisories**.
 
    ```sh
    curl -sS -o /dev/null -w '%{http_code}\n' -H 'X-Forwarded-For: 173.245.48.1' "https://$READ_FQDN/api/v1/context"
@@ -598,19 +624,61 @@ the same minutes. If the 20 requests appear there, assume they count toward the
   ```
 
   When Cloudflare is back, repeat Part D step 8 and Part F.
+- **The deployment script refuses to run and this cannot wait.** It stops when it
+  cannot match the images with a published build, even if you only want to change
+  the lock or the ranges. Deploy without it:
+  1. Use an up-to-date, clean `main`. The first command must print nothing and
+     the second must succeed.
+
+     ```sh
+     git status --short
+     ```
+
+     ```sh
+     git switch main && git pull --ff-only
+     ```
+
+  2. Make the change in `infra/azure/main.local.bicepparam`. Leave the
+     `readImage` and `syncImage` lines alone, so the same images keep running.
+  3. The file reads `WATTRACKER_CLOUD_SERVER_SECRET` and
+     `WATTRACKER_OPERATOR_TOKEN` from this terminal, as the script does. In a new
+     window, repeat [Before you start](#before-you-start) until it prints
+     `ready`. Never put them in a command.
+  4. Check. Go on only if this prints `Succeeded`.
+
+     ```sh
+     az deployment group validate --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
+     ```
+
+  5. Deploy. This must also print `Succeeded`.
+
+     ```sh
+     az deployment group create --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
+     ```
+
+  6. Check the result: Part F step 4 for the lock (`404` and `401` mean it is
+     off), or [Keeping it working](#keeping-it-working) for the ranges. Use the
+     script again next time.
 - **Everything.** Do this in order. Phones must stop using the names before the
   names are removed.
   1. Point this terminal at the Azure hostname with the `export` command above,
      then undo Part F.
   2. Set the iOS and Android release host secrets back to the Azure hostname,
-     ship new builds, and install them on every phone.
+     ship new builds, and install them on every phone. Change
+     `Production.local.xcconfig` back too, if you have it.
   3. Set `readCustomDomain`, `syncCustomDomain` and
      `customDomainCertificateName` to `''`, and deploy with the same command as
      Part F. Desktop uploads now wait in the queue.
   4. Enroll each desktop again with a new invitation and the Azure read address.
      Then remove and pair each phone again, as in Part E.
   5. Revoke the old installation, and delete the DNS records and the Cloudflare
-     rules.
+     rules. If your shell sets `WATTRACKER_CLOUD_READ_ENDPOINT`, change it back.
+  6. Delete the certificate from Azure, then revoke it in Cloudflare under
+     **SSL/TLS > Origin Server**.
+
+     ```sh
+     az containerapp env certificate delete --name wattracker-aca-env --resource-group "$RESOURCE_GROUP" --certificate wattracker-cloudflare-origin
+     ```
 
 ## What an error means
 
@@ -635,6 +703,20 @@ one.
   `infra/azure/cloudflare-ipv4.json` with Cloudflare's published list every day
   and fails if they differ. Treat that as urgent: update the file, merge, and
   deploy with `--always-deploy`.
+- A green check covers the file, not Azure. After deploying new ranges with the
+  lock on, confirm that Azure has them. Both must print `match`.
+
+  ```sh
+  diff <(az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.ipSecurityRestrictions[].ipAddressRange" --output tsv | sort) <(grep -oE '[0-9.]+/[0-9]+' infra/azure/cloudflare-ipv4.json | sort) && echo match
+  ```
+
+  ```sh
+  diff <(az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.ipSecurityRestrictions[].ipAddressRange" --output tsv | sort) <(grep -oE '[0-9.]+/[0-9]+' infra/azure/cloudflare-ipv4.json | sort) && echo match
+  ```
+
+- GitHub turns the daily check off after 60 days without activity in the
+  repository. If that happens, turn it on again under **Actions > Cloudflare IP
+  drift**.
 - To renew the certificate, repeat Part A with a new `--certificate-name`, change
   `customDomainCertificateName`, and deploy. Delete the old certificate after.
 - Do not change custom domains or IP rules with `az` or in the portal. The next
@@ -645,15 +727,18 @@ one.
 - **Someone who targets the API on purpose.** The paths are public in this
   repository. One request to a valid path every few minutes, from one address,
   still keeps an app awake through Cloudflare. The rate limit caps a flood from
-  one address; it does not stop a slow drip or many addresses at once. Each app
-  is capped at one replica, so the worst case is both running all month: about
-  1.3 million vCPU-seconds each, against 180,000 free ones they share. The $10
-  budget alarm switches the API off inside the app, but requests can still wake
-  it to hear "unavailable".
-- **Other Cloudflare customers.** The allowed addresses are shared by all of
-  them. Anyone who learns the Azure hostname may be able to send traffic to it
-  through their own Cloudflare account, past these rules. Older app builds
-  contain that hostname, so treat it as known. It gives no access to data.
+  one address; it does not stop a slow drip or many addresses at once.
+- **The bill.** Compute has a ceiling: each app is capped at one replica, so at
+  most both run all month, about 1.3 million vCPU-seconds each, against 180,000
+  free ones they share. Requests have none: Azure also charges for every request
+  past 2 million a month. One address staying just under the rate limit can send
+  about 78 million. The $10 budget alarm switches the API off inside the app, but
+  requests can still wake it to hear "unavailable", and they still count.
+- **Other Cloudflare customers.** They can reach the Azure hostname from the same
+  shared addresses, past these rules and the rate limit. The lock shows that a
+  request came through Cloudflare, not that it came through your domain. Older
+  app builds contain the hostname, so treat it as known. It gives no access to
+  data.
 - **Cloudflare can read the traffic.** It decrypts and re-encrypts every
   request, including ride data, pairing codes and the operator token. Request
   signing stops changes to signed requests, not reading.
