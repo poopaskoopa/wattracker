@@ -260,8 +260,13 @@ def test_ci_and_quickstart_version_floors_track_requires_python():
     floor = _requires_python_floor()
     # A CI gate below requires-python is worse than none: it passes, then the
     # install resolves nothing and the failure surfaces as a dependency error.
-    assert _version_gates(CLOUD_WORKFLOW) == {floor}, CLOUD_WORKFLOW
-    assert f"requires-python of {floor[0]}.{floor[1]}" in CLOUD_WORKFLOW
+    ci_floors = _version_gates(CLOUD_WORKFLOW) | set(
+        re.findall(
+            r"(?m)^\s+python-version:\s*[\"']?(\d+)\.(\d+)",
+            CLOUD_WORKFLOW,
+        )
+    )
+    assert ci_floors == {floor}, CLOUD_WORKFLOW
     assert _prose_floors(QUICKSTART) == {floor}, QUICKSTART
 
 

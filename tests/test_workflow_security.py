@@ -60,15 +60,16 @@ def test_every_self_hosted_job_excludes_fork_pull_requests():
         if not re.search(r"(?m)^  pull_request:", text):
             continue
         for name, body in _jobs(text):
-            # Matched on the `runs-on:` line, not anywhere in the job: several
-            # of these jobs carry comments explaining why they do or do not use
-            # the self-hosted runner, and a comment is not a dispatch target.
-            if not re.search(r"(?m)^\s*runs-on:.*self-hosted", body):
+            cloud_macos_job = path.name == "cloud.yml" and name in {
+                "tests",
+                "ios-tests",
+            }
+            if not cloud_macos_job and not re.search(r"(?m)^\s*runs-on:.*self-hosted", body):
                 continue
             gates = re.findall(r"(?m)^    if: (.+)$", body)
             assert FORK_GATE in gates or "${{ false }}" in " ".join(gates), (
-                f"{path.name}:{name} runs on a self-hosted runner and is "
-                f"reachable from a fork pull request. Add the fork gate."
+                f"{path.name}:{name} is reachable from a fork pull request. "
+                "Add the fork gate."
             )
             checked.append(f"{path.name}:{name}")
 
@@ -78,6 +79,15 @@ def test_every_self_hosted_job_excludes_fork_pull_requests():
         "cloud.yml:ios-tests",
         "cloud.yml:tests",
     ]
+
+
+def test_cloud_macos_jobs_use_hosted_runners_without_sleep_assertions():
+    jobs = dict(_jobs((WORKFLOW_DIR / "cloud.yml").read_text(encoding="utf-8")))
+    for name, runner in (("tests", "macos-latest"), ("ios-tests", "macos-26")):
+        job = jobs[name]
+        assert re.search(rf"(?m)^    runs-on: {runner}$", job)
+        assert "caffeinate" not in job
+        assert "pgrep -x Runner.Worker" not in job
 
 
 def test_windows_coverage_jobs_use_hosted_python_312_without_fork_gates():
@@ -99,16 +109,11 @@ def test_cloud_ios_tests_job_has_required_security_and_test_configuration():
 
     assert re.search(r"(?m)^  pull_request:$", text)
     assert f"if: {FORK_GATE}" in ios_job
-    assert "runs-on: [self-hosted, macOS]" in ios_job
+    assert re.search(r"(?m)^    runs-on: macos-26$", ios_job)
     assert not re.search(r"(?m)^\s*continue-on-error:\s*true\s*$", ios_job)
     assert not re.search(r"\|\|\s*true\b", ios_job)
-    # The sleep assertion must be bound to the worker's PID with -w, so it is
-    # released when the job ends. Backgrounding it means a failed `pgrep` would
-    # leave the step exiting 0 with nothing held, so the guard is pinned too:
-    # without it, "no assertion at all" is indistinguishable from success.
-    assert re.search(r"pgrep -x Runner\.Worker", ios_job)
-    assert re.search(r'caffeinate -i -s -w "\$worker"', ios_job)
-    assert re.search(r'if \[ -n "\$worker" \]', ios_job)
+    assert "caffeinate" not in ios_job
+    assert "pgrep -x Runner.Worker" not in ios_job
     assert "xcodebuild test" in ios_job
     assert "-project ios/WatTracker/WatTracker.xcodeproj" in ios_job
     assert "-scheme wattracker" in ios_job
