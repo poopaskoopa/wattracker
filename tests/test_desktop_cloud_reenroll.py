@@ -163,7 +163,9 @@ def _wait_for(condition):
 
 
 def _pair_phone(cloud, desktop, user_id):
-    code = desktop.mint_pairing_code(user_id)["pairing_code"]
+    pairing = desktop.mint_pairing_code(user_id)
+    assert pairing["installation"] == desktop.status(user_id).installation
+    code = pairing["pairing_code"]
     response = cloud.read.post("/api/v1/devices/pair", json={
         "code": code, "label": "phone",
         "public_key": generate_signing_keypair()[1].hex(),
@@ -393,18 +395,33 @@ def test_credential_store_failure_never_pairs_new_writer_with_old_ledger(tmp_pat
 
 
 class LockingSecrets(MemorySecrets):
-    """A keyring that can refuse the writer record after the probe passed."""
+    """A keyring that fails on the writer record after the probe passed.
 
-    mode = None
+    ``refuse`` and ``store`` lock it at the first write, which leaves unknown
+    what it holds; ``lose`` deletes the old record; ``locked`` starts locked.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.mode = None
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @mode.setter
+    def mode(self, mode):
+        self._mode, self._locked = mode, mode == "locked"
 
     def get(self, account):
-        if self.mode in ("refuse", "store") and account.startswith("writer-credentials"):
+        if self._locked and account.startswith("writer-credentials"):
             raise CloudCredentialUnavailable("OS secure storage is unavailable")
         return super().get(account)
 
     def set(self, account, value):
         if self.mode is None or not account.startswith("writer-credentials"):
             return super().set(account, value)
+        self._locked = self.mode != "lose"
         if self.mode == "store":
             super().set(account, value)
         elif self.mode == "lose":
@@ -424,8 +441,10 @@ def test_locked_keyring_does_not_disable_the_working_installation(tmp_path, atte
     writer = desktop.credential_store.load_writer(user_id=user_id)
 
     secrets.mode = "refuse"
-    for _attempt in range(attempts):
-        with pytest.raises(CloudCredentialUnavailable):
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    if attempts == 2:
+        with pytest.raises(CloudInstallationIncomplete):
             desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
     # Nobody can tell yet which credential is stored, so nothing is sent.
     assert desktop.sync_once(user_id) == []
@@ -462,6 +481,93 @@ def test_locked_keyring_never_reopens_without_the_old_credential(tmp_path, last_
 
     writer = _enroll_and_sync(desktop, cloud, user_id)
     assert cloud.object_ids(writer) == _local_ids(path, user_id)
+
+
+def test_unreadable_keyring_refuses_before_anything_changes(tmp_path):
+    cloud, secrets = Cloud(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, secrets)
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    state, invitation = db.get_cloud_sync_state(user_id, path=path), cloud.invite()
+
+    secrets.mode = "locked"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, READ_ENDPOINT, invitation)
+    assert db.get_cloud_sync_state(user_id, path=path) == state
+
+    # Also after a restart, which forgets anything held in memory.
+    secrets.mode = None
+    desktop = _desktop(path, cloud, secrets)
+    assert desktop.list_devices(user_id) == []
+    assert desktop.credential_store.load_writer(user_id=user_id) == writer
+    assert desktop.enroll(user_id, READ_ENDPOINT, invitation).enrolled
+
+
+def test_damaged_credential_can_still_be_replaced(tmp_path):
+    cloud, secrets = Cloud(), MemorySecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, secrets)
+    _enroll_and_sync(desktop, cloud, user_id)
+    secrets.values[f"writer-credentials:user:{user_id}"] = "damaged"
+    assert not desktop.status(user_id).enrolled
+
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    assert cloud.object_ids(writer) == _local_ids(path, user_id)
+
+
+def test_swap_writes_are_durable_before_anything_relies_on_them(tmp_path, monkeypatch):
+    cloud, secrets = Cloud(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, secrets)
+    _enroll_and_sync(desktop, cloud, user_id)
+    events, connect = [], db.connect
+
+    class Recording:
+        """Notes how each commit that changed something was synchronized."""
+
+        def __init__(self, conn):
+            self._conn, self._changes = conn, conn.total_changes
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def commit(self):
+            self._conn.commit()
+            if self._conn.total_changes != self._changes:
+                events.append(("commit", *(
+                    self._conn.execute(f"PRAGMA {name}").fetchone()[0]
+                    for name in ("synchronous", "fullfsync", "checkpoint_fullfsync")
+                )))
+
+    monkeypatch.setattr(db, "connect", lambda *a, **k: Recording(connect(*a, **k)))
+    save_writer = desktop.credential_store.save_writer
+
+    def recorded_save(*args, **kwargs):
+        events.append("keyring")
+        save_writer(*args, **kwargs)
+
+    monkeypatch.setattr(desktop.credential_store, "save_writer", recorded_save)
+    durable = ("commit", 2, 1, 1)
+    desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    # Marker, credential, ledger, endpoints.
+    assert events == [durable, "keyring", durable, durable]
+
+    # A refused swap: marker, credential, restored endpoints.
+    events.clear()
+    secrets.mode = "refuse"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    secrets.mode = None
+    assert desktop.list_devices(user_id) == []
+    assert events == [durable, "keyring", durable]
+
+    # Ordinary writes stay cheap, but may not retire a durable one unsafely.
+    events.clear()
+    desktop.set_enabled(user_id, False)
+    assert events == [("commit", 1, 0, 1)]
+    with desktop._snapshot_gate_lock:
+        gate = desktop._snapshot_gate_connection_locked()
+        assert gate.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
 
 
 def test_concurrent_state_updates_do_not_undo_each_other(tmp_path, monkeypatch):
@@ -634,6 +740,36 @@ def test_refused_swap_between_deployments_restores_both_old_endpoints(tmp_path):
     assert clouds.misdirected == []
 
 
+def test_restore_ignores_the_writer_of_another_unfinished_swap(tmp_path):
+    clouds, secrets = TwoClouds(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, clouds, secrets)
+    _enroll_and_sync(desktop, clouds.old, user_id)
+    secrets.mode = "refuse"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    secrets.mode = None
+
+    # A second process on the same database dies right after its keyring write.
+    other = _desktop(path, clouds, secrets)
+    save_writer = other.credential_store.save_writer
+
+    def save_then_die(credentials, user_id=None):
+        save_writer(credentials, user_id=user_id)
+        raise KeyboardInterrupt
+
+    other.credential_store.save_writer = save_then_die
+    with pytest.raises(KeyboardInterrupt):
+        other.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+
+    clouds.sent.clear()
+    assert desktop.sync_once(user_id) == []
+    with pytest.raises(CloudInstallationIncomplete):
+        desktop.list_devices(user_id)
+    assert db.get_cloud_sync_state(user_id, path=path)["read_endpoint"] is None
+    assert clouds.sent == []
+
+
 @pytest.mark.parametrize("retried", [False, True])
 def test_late_restore_never_replaces_endpoints_stored_meanwhile(tmp_path, retried):
     clouds, secrets = TwoClouds(), LockingSecrets()
@@ -778,6 +914,54 @@ def test_one_riders_slow_operation_does_not_hold_up_another_rider(tmp_path):
     assert desktop.credential_store.load_writer(user_id=second) == writer
     assert desktop.status(second).devices[0]["credential_id"] == phone
     assert cloud.object_ids(writer) == _local_ids(path, second)
+
+
+@pytest.mark.parametrize("release", ["while-skipped", "before-requeue-check"])
+def test_worker_waits_for_a_busy_installation_without_spinning(tmp_path, release):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    _add_ride(path, user_id, 9)
+    entered, leave, left = threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        with desktop._installation(user_id):
+            entered.set()
+            assert leave.wait(20)
+        left.set()
+
+    holding, _ = _in_thread(hold)
+    assert entered.wait(10)
+    calls, sync_once = [], desktop.sync_once
+
+    def counted(user_id):
+        calls.append(None)
+        results = sync_once(user_id)
+        if release == "before-requeue-check" and len(calls) == 1:
+            # The holder finishes between the refused cycle and the worker's
+            # decision not to queue it again.
+            leave.set()
+            assert left.wait(10)
+        return results
+
+    desktop.sync_once = counted
+    # An edit pull is due, so requeueing the rider would run it at once.
+    desktop._edit_schedule(user_id).retry_pull()
+    desktop.request_sync(user_id)
+    desktop.start()
+    try:
+        if release == "while-skipped":
+            _wait_for(lambda: calls)
+            time.sleep(0.3)
+            assert len(calls) == 1
+            leave.set()
+        holding.join(10)
+        _wait_for(lambda: cloud.object_ids(writer) == _local_ids(path, user_id))
+        assert len(calls) < 10
+    finally:
+        leave.set()
+        desktop.stop()
 
 
 @pytest.mark.parametrize("sync_endpoint", [SYNC_ENDPOINT, None], ids=["current", "migrated"])

@@ -227,6 +227,8 @@ class CloudSyncStatus:
     next_retry_at: Optional[float]
     last_error: Optional[str]
     devices: list[dict[str, Any]] = field(default_factory=list)
+    # Opaque id of the enrolled writer; None unless enrollment is complete.
+    installation: Optional[str] = None
 
     @property
     def last_success_at(self) -> Optional[float]:
@@ -250,7 +252,7 @@ class CloudSyncStatus:
             "enabled", "enrolled", "read_endpoint", "sync_endpoint",
             "last_success", "pending",
             "last_success_at", "pending_objects", "retry", "retry_count",
-            "next_retry_at", "last_error", "devices",
+            "next_retry_at", "last_error", "devices", "installation",
         ):
             yield name, getattr(self, name)
 
@@ -318,12 +320,10 @@ class DesktopCloudSync:
         self._installation_waiters: Counter[int] = Counter()
         self._deferred_syncs: set[int] = set()
         # Credential writes that failed without showing which credential the
-        # keyring now holds: the read and sync endpoints to reopen, and the ids
-        # of the writers that must not be paired with them.  Memory only, and
-        # no secrets.
+        # keyring now holds: the previous writer's id, and the read and sync
+        # endpoints that belong to it alone.  Memory only, and no secrets.
         self._unsettled_swaps: dict[
-            int,
-            tuple[tuple[Optional[str], Optional[str]], frozenset[str]],
+            int, tuple[Optional[str], Optional[str], Optional[str]]
         ] = {}
 
     @staticmethod
@@ -356,6 +356,7 @@ class DesktopCloudSync:
             )
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA busy_timeout=10000")
+            connection.execute("PRAGMA checkpoint_fullfsync=ON")  # see db.connect
             self._snapshot_gate_connection = connection
         return connection
 
@@ -449,20 +450,19 @@ class DesktopCloudSync:
                 self._snapshot_gate_connection = None
             self._snapshot_gate_baseline.clear()
 
-    def _has_credentials(self, user_id: int) -> bool:
+    def _writer_id(self, user_id: int) -> Optional[str]:
         try:
-            return self.credential_store.load_writer(user_id=user_id) is not None
+            return self.credential_store.stored_writer_id(user_id=user_id)
         except Exception:
-            return False
+            return None
 
     def status(self, user_id: int) -> CloudSyncStatus:
         user_id = self._user_id(user_id)
         state = db.get_cloud_sync_state(user_id, path=self.path)
+        installation = self._writer_id(user_id) if state["read_endpoint"] else None
         return CloudSyncStatus(
             enabled=bool(state["enabled"]),
-            enrolled=(
-                state["read_endpoint"] is not None and self._has_credentials(user_id)
-            ),
+            enrolled=installation is not None,
             read_endpoint=state["read_endpoint"],
             sync_endpoint=state["sync_endpoint"],
             last_success=state["last_success_at"],
@@ -471,6 +471,7 @@ class DesktopCloudSync:
             next_retry_at=state["next_retry_at"],
             last_error=state["last_error"],
             devices=[dict(device) for device in self._devices_cache.get(user_id, [])],
+            installation=installation,
         )
 
     def set_enabled(self, user_id: int, enabled: bool) -> CloudSyncStatus:
@@ -512,6 +513,13 @@ class DesktopCloudSync:
         self, user_id: int, read_endpoint: str, invitation: str,
     ) -> None:
         """Complete the invitation and swap writers; the caller holds the lock."""
+        # Only this exact writer may get the current endpoints back.  If the
+        # keyring cannot say which one it is, refuse now: nothing has changed
+        # and the invitation is unspent.  A damaged record reads as None, which
+        # is never restored but must not prevent enrolling again.
+        if user_id in self._unsettled_swaps:
+            raise CloudInstallationIncomplete()
+        previous_writer_id = self.credential_store.stored_writer_id(user_id=user_id)
         try:
             enrollment = CloudSyncClient.enroll(
                 read_endpoint,
@@ -528,15 +536,8 @@ class DesktopCloudSync:
             raise
         credentials = enrollment.credentials
         state = db.get_cloud_sync_state(user_id, path=self.path)
-        previous_endpoints, attempted = self._unsettled_swaps.get(
-            user_id, (None, frozenset()),
-        )
-        # Stored endpoints are newer than remembered ones: the marker is gone,
-        # so another process finished an enrollment.
-        if previous_endpoints is None or state["read_endpoint"]:
-            previous_endpoints = state["read_endpoint"], state["sync_endpoint"]
         self._unsettled_swaps[user_id] = (
-            previous_endpoints, attempted | {credentials.credential_id},
+            previous_writer_id, state["read_endpoint"], state["sync_endpoint"],
         )
         # Every invitation names a new, empty server scope, so the ledger and
         # both endpoints describe a cloud the new writer must never talk to.
@@ -544,8 +545,11 @@ class DesktopCloudSync:
         # mark the swap as unfinished: if this process dies part-way, every
         # cloud operation refuses, instead of sending the new credential to the
         # old deployment or trusting the old ledger and uploading nothing.
+        # Every write of the swap is durable, so a power loss cannot undo one
+        # that the keyring change or a reported success already relied on.
         db.save_cloud_sync_state(
             user_id, {"read_endpoint": None, "sync_endpoint": None}, path=self.path,
+            durable=True,
         )
         # The single credential record is written only after a valid server
         # response.  The endpoints contain no credential material and are
@@ -558,7 +562,7 @@ class DesktopCloudSync:
         self._unsettled_swaps.pop(user_id, None)
         # Keeps the revision high-water mark (a new scope starts at zero).
         # Applied RPE edit ids also stay: they guard local ratings.
-        clear_snapshot_publication(self.path, user_id)
+        clear_snapshot_publication(self.path, user_id, durable=True)
         db.save_cloud_sync_state(
             user_id,
             {
@@ -570,6 +574,7 @@ class DesktopCloudSync:
                 "next_retry_at": None,
             },
             path=self.path,
+            durable=True,
         )
         with self._snapshot_gate_lock:
             self._snapshot_gate_baseline.pop(user_id, None)
@@ -583,18 +588,19 @@ class DesktopCloudSync:
 
         The caller holds the installation lock.  A backend can store a value
         and then raise, delete the old value and then fail to add the new one,
-        or refuse to be read at all.  Only a readable credential that no failed
-        swap was storing is the old one.  While the keyring cannot be read the
-        endpoints stay absent and the next operation asks again; a restart
-        forgets the question, and then the rider has to enroll again.
+        or refuse to be read at all, and another process may have stored a
+        writer of its own.  So only the exact previous writer is accepted.
+        While the keyring cannot be read the endpoints stay absent and the next
+        operation asks again; a restart forgets the question, and then the
+        rider has to enroll again.
         """
         swap = self._unsettled_swaps.get(user_id)
         if swap is None:
             return
-        (read_endpoint, sync_endpoint), attempted = swap
+        previous_writer_id, read_endpoint, sync_endpoint = swap
         try:
-            stored = self.credential_store.load_writer(user_id=user_id)
-            if stored is not None and stored.credential_id not in attempted:
+            stored = self.credential_store.stored_writer_id(user_id=user_id)
+            if stored is not None and stored == previous_writer_id:
                 # Another process may have enrolled since; its endpoints win.
                 db.restore_cloud_endpoints(
                     user_id, read_endpoint, sync_endpoint, path=self.path,
@@ -946,7 +952,12 @@ class DesktopCloudSync:
             if not self._state_enabled(user_id):
                 return None
             try:
-                return self._client(user_id).mint_pairing_code()
+                client = self._client(user_id)
+                pairing = client.mint_pairing_code()
+                # Lets the caller show the code only while this writer is
+                # enrolled; it pairs a phone with this installation alone.
+                pairing["installation"] = client.credentials.credential_id
+                return pairing
             except CloudInstallationIncomplete:
                 raise
             except Exception:
@@ -1131,6 +1142,13 @@ class DesktopCloudSync:
                         # If the state store itself is unavailable, preserve the
                         # worker; a later import or restart can schedule again.
                         pass
+            with self._installation_guard:
+                # The operation in the way requeues this rider when it is done.
+                # The mark goes only together with that request, so there is no
+                # moment at which skipping here could lose the cycle, and
+                # queueing it now would only spin until the lock is free.
+                if user_id in self._deferred_syncs:
+                    continue
             try:
                 state = db.get_cloud_sync_state(user_id, path=self.path)
             except Exception as exc:

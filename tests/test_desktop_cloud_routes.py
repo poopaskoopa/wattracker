@@ -32,10 +32,13 @@ class FakeSync:
         self.revoke_result = True
         self.wipe_result = True
         self.enroll_error = None
+        self.installations = {}
+        self.during_pairing = lambda: None
 
     def start(self): pass
     def stop(self): pass
-    def status(self, uid): return dict(self.state)
+    def status(self, uid):
+        return {**self.state, "installation": self.installations.get(uid, "first")}
     def set_enabled(self, uid, enabled): self.calls.append(("enabled", enabled)); self.state["enabled"] = enabled
     def request_sync(self, uid): self.calls.append(("request", uid))
     def sync_once(self, uid): self.calls.append(("sync", uid))
@@ -45,9 +48,13 @@ class FakeSync:
             raise self.enroll_error
         self.state["enrolled"] = True
         self.state["read_endpoint"] = endpoint
+        self.installations[uid] = "second"
     def mint_pairing_code(self, uid):
         self.calls.append(("pairing", uid))
-        return {"pairing_code": "123456", "expires_at": time.time() + 900}
+        minted_by = self.installations.get(uid, "first")
+        self.during_pairing()
+        return {"pairing_code": "123456", "expires_at": time.time() + 900,
+                "installation": minted_by}
     def list_devices(self, uid):
         self.calls.append(("list", uid))
         return list(self.state["devices"])
@@ -498,6 +505,76 @@ def test_expired_pairing_is_removed_from_server_state(client):
 
     assert "123456" not in text
     assert uid not in web.app.state.cloud_pairings
+
+
+def _enroll_again(web):
+    return web.post("/settings/cloud", data={
+        "enabled": "on", "read_endpoint": "https://cloud.example", "invitation": "I" * 32,
+    }, follow_redirects=False)
+
+
+def _shows_code(web):
+    text = web.get("/settings").text
+    assert ("123456" in text) == ("Scan the QR code" in text)
+    return "123456" in text
+
+
+def test_enrolling_again_drops_the_old_installations_pairing_code(client):
+    web, sync = client
+    web.post("/settings/cloud/pairing")
+    assert _shows_code(web)
+
+    _enroll_again(web)
+    assert web.app.state.cloud_pairings == {}
+    assert not _shows_code(web)
+    web.post("/settings/cloud/pairing")
+    assert _shows_code(web)
+
+
+@pytest.mark.parametrize("installation", ["second", None], ids=["replaced", "unknown"])
+def test_pairing_code_is_shown_only_for_the_enrolled_installation(client, installation):
+    # Covers a replacement the page did not make: another process, or an
+    # enrollment that failed after the credential had changed.
+    web, sync = client
+    web.post("/settings/cloud/pairing")
+    uid = next(iter(web.app.state.cloud_pairings))
+    sync.installations[uid] = installation
+    assert not _shows_code(web)
+    assert web.app.state.cloud_pairings == {}
+
+
+def test_delayed_pairing_response_is_not_kept_for_the_new_installation(client):
+    web, sync = client
+    sync.during_pairing = lambda: _enroll_again(web)
+    web.post("/settings/cloud/pairing", follow_redirects=False)
+    assert web.app.state.cloud_pairings == {}
+    text = web.get("/settings").text
+    assert "123456" not in text
+    assert "A pairing code could not be generated right now." in text
+
+
+@pytest.mark.parametrize("result", [True, False, None])
+def test_wipe_drops_the_pairing_code(client, monkeypatch, result):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    web.post("/settings/cloud/pairing")
+    sync.wipe_result = result
+    web.post("/settings/cloud/wipe", data={"confirmation": "DELETE ALL CLOUD DATA"})
+    assert web.app.state.cloud_pairings == {}
+
+
+def test_enrolling_again_keeps_another_riders_pairing_code(client, monkeypatch):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_ALLOW_REGISTRATION", "1")
+    other = TestClient(web.app)
+    other.post("/register", data={"username": "second", "password": "password123"})
+    web.post("/settings/cloud/pairing")
+    other.post("/settings/cloud/pairing")
+    assert len(web.app.state.cloud_pairings) == 2
+
+    _enroll_again(web)
+    assert not _shows_code(web)
+    assert _shows_code(other)
 
 
 def test_missing_cloud_extra_and_retry_status_are_clear(client):

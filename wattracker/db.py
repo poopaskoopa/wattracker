@@ -1002,8 +1002,13 @@ def read_only_uri(path: str) -> str:
 
 
 def connect(
-    path: Optional[str] = None, *, read_only: bool = False
+    path: Optional[str] = None, *, read_only: bool = False, durable: bool = False,
 ) -> sqlite3.Connection:
+    """Open the database.
+
+    ``durable`` commits survive a power loss once ``commit()`` returns. Use it
+    when something outside the database is changed on the strength of the write.
+    """
     target = path or db_path()
     if read_only:
         conn = sqlite3.connect(read_only_uri(target), uri=True, timeout=10)
@@ -1022,6 +1027,13 @@ def connect(
     if not read_only:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # A checkpoint by any connection may retire the log that made a durable
+        # commit safe, so it has to reach the disk too. macOS only: elsewhere
+        # an ordinary sync already does, and both PRAGMAs change nothing.
+        conn.execute("PRAGMA checkpoint_fullfsync=ON")
+        if durable:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA fullfsync=ON")
     return conn
 
 
@@ -1252,7 +1264,8 @@ def get_cloud_sync_state(
 
 
 def save_cloud_sync_state(
-    user_id: int, updates: dict, path: Optional[str] = None,
+    user_id: int, updates: dict, path: Optional[str] = None, *,
+    durable: bool = False,
 ) -> dict:
     """Atomically update non-secret cloud control state for one local user."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
@@ -1266,7 +1279,7 @@ def save_cloud_sync_state(
     }
     if not set(updates) <= allowed:
         raise ValueError("unknown cloud sync state field")
-    conn = connect(path)
+    conn = connect(path, durable=durable)
     try:
         # Every column is written back below, so take the write lock before
         # reading: otherwise a concurrent update to another field is undone.
@@ -1352,7 +1365,7 @@ def restore_cloud_endpoints(
     """
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
         raise ValueError("user_id must be positive")
-    conn = connect(path)
+    conn = connect(path, durable=True)
     try:
         updated = conn.execute(
             "UPDATE cloud_sync_state SET read_endpoint = ?, sync_endpoint = ? "

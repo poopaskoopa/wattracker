@@ -4718,6 +4718,18 @@ def create_app() -> FastAPI:
         status.setdefault("devices", [])
         return status
 
+    def _is_current_installation(installation, cloud_sync: dict) -> bool:
+        """Whether a pairing code would join the installation enrolled now.
+
+        A phone that joins a replaced installation could be neither listed nor
+        revoked from this desktop, so an unknown installation counts as no.
+        """
+        return (
+            isinstance(installation, str)
+            and bool(installation)
+            and installation == cloud_sync.get("installation")
+        )
+
     def _settings_ctx(request: Request, uid: int, saved: bool,
                       cred_message: Optional[str] = None,
                       backup_message: Optional[str] = None,
@@ -4760,6 +4772,7 @@ def create_app() -> FastAPI:
         )
         if not (
             isinstance(pairing, dict)
+            and _is_current_installation(pairing.get("installation"), cloud_sync)
             and isinstance(pairing.get("code"), str)
             and pairing["code"]
             and isinstance(pairing.get("expires_at"), (int, float))
@@ -4986,6 +4999,7 @@ def create_app() -> FastAPI:
                 if not read_endpoint:
                     raise ValueError("Enter the cloud read endpoint with the invitation.")
                 sync.enroll(uid, read_endpoint, invitation.strip())
+                app.state.cloud_pairings.pop(uid, None)
             # Enrollment must succeed before enabling sync.
             if requested_enabled:
                 sync.set_enabled(uid, True)
@@ -5029,8 +5043,10 @@ def create_app() -> FastAPI:
             result = sync.mint_pairing_code(uid)
             code = result.get("pairing_code") or result.get("code")
             expires_at = result.get("expires_at")
+            installation = result.get("installation")
             if not (
-                isinstance(code, str)
+                _is_current_installation(installation, _cloud_status(uid))
+                and isinstance(code, str)
                 and code
                 and isinstance(expires_at, (int, float))
                 and not isinstance(expires_at, bool)
@@ -5041,6 +5057,7 @@ def create_app() -> FastAPI:
             app.state.cloud_pairings[uid] = {
                 "code": code,
                 "expires_at": float(expires_at),
+                "installation": installation,
             }
         except CloudInstallationUnavailable as exc:
             message = str(exc)
@@ -5135,6 +5152,8 @@ def create_app() -> FastAPI:
             return _cloud_settings_redirect(request, str(exc))
         except Exception:
             result = None
+        # Even an unconfirmed wipe may have reached the cloud.
+        app.state.cloud_pairings.pop(uid, None)
         if result is True:
             message = "Cloud data permanently deleted."
         elif result is False:
