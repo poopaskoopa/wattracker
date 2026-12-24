@@ -48,6 +48,35 @@ def weekly_check_due(user_id: int, now: Optional[_dt.datetime] = None) -> bool:
     return (now.date() - last.date()).days >= CHECK_INTERVAL_DAYS
 
 
+def next_check_at(
+    user_id: int, now: Optional[_dt.datetime] = None, path: Optional[str] = None,
+) -> _dt.datetime:
+    """The latest moment the next weekly check can run at.
+
+    ``weekly_check_due`` compares dates, so the check after one on day D runs
+    during day D + ``CHECK_INTERVAL_DAYS``; this is that day's end (today's
+    when the check is already due). Late, not early, so a ride said to be in
+    the next check's window still is when it runs.
+    """
+    now = now or utc_now()
+    latest = db.latest_ftp_check(user_id, path=path)
+    last = parse_naive(latest.get("checked")) if latest else None
+    day = now.date()
+    if last is not None:
+        day = max(day, last.date() + _dt.timedelta(days=CHECK_INTERVAL_DAYS))
+    return _dt.datetime.combine(day, _dt.time.max)
+
+
+def in_estimate_window(when: _dt.datetime, now: _dt.datetime) -> bool:
+    """Whether a ride at ``when`` is one ``rides_for_estimate(now=now)`` reads.
+
+    The one definition of the window (``WINDOW_DAYS`` back from ``now``), so
+    the weekly check and the rating hint (``importer.rating_feeds_weekly_check``)
+    cannot drift apart.
+    """
+    return now - _dt.timedelta(days=WINDOW_DAYS) <= when <= now
+
+
 _TYPED_HARD = ("threshold", "sweet_spot", "vo2max")
 
 
@@ -86,14 +115,13 @@ def rides_for_estimate(
     through the rider accepting it.
     """
     now = now or utc_now()
-    cutoff = now - _dt.timedelta(days=WINDOW_DAYS)
     ratings = _ride_ratings(user_id)
     rides: List[Ride] = []
     for activity in db.iter_full_activities_desc(user_id):
         when = parse_naive(activity.get("start_time"))
         if when is None or when > now:
             continue
-        if when < cutoff:
+        if not in_estimate_window(when, now):
             break
         if is_declared_ftp_test(activity):
             continue

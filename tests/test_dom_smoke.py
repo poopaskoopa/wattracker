@@ -554,9 +554,15 @@ def test_dashboard_shows_weekly_ftp_check_banner_badge_and_chart_markers(
     assert banner.get_attribute("data-direction") == "unchanged"
     assert "unchanged" in page.locator(".dash-tile-ftp .ftp-check-badge").inner_text()
 
+    labels = page.evaluate(
+        "() => Chart.getChart('ftpChart').data.datasets.map((d) => d.label)")
+    # The stored training FTP history and the check markers only: the live
+    # estimate from rides is not the rider's FTP and is not drawn (#540 r9).
+    assert labels == ["Training FTP", "FTP check"], labels
+
     markers = page.evaluate("""() => {
         const c = Chart.getChart('ftpChart');
-        const ds = c.data.datasets[2];
+        const ds = c.data.datasets[1];
         return ds.data.map((v, i) => v == null ? null
             : [v, ds.pointStyle[i], ds.rotation[i]]).filter(Boolean);
     }""")
@@ -1319,7 +1325,9 @@ def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
     page.wait_for_selector("#rideDoneWorking[hidden]", state="attached")
     status = page.locator("#rideDoneStatus").inner_text()
     assert "RPE 6/10 saved." in status
-    assert "200 W \u2192 210 W" in status
+    # No rating changes FTP, so the prompt never says one did, even if a
+    # reply claims it (#540 revision 9 removed that branch).
+    assert "FTP updated" not in status and "210 W" not in status
     assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]').get_attribute(
         "aria-pressed") == "true"
     assert page.evaluate("window.__rpeRequests") == [
@@ -1431,7 +1439,7 @@ def test_ride_finish_late_ramp_result_after_rating_keeps_the_outcome(
     assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
     page.click("#rampTestDismissBtn")
     page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
-    assert "200 W \u2192 210 W" in page.locator("#rideDoneStatus").inner_text()
+    assert "RPE 6/10 saved." in page.locator("#rideDoneStatus").inner_text()
     _assert_clean(console_errors, "/ride late ramp after rating")
 
 

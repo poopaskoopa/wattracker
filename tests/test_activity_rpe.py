@@ -20,6 +20,19 @@ from fastapi.testclient import TestClient  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def weekly_check_clock(monkeypatch):
+    """The rides here are dated June 2026. Whether a rating feeds the weekly
+    check depends on the ride being inside the check's window
+    (``ftp_check.in_estimate_window``), read at the check's clock, so that
+    clock is held at the tests' notional "now"."""
+    from wattracker import ftp_check
+
+    now = dt.datetime(2026, 6, 15)
+    monkeypatch.setattr(ftp_check, "utc_now", lambda: now)
+    return now
+
+
 @pytest.fixture()
 def client():
     app = create_app()
@@ -870,7 +883,7 @@ def test_activity_rpe_on_an_estimated_ftp_changes_nothing(client, monkeypatch):
         uid, expected_latest_id=db.latest_ftp_check_id(uid),
         current_ftp=200.0, estimate_ftp=206.0, proposed_ftp=206.0,
         direction="up", confidence=0.7, low_confidence=False, reasons=[],
-        signals=[], rides=3,
+        signals=[], rides=3, checked=now,
     )
     aid, wid = _two_hard_plan_rides(uid)
 

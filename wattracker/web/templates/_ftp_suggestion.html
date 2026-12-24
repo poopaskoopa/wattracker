@@ -15,26 +15,16 @@ have since changed, so it was not applied. The next weekly check will look again
     <span class="status-body">
         <strong class="status-headline" id="ftpSuggestionTitle">wattracker's suggestion:
             Training FTP {{ ftp_suggestion.suggested_ftp|round|int }} W</strong>
-        {% if ftp_suggestion.source == 'weekly' %}
-        <span class="status-detail">This week's FTP check estimates your training FTP of
+        {# Every pending suggestion is wattracker's, whatever filed it: a row
+           left by the retired per-workout RPE feedback reads the same way. #}
+        <span class="status-detail">{% if ftp_suggestion.source == 'weekly' %}This week's FTP check{% else %}wattracker{% endif %}
+            estimates your training FTP of
             {{ ftp_suggestion.current_ftp|round|int }} W is
             {% if ftp_suggestion.suggested_ftp > ftp_suggestion.current_ftp %}too low{% else %}too high{% endif %}.
             It has not been changed &mdash; only you change it.</span>
-        {% if ftp_suggestion.evidence %}
+        {% if ftp_suggestion.source == 'weekly' and ftp_suggestion.evidence %}
         <span class="status-detail muted">Why:
             {% for item in ftp_suggestion.evidence %}{{ item.reason }}{% if not loop.last %} {% endif %}{% endfor %}</span>
-        {% endif %}
-        {% else %}
-        <span class="status-detail">Your ratings say your training FTP of
-            {{ ftp_suggestion.current_ftp|round|int }} W is
-            {% if ftp_suggestion.suggested_ftp > ftp_suggestion.current_ftp %}too low{% else %}too high{% endif %}.
-            It has not been changed &mdash; you set it manually, so only you change it.</span>
-        <span class="status-detail muted">Evidence:
-            {{ ftp_suggestion.workouts }} rated hard workout{{ '' if ftp_suggestion.workouts == 1 else 's' }}{% if ftp_suggestion.evidence %} &mdash;
-            {% for item in ftp_suggestion.evidence %}{{ item.date }}
-                {{ item.type|replace('_', ' ') }}
-                ({{ item.hard_minutes }} min in zone) rated {{ item.rpe }}/10,
-                expected {{ item.neutral_rpe }}{% if not loop.last %}; {% endif %}{% endfor %}{% endif %}.</span>
         {% endif %}
         <form method="post" action="/ftp-suggestion" class="ftp-suggestion-actions">
             <input type="hidden" name="suggestion_id" value="{{ ftp_suggestion.id }}">

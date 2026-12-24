@@ -44,7 +44,7 @@
    suggested one. Setting FTP below records a manual entry for today.</p>
 
 <form method="post" action="/settings" class="settings-form" id="settings-form">
-    <label>Training FTP ({{ ftp_min }}&ndash;{{ ftp_max }} watts, overrides estimate):
+    <label>Training FTP ({{ ftp_min }}&ndash;{{ ftp_max }} watts):
         <input type="number" step="any" min="{{ ftp_min }}" max="{{ ftp_max }}" name="ftp"
                value="{{ ftp_form_value }}">
     </label>

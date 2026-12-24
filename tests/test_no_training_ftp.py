@@ -227,14 +227,41 @@ def test_plan_workout_detail_has_no_watt_targets_without_a_training_ftp(client):
 
 
 # ------------------------------------------------------------------ rides
-def test_a_no_ftp_ramp_test_runs_at_the_fixed_placeholder(client):
-    """Never the live estimate: the ramp is evaluated against the ramp ridden."""
-    _hard_ride(client.uid, 1, 320)
+def test_a_no_ftp_ramp_test_starts_from_the_estimate_from_rides(client):
+    """#540 revision 9: a strong rider with no FTP is not faced with an
+    overlong ramp from 200 W. The start is ``scoring_ftp``, and it stays a
+    start: nothing is stored and there is still no training FTP."""
+    uid = client.uid
+    _hard_ride(uid, 1, 320)
+    before = db.ftp_history_list(uid)
     preview = client.get(
         "/ride/workout/preview", params={"type": "ramp_test", "minutes": "30"}
     )
     assert preview.status_code == 200, preview.text
-    assert preview.json()["ftp"] == pytest.approx(DEFAULT_FTP)
+    body = preview.json()
+    assert body["ftp"] == pytest.approx(round(importer.scoring_ftp(uid), 1))
+    assert body["ftp"] > DEFAULT_FTP + 50
+    assert body["ftp_is_training"] is False
+    assert importer.training_ftp(uid) is None
+    assert db.ftp_history_list(uid) == before
+    assert db.get_user_settings(uid).get("ftp") is None
+
+
+def test_a_no_ftp_ramp_test_without_rides_starts_at_the_placeholder(client):
+    preview = client.get(
+        "/ride/workout/preview", params={"type": "ramp_test", "minutes": "30"}
+    ).json()
+    assert preview["ftp"] == pytest.approx(DEFAULT_FTP)
+
+
+def test_a_ramp_test_with_an_ftp_starts_from_it(client):
+    _hard_ride(client.uid, 1, 320)
+    db.set_user_ftp_override(client.uid, 231.0)
+    preview = client.get(
+        "/ride/workout/preview", params={"type": "ramp_test", "minutes": "30"}
+    ).json()
+    assert preview["ftp"] == pytest.approx(231.0)
+    assert preview["ftp_is_training"] is True
 
 
 # --------------------------------------------------------------- settings
@@ -266,7 +293,9 @@ def test_rate_ride_reads_the_ftp_from_the_db_it_was_given(tmp_path):
     db.save_user_settings(uid, {"ftp": 200}, path=other)
     aid = db.insert_activity(uid, {
         "dedup_hash": "elsewhere", "filename": "ride.fit",
-        "start_time": "2026-06-10T10:00:00", "duration_s": 3600,
+        "start_time": (utc_now() - dt.timedelta(days=2)).replace(
+            microsecond=0).isoformat(),
+        "duration_s": 3600,
         "distance_m": 0.0, "avg_power": 200.0, "avg_hr": 0.0, "np": 200.0,
         "if_": 1.0, "tss": 100.0, "streams": {"power": [200.0] * 3600},
     }, path=other)

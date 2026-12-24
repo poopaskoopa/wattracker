@@ -336,25 +336,39 @@ def _stored_ftp(user_id: int, *, path: Optional[str] = None):
     override = _asserted_override(user_id, db.get_user_settings(user_id, path=path))
     if override is not None:
         return override
-    latest = db.latest_ftp(user_id, path=path)
-    if latest and latest.get("ftp_watts", 0) > 0:
-        stored = float(latest["ftp_watts"])
-        if is_asserted_source(latest.get("source")):
-            asserted = asserted_ftp(stored)
-            if asserted is not None:
-                return asserted
-            _log.warning(
-                "ignoring asserted FTP history row for user %s: %.3f W is "
-                "outside the %.0f-%.0f W range an FTP can physically take",
-                user_id, stored, FTP_ASSERTION_MIN_WATTS, FTP_ASSERTION_MAX_WATTS,
-            )
-        elif is_plausible_ftp(stored):
-            return stored
-        else:
-            _log.warning(
-                "ignoring implausible stored FTP estimate for user %s: %.3f W "
-                "(floor %.0f W)", user_id, stored, FTP_PLAUSIBLE_MIN_WATTS
-            )
+    return history_ftp(db.latest_ftp(user_id, path=path), user_id=user_id)
+
+
+def history_ftp(row: Optional[Dict], *, user_id: Optional[int] = None):
+    """The FTP an ``ftp_history`` row stands for, or None when it is unusable.
+
+    An assertion (typed, ramp test, accepted suggestion) counts inside the
+    human range; a legacy estimated row only above the plausibility floor.
+    ``_stored_ftp`` and the dashboard's FTP history share this, so the chart
+    never draws a row that is not an FTP.
+    """
+    try:
+        stored = float((row or {}).get("ftp_watts") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not stored > 0:
+        return None
+    if is_asserted_source(row.get("source")):
+        asserted = asserted_ftp(stored)
+        if asserted is not None:
+            return asserted
+        _log.warning(
+            "ignoring asserted FTP history row for user %s: %.3f W is "
+            "outside the %.0f-%.0f W range an FTP can physically take",
+            user_id, stored, FTP_ASSERTION_MIN_WATTS, FTP_ASSERTION_MAX_WATTS,
+        )
+    elif is_plausible_ftp(stored):
+        return stored
+    else:
+        _log.warning(
+            "ignoring implausible stored FTP estimate for user %s: %.3f W "
+            "(floor %.0f W)", user_id, stored, FTP_PLAUSIBLE_MIN_WATTS
+        )
     return None
 
 
@@ -1294,10 +1308,13 @@ def rating_feeds_weekly_check(
 ) -> bool:
     """Would a rating on this ride enter the weekly check's RPE signal?
 
-    Only with a training FTP to judge it against, and only on a ride the
-    signal reads (``ftp_estimate.rpe_intensity``; a declared ramp test is
-    left out of the weekly check altogether). Matched to a workout or not.
+    Only with a training FTP to judge it against, only on a ride the next
+    check will still read (``ftp_check.in_estimate_window`` at
+    ``ftp_check.next_check_at``), and only on a ride the signal reads
+    (``ftp_estimate.rpe_intensity``; a declared ramp test is left out of the
+    weekly check altogether). Matched to a workout or not.
     """
+    from .. import ftp_check
     from ..ftp_estimate import rpe_intensity
 
     ftp = training_ftp(user_id, path=path)
@@ -1307,6 +1324,11 @@ def rating_feeds_weekly_check(
     if not activity or activity.get("duplicate_of") is not None:
         return False
     if is_declared_ftp_test(activity):
+        return False
+    when = parse_naive(activity.get("start_time"))
+    if when is None or not ftp_check.in_estimate_window(
+        when, ftp_check.next_check_at(user_id, path=path)
+    ):
         return False
     power = (activity.get("streams") or {}).get("power") or ()
     try:
