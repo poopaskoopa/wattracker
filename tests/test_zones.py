@@ -180,7 +180,7 @@ def test_hrmax_cache_recomputes_when_evidence_ages_out(user_id):
 def test_current_power_profile_never_uses_unexplained_200_default(user_id):
     empty = zones.resolve_current_ftp(user_id)
     assert empty == {
-        "available": False, "value": None, "source": "No personalized FTP available"
+        "available": False, "value": None, "source": "No FTP yet: take a ramp test or enter one"
     }
     db.save_user_settings(user_id, {"ftp": 247})
     manual = zones.resolve_current_ftp(user_id)
@@ -198,13 +198,16 @@ def test_current_ftp_skips_corrupt_nonsequence_power(user_id, monkeypatch, paylo
     assert zones.resolve_current_ftp(user_id) == {
         "available": False,
         "value": None,
-        "source": "No personalized FTP available",
+        "source": "No FTP yet: take a ramp test or enter one",
     }
 
 
-def test_current_ftp_skips_persisted_corrupt_power_then_uses_valid_list(
-    user_id, monkeypatch
-):
+def test_rides_alone_give_no_training_ftp_and_no_zones(user_id, monkeypatch):
+    """#540 revision 8: a rider with rides but no FTP of their own has none.
+
+    The live estimate (237.5 W from these rides) used to be shown as the
+    Training FTP and anchored the power zones; it moves with every import.
+    """
     frozen = dt.datetime(2026, 7, 25, 12)
     monkeypatch.setattr(zones.importer, "utc_now", lambda: frozen)
     db.insert_activity(user_id, {
@@ -218,10 +221,11 @@ def test_current_ftp_skips_persisted_corrupt_power_then_uses_valid_list(
         user_id, "valid-power", frozen.isoformat(), power=[250] * 1200
     )
     assert zones.resolve_current_ftp(user_id) == {
-        "available": True,
-        "value": pytest.approx(237.5),
-        "source": "FIT power estimate",
+        "available": False,
+        "value": None,
+        "source": "No FTP yet: take a ramp test or enter one",
     }
+    assert zones.rider_profile(user_id)["power"]["zones"] == []
 
 
 def test_activity_ftp_prefers_history_then_np_if_recovery(user_id):
@@ -265,13 +269,13 @@ def test_profile_get_post_validation_reset_and_isolation(client):
     assert "Power zones" in page.text and "Training FTP: 240.0 W" in page.text
     assert "Heart-rate zones" in page.text
 
-    bad = client.post("/profile/hr-max", data={"hr_max": "231", "action": "save"})
+    bad = client.post("/profile/hr-max", data={"hr_max": "231", "hr_action": "save"})
     assert bad.status_code == 200
     assert "80 to 230" in bad.text
     assert db.get_user_settings(alice)["hr_max"] is None
 
     saved = client.post(
-        "/profile/hr-max", data={"hr_max": "190", "action": "save"},
+        "/profile/hr-max", data={"hr_max": "190", "hr_action": "save"},
         follow_redirects=False,
     )
     assert saved.status_code == 303 and saved.headers["location"] == "/profile?saved=1"
@@ -284,7 +288,7 @@ def test_profile_get_post_validation_reset_and_isolation(client):
     assert "HRmax: 190 bpm" not in client.get("/profile").text
     client.post("/logout")
     client.post("/login", data={"username": "alice", "password": "password123"})
-    reset = client.post("/profile/hr-max", data={"action": "reset"}, follow_redirects=False)
+    reset = client.post("/profile/hr-max", data={"hr_action": "reset"}, follow_redirects=False)
     assert reset.status_code == 303
     assert db.get_user_settings(alice)["hr_max"] is None
 
@@ -316,7 +320,7 @@ def test_profile_ignores_malformed_persisted_activity_streams(client, streams):
     assert "Heart-rate zones" in page.text
 
 
-def test_profile_ftp_save_validation_reset_and_isolation(client):
+def test_profile_ftp_save_validation_no_reset_and_isolation(client):
     alice = _register(client, "ftp-alice")
     db.add_ftp_entry(alice, "2026-06-01", 240)
 
@@ -347,7 +351,8 @@ def test_profile_ftp_save_validation_reset_and_isolation(client):
     page = client.get(saved.headers["location"])
     assert "Training FTP setting saved." in page.text
     assert 'value="275"' in page.text
-    assert "Use FTP history or FIT estimate" in page.text
+    # No reset button any more (owner decision, #540 revision 8).
+    assert "Use FTP history or FIT estimate" not in page.text
 
     client.post("/logout")
     bob = _register(client, "ftp-bob")
@@ -357,9 +362,9 @@ def test_profile_ftp_save_validation_reset_and_isolation(client):
     client.post("/logout")
     client.post("/login", data={"username": "ftp-alice", "password": "password123"})
     reset = client.post("/profile/ftp", data={"action": "reset"}, follow_redirects=False)
-    assert reset.status_code == 303
-    assert db.get_user_settings(alice)["ftp"] is None
-    assert zones.resolve_current_ftp(alice)["value"] == 240
+    assert reset.status_code == 400
+    assert db.get_user_settings(alice)["ftp"] == pytest.approx(275)
+    assert zones.resolve_current_ftp(alice)["value"] == 275
 
 
 def test_profile_and_api_require_authentication(client):
@@ -376,22 +381,22 @@ def test_settings_save_refreshes_profile_weight(client):
     assert profile_store.for_user(uid).weight_kg == pytest.approx(70.2)
 
 
-def test_ftp_override_set_and_clear_refreshes_profile(client):
+def test_ftp_override_set_and_change_refreshes_profile(client):
     uid = _register(client, "ftp-refresh")
     client.post("/profile/ftp", data={"ftp": "280", "action": "save"})
     assert profile_store.for_user(uid).ftp == pytest.approx(280)
-    client.post("/profile/ftp", data={"action": "reset"})
-    assert profile_store.for_user(uid).ftp != pytest.approx(280)
+    client.post("/profile/ftp", data={"ftp": "245", "action": "save"})
+    assert profile_store.for_user(uid).ftp == pytest.approx(245)
 
 
 def test_hr_max_set_and_clear_refreshes_profile_and_source(client):
     uid = _register(client, "hrmax-refresh")
-    client.post("/profile/hr-max", data={"hr_max": "192", "action": "save"})
+    client.post("/profile/hr-max", data={"hr_max": "192", "hr_action": "save"})
     metrics = profile_store.for_user(uid)
     assert metrics.hr_max == pytest.approx(192)
     assert metrics.hr_max_source == "manual"
 
-    client.post("/profile/hr-max", data={"action": "reset"})
+    client.post("/profile/hr-max", data={"hr_action": "reset"})
     metrics = profile_store.for_user(uid)
     assert metrics.hr_max_source != "manual"
 

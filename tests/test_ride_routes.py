@@ -36,6 +36,11 @@ def _register(client, username="rider"):
         "registration did not leave an authenticated session: "
         f"{session_probe.status_code} {session_probe.headers.get('location')}"
     )
+    uid = db.get_user_by_username(username)["id"]
+    # Every rider has an FTP of their own before riding (#540): give this
+    # one the placeholder's value as a typed FTP, so targets are unchanged.
+    db.add_ftp_entry(uid, "2026-01-01", 200.0, "manual")
+    return uid
 
 
 def _receive_after_workout(ws):

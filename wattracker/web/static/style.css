@@ -1506,6 +1506,18 @@ body.ride-chart-fullscreen-open { overflow: hidden; }
 .dash-tiles .card { min-width: 0; border-radius: 22px; }
 .dash-tiles .value { overflow-wrap: anywhere; }
 .dash-tile-ftp .value { color: var(--accent); }
+.dash-tile-ftp .dash-no-ftp { font-size: var(--fs-md); font-weight: 700; line-height: 1.3; }
+/* Weekly FTP check (#539): the notice banner and the FTP tile badge. */
+.ftp-check .ftp-check-glyph { font-size: 1.6rem; line-height: 1; }
+.ftp-check .status-headline { font-size: var(--fs-xl, 1.3rem); font-weight: 800; }
+.ftp-check-reasons { margin: .35rem 0 0; padding-left: 1.1rem; font-size: .88rem; }
+.ftp-check-reasons li { margin: .1rem 0; }
+.ftp-check .ftp-suggestion-actions form { margin: 0; }
+.ftp-check-badge { display: inline-block; margin-top: .35rem; font-size: .75rem;
+    font-weight: 700; border-radius: var(--r-pill); padding: .1rem .55rem;
+    background: var(--surface-inset); color: var(--muted); }
+.ftp-check-badge-up { color: var(--ok); }
+.ftp-check-badge-down { color: var(--alert); }
 .dash-chart { border-radius: 28px; padding: 1.25rem 1.5rem; }
 .dash-chart .chart-head { padding-bottom: .75rem; border-bottom: 1px solid var(--surface-border); }
 .dash-chart .chart-head h3 { margin: 0; font-size: var(--fs-lg); letter-spacing: -.01em; }

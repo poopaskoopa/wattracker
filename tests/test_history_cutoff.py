@@ -114,7 +114,8 @@ def test_current_ftp_and_persisted_curve_follow_cutoff_reversibly(tmp_path):
     db.add_ftp_entry(uid, "2026-02-01", 220, path=path)
     assert db.latest_ftp(uid, path)["ftp_watts"] == 220
     db.save_user_settings(uid, {"history_start_date": "2026-03-01"}, path)
-    assert db.latest_ftp(uid, path) is None
+    # The cutoff is a window over rides; it never hides the current FTP (#540).
+    assert db.latest_ftp(uid, path)["ftp_watts"] == 220
     db.save_user_settings(uid, {"history_start_date": "2026-02-01"}, path)
     assert db.latest_ftp(uid, path)["ftp_watts"] == 220
     assert old != new

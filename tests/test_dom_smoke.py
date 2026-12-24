@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import re
 import socket
+import sqlite3
 import threading
 import time
 
@@ -29,9 +30,11 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 import httpx  # noqa: E402
 import uvicorn  # noqa: E402
 
+from wattracker import config as wt_config  # noqa: E402
 from wattracker import db  # noqa: E402
 from wattracker.prescribe.planner import VARIANTS, WORKOUT_TYPE_KEYS  # noqa: E402
 from wattracker.server import DEFAULT_AUDIO_CUE_VOLUME, create_app  # noqa: E402
+from wattracker.timeutil import utc_now  # noqa: E402
 
 pytestmark = pytest.mark.browser
 
@@ -176,6 +179,12 @@ def live_server(tmp_path):
         session_cookie = c.cookies["wattracker_session"]
         uid = db.get_user_by_username(USERNAME)["id"]
         _seed_activities(uid, today)
+        # A training FTP to build the plan below against (#540 revision 8:
+        # no FTP, no plan). An old history row rather than the override, so
+        # tests of the setup prefill and the confirm prompt still start from
+        # a rider who never typed one.
+        db.add_ftp_entry(uid, (today - dt.timedelta(days=400)).isoformat(),
+                         250.0, "manual")
         detail_activity_id = db.insert_activity(
             uid,
             {
@@ -400,6 +409,25 @@ def test_plan_workout_preview_hides_just_ride_controls(page, live_server,
     _assert_clean(console_errors, "/ride Plan workout preview")
 
 
+def test_plan_workout_preview_for_a_rider_with_no_ftp_says_so(
+        page, live_server, console_errors):
+    """It printed "FTP \u2014 W"."""
+    conn = sqlite3.connect(wt_config.db_path())
+    conn.execute("DELETE FROM ftp_history WHERE user_id=?", (live_server.uid,))
+    conn.commit()
+    conn.close()
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    options = page.locator('#workoutSelect option[value]:not([value=""])')
+    assert options.count() > 0
+    page.select_option("#workoutSelect", options.first.get_attribute("value"))
+    page.wait_for_selector("#planPreview:not([hidden])", timeout=10_000)
+    meta = page.locator("#planPreview .ride-preview-meta").inner_text()
+    assert "no FTP yet, so no watt targets" in meta
+    assert "FTP \u2014" not in meta and " W" not in meta
+    _assert_clean(console_errors, "/ride Plan preview with no FTP")
+
+
 @pytest.mark.parametrize("kind", WORKOUT_TYPE_KEYS)
 def test_just_ride_variant_cards_render_and_select(page, live_server,
                                                    console_errors, kind):
@@ -519,6 +547,48 @@ def test_dashboard_charts_render_without_console_errors(page, live_server,
         assert state["ok"], f"#{canvas_id} did not render: {state}"
 
     _assert_clean(console_errors, "dashboard")
+
+
+def test_dashboard_shows_weekly_ftp_check_banner_badge_and_chart_markers(
+        page, live_server, console_errors):
+    """#539: a weekly FTP check is visible three ways - the banner (even when
+    the result is "unchanged"), the FTP tile badge, and a marker per check on
+    the FTP chart pointing the way it went."""
+    now = utc_now().replace(microsecond=0)
+    for checked, direction, proposed in (
+        (now - dt.timedelta(days=7), "up", 205.0),
+        (now, "unchanged", 200.0),
+    ):
+        db.record_ftp_check(
+            live_server.uid, expected_latest_id=db.latest_ftp_check_id(live_server.uid),
+            current_ftp=200.0, estimate_ftp=proposed,
+            proposed_ftp=proposed, direction=direction, confidence=0.5,
+            low_confidence=False, reasons=["Effort ratings: as predicted."],
+            signals=[], rides=4, checked=checked,
+        )
+    page.goto(f"{live_server.base}/")
+    _wait_for_charts(page, "mainChart", "ftpChart")
+
+    banner = page.locator("section.ftp-check")
+    assert banner.is_visible()
+    assert "Unchanged at 200 W" in banner.inner_text()
+    assert banner.get_attribute("data-direction") == "unchanged"
+    assert "unchanged" in page.locator(".dash-tile-ftp .ftp-check-badge").inner_text()
+
+    labels = page.evaluate(
+        "() => Chart.getChart('ftpChart').data.datasets.map((d) => d.label)")
+    # The stored training FTP history and the check markers only: the live
+    # estimate from rides is not the rider's FTP and is not drawn (#540 r9).
+    assert labels == ["Training FTP", "FTP check"], labels
+
+    markers = page.evaluate("""() => {
+        const c = Chart.getChart('ftpChart');
+        const ds = c.data.datasets[1];
+        return ds.data.map((v, i) => v == null ? null
+            : [v, ds.pointStyle[i], ds.rotation[i]]).filter(Boolean);
+    }""")
+    assert markers == [[205, "triangle", 0], [200, "circle", 0]], markers
+    _assert_clean(console_errors, "dashboard FTP check")
 
 
 def test_dashboard_hero_shows_readiness_once_as_a_ring_beside_the_banner(
@@ -1162,7 +1232,121 @@ def test_ride_ramp_test_accept_dismisses_the_result_dialog(
     assert page.evaluate("window.__rampAcceptRequests") == [{"activity_id": 42}]
     assert page.locator("#rampTestStatus").inner_text() == "FTP set to 212 W on 2026-08-29."
     assert page.locator("#rampTestAcceptBtn").is_hidden()
+    # The dialog is gone, so the outcome stays on the page.
+    notice = page.locator("#rampTestNotice")
+    assert notice.is_visible()
+    assert notice.inner_text() == "FTP set to 212 W on 2026-08-29."
     _assert_clean(console_errors, "/ride ramp test accept")
+
+
+_RAMP_REPLIES_INIT = """
+(() => {
+    const NativeWebSocket = window.WebSocket;
+    function Tracked(url, protocols) {
+        const socket = protocols === undefined
+            ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+        let handler = null;
+        Object.defineProperty(socket, 'onmessage', {
+            configurable: true,
+            get() { return handler; },
+            set(fn) { handler = fn; },
+        });
+        socket.__deliver = (frame) => {
+            if (handler) handler({data: JSON.stringify(frame)});
+        };
+        window.__rampSocket = socket;
+        return socket;
+    }
+    Tracked.prototype = NativeWebSocket.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (key) => { Tracked[key] = NativeWebSocket[key]; });
+    window.WebSocket = Tracked;
+
+    const nativeFetch = window.fetch;
+    window.__rampAcceptRequests = [];
+    window.__rampReplies = [];
+    window.fetch = (input, init) => {
+        if (input === '/api/ftp/ramp-test/accept') {
+            window.__rampAcceptRequests.push(JSON.parse(init.body));
+            const reply = window.__rampReplies.shift();
+            return Promise.resolve(new Response(JSON.stringify(reply.body), {
+                status: reply.status,
+                headers: {'Content-Type': 'application/json'}}));
+        }
+        return nativeFetch(input, init);
+    };
+})();
+"""
+
+
+def _finish_ramp(page, live_server, replies):
+    page.add_init_script(_RAMP_REPLIES_INIT)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.evaluate("(r) => { window.__rampReplies = r; }", replies)
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rampSocket && window.__rampSocket.__deliver")
+    page.evaluate(
+        """() => window.__rampSocket.__deliver({
+            status: 'finished', elapsed: 120, power: 0, target_watts: 0,
+            cadence: null, hr: null, progress: 1, segment_index: 0,
+            segment_count: 1,
+            ramp_test: {offer: true, ftp: 211.5, activity_id: 42,
+                        completed_ramp: true, disagreement: false,
+                        message: 'Ramp test complete.'}
+        })"""
+    )
+    page.wait_for_selector("#rampTestDialog[open]")
+
+
+def test_ride_ramp_test_accept_disclosure_stays_after_the_dialog_closes(
+    page, live_server, console_errors
+):
+    """The "dated today" and "cleared" disclosures used to be written into the
+    dialog that closed the same moment."""
+    _finish_ramp(page, live_server, [{"status": 200, "body": {
+        "ftp": 211.5, "date": "2026-08-29", "ride_date": "2026-08-27",
+        "cleared_override": 245, "replaced": None}}])
+    page.click("#rampTestAcceptBtn")
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    notice = page.locator("#rampTestNotice")
+    assert notice.is_visible()
+    text = notice.inner_text()
+    assert text.startswith("FTP set to 212 W on 2026-08-29.")
+    assert "dated today, not the test's 2026-08-27" in text
+    assert "typed Settings FTP of 245 W was cleared" in text
+    _assert_clean(console_errors, "/ride ramp test disclosure")
+
+
+def test_ride_ramp_test_older_than_the_current_ftp_asks_before_using_it(
+    page, live_server, console_errors
+):
+    _finish_ramp(page, live_server, [
+        {"status": 409, "body": {
+            "error": "x", "needs_confirmation": True,
+            "ride_date": "2026-07-01", "current_ftp": 280,
+            "current_date": "2026-08-29"}},
+        {"status": 200, "body": {
+            "ftp": 211.5, "date": "2026-08-29", "ride_date": "2026-07-01"}},
+    ])
+    page.click("#rampTestAcceptBtn")
+    status = page.locator("#rampTestStatus")
+    status.filter(has_text="Use the older result anyway?").wait_for()
+    assert status.inner_text() == (
+        "This test is from 2026-07-01; your FTP was set to 280 W since. "
+        "Use the older result anyway?")
+    # Nothing saved yet: the dialog stays, and the page says nothing.
+    assert page.locator("#rampTestDialog[open]").count() == 1
+    assert page.locator("#rampTestNotice").is_hidden()
+    accept = page.locator("#rampTestAcceptBtn")
+    assert accept.inner_text() == "Use the older result"
+    accept.click()
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    assert page.evaluate("window.__rampAcceptRequests") == [
+        {"activity_id": 42}, {"activity_id": 42, "confirm_older": True}]
+    assert page.locator("#rampTestNotice").inner_text().startswith(
+        "FTP set to 212 W on 2026-08-29.")
+    _assert_clean(console_errors, "/ride ramp test older confirm")
 
 
 # The post-ride prompt. The socket is wrapped as in the ramp test so a real
@@ -1267,7 +1451,7 @@ def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
     # Held in flight: the working state with its animation is on screen.
     page.wait_for_selector("#rideDoneWorking:not([hidden])")
-    assert "recalculating" in page.locator("#rideDoneWorking").inner_text().lower()
+    assert "saving your rating" in page.locator("#rideDoneWorking").inner_text().lower()
     assert page.evaluate(
         "getComputedStyle(document.querySelector('.ride-done-pulse .spinner'))"
         ".animationName") == "ride-spin"
@@ -1276,7 +1460,9 @@ def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
     page.wait_for_selector("#rideDoneWorking[hidden]", state="attached")
     status = page.locator("#rideDoneStatus").inner_text()
     assert "RPE 6/10 saved." in status
-    assert "200 W \u2192 210 W" in status
+    # No rating changes FTP, so the prompt never says one did, even if a
+    # reply claims it (#540 revision 9 removed that branch).
+    assert "FTP updated" not in status and "210 W" not in status
     assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]').get_attribute(
         "aria-pressed") == "true"
     assert page.evaluate("window.__rpeRequests") == [
@@ -1388,17 +1574,18 @@ def test_ride_finish_late_ramp_result_after_rating_keeps_the_outcome(
     assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
     page.click("#rampTestDismissBtn")
     page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
-    assert "200 W \u2192 210 W" in page.locator("#rideDoneStatus").inner_text()
+    assert "RPE 6/10 saved." in page.locator("#rideDoneStatus").inner_text()
     _assert_clean(console_errors, "/ride late ramp after rating")
 
 
-def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
+def test_ride_finish_rating_on_rider_owned_ftp_points_to_weekly_check(
     page, live_server, console_errors
 ):
+    """A typed or ramp-tested FTP: the rating feeds wattracker's suggestion."""
     _open_ride_for_finish(page, live_server)
     page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
-        _FTP_MOVED, ftp_after=200.0, ftp_changed=False,
-        ftp_suggestion={"id": 3, "current_ftp": 200.0, "suggested_ftp": 210.0}))
+        _FTP_MOVED, ftp_after=200.0, ftp_changed=False, ftp_weekly=True,
+        ftp_evidence_banked=True))
     _deliver(page, _FINISHED_FRAME)
     page.wait_for_selector("#rideDoneDialog[open]")
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
@@ -1406,11 +1593,36 @@ def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
     page.evaluate("window.__releaseRpe()")
     page.wait_for_function(
         "() => document.getElementById('rideDoneStatus').textContent"
-        ".includes('suggests 210 W')")
+        ".includes(\"wattracker's suggestion\")")
     status = page.locator("#rideDoneStatus").inner_text()
-    assert "ramp test" in status
-    assert "yourself" not in status
-    _assert_clean(console_errors, "/ride suggestion copy")
+    assert "weekly FTP check" in status
+    assert "counts toward FTP" not in status
+    _assert_clean(console_errors, "/ride weekly-check copy")
+
+
+def test_ride_finish_rating_on_an_unmatched_ride_points_to_weekly_check(
+    page, live_server, console_errors
+):
+    """#540 revision 7: a ride not matched to a workout used to say "FTP is
+    unchanged", but its rating still feeds the weekly check's RPE signal."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, rated="activity", tunes_ftp=False, ftp_after=200.0,
+        ftp_changed=False, ftp_feedback_applied=False, ftp_weekly=True))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert ("feeds wattracker's suggestion at your next weekly FTP check"
+            in status)
+    assert "not matched to a planned workout" not in status
+    assert "FTP is unchanged" not in status
+    _assert_clean(console_errors, "/ride unmatched weekly-check copy")
 
 
 def test_ride_finish_login_page_reply_is_not_reported_as_saved(
@@ -1485,13 +1697,15 @@ def test_ride_finish_late_failure_from_a_previous_ride_cannot_retry_it(
 
 
 @pytest.mark.parametrize("banked", [False, True])
-def test_ride_finish_says_banked_only_for_eligible_evidence(
+def test_ride_finish_never_says_a_rating_counts_toward_ftp(
     page, live_server, console_errors, banked
 ):
+    """#538 review P3: no rating changes FTP directly, so even a server still
+    sending the old ``ftp_evidence_banked`` flag gets no "counts toward FTP"."""
     _open_ride_for_finish(page, live_server)
     page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
         _FTP_MOVED, ftp_feedback_applied=False, ftp_after=200.0,
-        ftp_changed=False, ftp_evidence_banked=banked))
+        ftp_changed=False, ftp_weekly=False, ftp_evidence_banked=banked))
     _deliver(page, _FINISHED_FRAME)
     page.wait_for_selector("#rideDoneDialog[open]")
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
@@ -1501,10 +1715,29 @@ def test_ride_finish_says_banked_only_for_eligible_evidence(
         "() => document.getElementById('rideDoneStatus').textContent"
         ".includes('RPE 6/10 saved.')")
     status = page.locator("#rideDoneStatus").inner_text()
-    assert ("counts toward FTP" in status) is banked
-    assert "banked" not in status
-    assert "unchanged" in status
-    _assert_clean(console_errors, "/ride banked copy")
+    assert "counts toward" not in status
+    assert "tunes" not in status
+    assert "weekly FTP check" not in status
+    assert "FTP is unchanged." in status
+    _assert_clean(console_errors, "/ride no counts-toward copy")
+
+
+@pytest.mark.parametrize("feeds", [False, True])
+def test_ride_finish_hint_claims_the_weekly_check_only_when_it_will(
+    page, live_server, console_errors, feeds
+):
+    """#538 review P3: the hint used to say "A rating on a verified planned
+    workout tunes your FTP." for every saved ride with a workout_id, an
+    endurance ride included. It now follows the server's ``rating_feeds_ftp``.
+    """
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, dict(_FINISHED_FRAME, rating_feeds_ftp=feeds))
+    page.wait_for_selector("#rideDoneDialog[open]")
+    hint = page.locator("#rideDoneRateHint").inner_text()
+    assert "tunes" not in hint
+    assert ("feeds wattracker's suggestion at your next weekly FTP check"
+            in hint) is feeds
+    _assert_clean(console_errors, "/ride rating hint")
 
 
 def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
@@ -2993,3 +3226,114 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
                          ".getAttribute('aria-pressed') === 'false'")
     assert not page.locator(".ride-chart-metrics").is_visible()
     _assert_clean(console_errors, "/ride readouts")
+
+
+def test_setup_prefills_the_ride_estimate_and_saves_it_as_the_riders_own(
+        page, live_server, console_errors, monkeypatch):
+    """#540 revision 5: the estimate from past rides is not an FTP choice of
+    its own. It pre-fills the FTP field with "enter my FTP" selected, and
+    finishing setup stores it as the rider's own manual FTP."""
+    from wattracker.ingest import importer
+    monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 211.6)
+    page.goto(f"{live_server.base}/setup")
+    page.fill("#setup-weight", "70")
+    page.locator('[data-setup-step="1"] [data-setup-next]').click()
+    page.locator('[data-setup-step="2"] [data-setup-next]').click()
+
+    step = page.locator('[data-setup-step="3"]')
+    assert step.is_visible()
+    assert page.locator("#setup-manual-ftp").input_value() == "212"
+    assert page.locator("#setup-ftp-prefill").inner_text() == \
+        "Based on your past rides: 212 W. Edit or confirm."
+    assert page.locator('input[name="ftp_choice"][value="manual"]').is_checked()
+    assert page.locator('input[name="ftp_choice"][value="estimated"]').count() == 0
+
+    step.locator("[data-setup-next]").click()
+    page.locator(".setup-finish").click()
+    page.wait_for_selector(".setup-complete")
+    assert db.get_user_settings(live_server.uid)["ftp"] == 212.0
+    assert importer.rider_owns_ftp(live_server.uid)
+    _assert_clean(console_errors, "setup FTP prefill")
+
+
+def test_dashboard_asks_an_auto_estimated_rider_once_to_confirm_their_ftp(
+        page, live_server, console_errors):
+    from wattracker.ingest import importer
+    db.complete_onboarding(live_server.uid)
+    db.add_ftp_entry(live_server.uid, utc_now().date().isoformat(), 231.6,
+                     "estimated", replace_existing=True)
+    page.goto(f"{live_server.base}/")
+    prompt = page.locator("section.ftp-confirm-prompt")
+    assert prompt.is_visible()
+    assert "Confirm your FTP: 232 W" in prompt.inner_text()
+
+    prompt.get_by_role("button", name="Confirm 232 W").click()
+    page.wait_for_url(re.compile(r"ftp_confirm=confirmed"))
+    assert "Your FTP is now your own" in page.content()
+    assert page.locator("section.ftp-confirm-prompt").count() == 0
+    assert db.get_user_settings(live_server.uid)["ftp"] == 232.0
+    assert importer.rider_owns_ftp(live_server.uid)
+    _assert_clean(console_errors, "dashboard FTP confirm")
+
+
+# ---------------------------------------------------- #540 revision 10
+def _no_ftp(uid):
+    """A rider with no stored FTP: no history row and no override."""
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM ftp_history WHERE user_id=?", (uid,))
+        conn.execute("UPDATE user_settings SET ftp=NULL WHERE user_id=?", (uid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_just_ride_details_for_a_rider_with_no_ftp_show_no_watts(
+        page, live_server, console_errors):
+    """#540 review B3: Just Ride -> Threshold read "targets scaled to null W
+    (not your FTP)" for a rider with no FTP, where the preview card says
+    there are no watt targets."""
+    from wattracker.ingest import importer
+
+    _no_ftp(live_server.uid)
+    assert importer.training_ftp(live_server.uid) is None
+    page.goto(f"{live_server.base}/ride")
+    page.get_by_role("button", name="Just ride", exact=True).click()
+    page.wait_for_selector("#rideVariantPicker:not([hidden])", timeout=10_000)
+    page.select_option("#rideTypeSelect", "threshold")
+    page.wait_for_function(
+        "() => document.querySelector('#workoutDetails').textContent"
+        ".includes('no FTP yet')", timeout=10_000)
+    details = page.locator("#workoutDetails").inner_text()
+    assert "no FTP yet, so no watt targets" in details, details
+    assert "null" not in details and "W (not your FTP)" not in details, details
+    _assert_clean(console_errors, "/ride Just ride with no FTP")
+
+
+def test_ftp_check_use_and_hr_max_buttons_submit_without_a_script_error(
+        page, live_server, console_errors):
+    """#540 review item 7: a button named "action" shadows form.action, so
+    navigation.js's ``new URL(form.action)`` threw "Invalid URL" on submit."""
+    from wattracker.ingest import importer
+
+    uid = live_server.uid
+    db.set_user_ftp_override(uid, 240.0)
+    db.record_ftp_check(
+        uid, expected_latest_id=db.latest_ftp_check_id(uid), current_ftp=240.0,
+        estimate_ftp=247.0, proposed_ftp=247.0, direction="up", confidence=0.7,
+        low_confidence=False, reasons=["x"], signals=[], rides=4)
+    page.goto(f"{live_server.base}/")
+    page.locator("section.ftp-check").get_by_role(
+        "button", name="Use 247 W").click()
+    page.wait_for_url(re.compile(r"ftp_suggestion=used"))
+    assert importer.training_ftp(uid) == 247.0
+
+    page.goto(f"{live_server.base}/profile")
+    page.fill("#hr-max", "191")
+    page.get_by_role("button", name="Save HRmax").click()
+    page.wait_for_url(re.compile(r"saved=1"))
+    assert db.get_user_settings(uid)["hr_max"] == 191
+    page.get_by_role("button", name="Use FIT estimate").click()
+    page.wait_for_url(re.compile(r"saved=1"))
+    assert db.get_user_settings(uid)["hr_max"] is None
+    _assert_clean(console_errors, "FTP check Use and HRmax buttons")

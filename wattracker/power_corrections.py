@@ -229,7 +229,7 @@ def _recovered_ftp(activity: dict, user_id: int) -> float:
         if recovered is not None and recovered > 0:
             return recovered
     try:
-        current = _number(importer.current_ftp(user_id))
+        current = _number(importer.scoring_ftp(user_id))
     except (TypeError, ValueError, OverflowError):
         # A stream so malformed the estimator cannot even coerce it; the audit
         # column still needs a number and nothing here is used to score.
@@ -267,11 +267,6 @@ def _refresh_user(user_id: int) -> None:
     activity_cache.invalidate(user_id)
     from .metrics import curve_store
     curve_store.ensure(user_id)
-    try:
-        importer.evaluate_ftp(user_id)
-    except Exception:
-        _log.warning("FTP refresh after power correction failed for user %s",
-                     user_id, exc_info=True)
     try:
         profile_store.refresh(user_id)
     except Exception:

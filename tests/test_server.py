@@ -114,11 +114,13 @@ def test_settings_explains_training_and_recent_best_effort_ftp(client, monkeypat
     _seed_activity(uid, watts=300.0)
     text = client.get("/settings").text
     assert "Current Training FTP" in text
+    # Rides alone give no training FTP (#540 revision 8); the best effort is
+    # still reported as an estimate, never as the training FTP.
+    assert "No FTP yet" in text
     assert "90-day best-effort FTP estimate" in text
     assert "285.0 W" in text
     assert "drives workout targets" in text
-    assert "adjusts for" in text and "inactivity" in text
-    assert "External and zFTP estimates may differ" in text
+    assert "changes only when you change it" in text
 
 
 def test_dashboard_labels_training_ftp(client):

@@ -97,7 +97,11 @@ def test_build_state_with_tz_aware_activity(tmp_path, monkeypatch):
     # ride so the window is a fixed one. Best-20 of 200W -> 190 undecayed, and
     # decay only reduces it, so a positive value not exceeding 190 is the
     # regression being guarded: a tz-aware start_time no longer crashes.
-    assert 0.0 < state.ftp <= 190.0
+    # build_state no longer estimates FTP at all (#540 revision 8: rides alone
+    # are no training FTP), but the scoring estimate still windows the same
+    # tz-aware ride, so that is where the crash guard now lives.
+    assert state.ftp is None
+    assert 0.0 < importer.scoring_ftp(uid) <= 190.0
 
 
 def _accepts_path() -> bool:

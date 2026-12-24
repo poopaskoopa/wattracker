@@ -223,8 +223,8 @@ def test_a_confirmed_sub_floor_ftp_is_honoured_end_to_end(client, monkeypatch):
     assert _stored_ftp(uid) == pytest.approx(40.0)
     latest = db.latest_ftp(uid)
     assert latest["source"] == "manual" and latest["ftp_watts"] == pytest.approx(40.0)
-    assert importer.current_ftp(uid) == pytest.approx(40.0)
-    assert is_plausible_ftp(importer.current_ftp(uid)) is True
+    assert importer.scoring_ftp(uid) == pytest.approx(40.0)
+    assert is_plausible_ftp(importer.scoring_ftp(uid)) is True
 
 
 # ------------------------------------------------- the write-side type guard
@@ -267,8 +267,8 @@ def test_the_write_guard_is_a_type_guard_and_not_a_range_check():
 
     db.save_user_settings(uid, {"ftp": 0.64})
     assert db.get_user_settings(uid)["ftp"] == pytest.approx(0.64)
-    assert importer.current_ftp(uid) == importer.DEFAULT_FTP
+    assert importer.scoring_ftp(uid) == importer.DEFAULT_FTP
 
     db.save_user_settings(uid, {"ftp": 40.0})
     db.add_ftp_entry(uid, utc_today().isoformat(), 40.0, "manual")
-    assert importer.current_ftp(uid) == pytest.approx(40.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(40.0)

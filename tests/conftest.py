@@ -208,6 +208,40 @@ def isolated_env(tmp_path, monkeypatch):
         )
 
 
+RIDER_FTP = 250.0
+
+
+#: The date the seeded FTP is recorded on: before any ride a test creates, so
+#: every ride is judged against it and any FTP the test stores itself is newer.
+RIDER_FTP_DATE = "2000-01-01"
+
+
+@pytest.fixture()
+def rider_has_ftp(monkeypatch):
+    """Every rider created in the test has a real typed FTP (``RIDER_FTP``).
+
+    Plans, adaptation and reflow need a training FTP and refuse without one
+    (#540 revision 8). Tests about plan mechanics, not FTP, opt in with
+    ``pytestmark = pytest.mark.usefixtures("rider_has_ftp")`` instead of each
+    storing an FTP for every rider they create.
+
+    It is a real ``manual`` ``ftp_history`` row written as each rider is
+    created, not a patched reader, so ``training_ftp``, ``has_ftp_basis``,
+    the zones, the cloud snapshot and every other view agree on it.
+    """
+    from wattracker import db
+
+    real = db.create_user
+
+    def create_user(username, password_hash, path=None):
+        uid = real(username, password_hash, path=path)
+        if uid is not None:
+            db.add_ftp_entry(uid, RIDER_FTP_DATE, RIDER_FTP, "manual", path=path)
+        return uid
+
+    monkeypatch.setattr(db, "create_user", create_user)
+
+
 @pytest.fixture()
 def home_dir(tmp_path):
     """The sandboxed HOME (see isolated_env).

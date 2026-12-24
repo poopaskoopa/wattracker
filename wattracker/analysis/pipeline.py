@@ -8,7 +8,7 @@ import bisect
 
 from .. import db
 from ..timeutil import parse_naive, to_user_timezone, utc_now
-from ..ingest.importer import current_ftp
+from ..ingest.importer import history_ftp, training_ftp
 from ..metrics.power import (
     detraining_factor,
     FTP_DECAY_GRACE_DAYS,
@@ -58,7 +58,8 @@ def _safe_cp(mmp: Dict[int, float]) -> Tuple[Optional[float], Optional[float]]:
 def build_state(user_id: int) -> TrainingState:
     """Compute the current TrainingState for a user from the database."""
     db.init_db()
-    ftp = current_ftp(user_id)
+    # None for a rider with no FTP of their own: never the live estimate.
+    ftp = training_ftp(user_id)
 
     # Load / CTL-ATL-TSB
     load = compute_load(daily_tss_series(db.daily_tss(user_id)))
@@ -138,6 +139,19 @@ def load_series(user_id: int, months: Optional[float] = None) -> List[dict]:
 def ftp_recorded(user_id: int, months: Optional[float] = None) -> List[dict]:
     """Recorded (manual/monthly) FTP history rows, optionally trailing N months."""
     return _filter_by_months(db.ftp_history_list(user_id), months)
+
+
+def ftp_history_series(user_id: int, months: Optional[float] = None) -> List[dict]:
+    """The rider's stored training FTP history, for the dashboard chart.
+
+    Only rows that are an FTP (``importer.history_ftp``): a legacy estimated
+    row below the plausibility floor is left out. The live estimate from rides
+    is not a training FTP and is not part of this series.
+    """
+    return [
+        row for row in ftp_recorded(user_id, months=months)
+        if history_ftp(row, user_id=user_id) is not None
+    ]
 
 
 def ftp_rolling_series(

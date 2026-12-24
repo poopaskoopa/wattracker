@@ -3,6 +3,15 @@
 {% block content %}
 <h2 class="page-title ride-page-title">Ride</h2>
 
+{% if needs_ftp %}
+<p class="alert" id="rideNeedsFtp" role="status">You have no FTP yet, and workout
+   targets are built from it. Make this ride a <strong>Ramp test</strong> (under
+   Just ride) to measure it, or <a href="/profile">enter your FTP</a> first.</p>
+{% endif %}
+<!-- What accepting a ramp test did. The result dialog closes on success, so
+     the outcome (and any "dated today" or "cleared" disclosure) stays here. -->
+<p class="ok flash" id="rampTestNotice" role="status" hidden></p>
+
 {% if ble_available %}
 <p class="ok">Bluetooth available. Scan for your power meter, trainer, HR strap, and cadence sensor.</p>
 {% else %}
@@ -285,7 +294,7 @@
     </div>
     <div id="rideDoneWorking" class="ride-done-working" hidden>
         <span class="ride-done-pulse" aria-hidden="true"><span class="spinner"></span></span>
-        <span>Saving your rating and recalculating FTP&hellip;</span>
+        <span>Saving your rating&hellip;</span>
     </div>
     <p id="rideDoneStatus" class="ride-done-status" role="status" aria-live="polite"></p>
     <div class="toolbar ride-confirm-actions">
@@ -865,8 +874,14 @@
         document.getElementById("rideChartTitle").textContent =
             workout.name || "Workout metrics";
         setChartClocks(0, workoutDuration);
+        // workout.ftp is null for a rider with no FTP yet (the Just Ride
+        // preview): no watts at all, as in the preview card.
         document.getElementById("workoutDetails").textContent = workout.name + " — " +
-            fmt(workout.duration_s) + " — FTP " + workout.ftp + " W";
+            fmt(workout.duration_s) + (workout.ftp == null
+                ? " — no FTP yet, so no watt targets"
+                : workout.ftp_is_training === false
+                ? " — targets scaled to " + workout.ftp + " W (not your FTP)"
+                : " — FTP " + workout.ftp + " W");
         var prescribed = [];
         (workout.profile || []).forEach(function (block) {
             // An untargeted block (a sprint) has no prescribed power: break the
@@ -1308,9 +1323,13 @@
             : info.high == null
             ? ">" + Math.round(info.low * 100) + "% FTP"
             : Math.round(info.low * 100) + "–" + Math.round(info.high * 100) + "% FTP";
+        // data.ftp is null for a rider with no FTP yet: the %FTP shape, no watts.
         meta.textContent = (info.zone || "") + " · " + pct + " · " +
-            (untargeted ? "" : wattRange(info.low_watts, info.high_watts) +
-                " at FTP " + data.ftp + " W · ") +
+            (untargeted ? "" : data.ftp == null ? "no FTP yet, so no watt targets · "
+                : wattRange(info.low_watts, info.high_watts) +
+                (data.ftp_is_training === false
+                    ? " scaled to " + data.ftp + " W (a starting point, not your FTP) · "
+                    : " at FTP " + data.ftp + " W · ")) +
             fmtClock(data.duration_s) + " · est. TSS " + data.estimated_tss;
         box.appendChild(meta);
 
@@ -1385,9 +1404,10 @@
             ? String(data.type).replace(/[_-]+/g, " ")
             : "planned workout";
         var tss = data.tss == null ? "—" : data.tss;
-        var ftp = data.ftp == null ? "—" : data.ftp;
+        var ftp = data.ftp == null ? "no FTP yet, so no watt targets"
+            : "FTP " + data.ftp + " W";
         meta.textContent = "Duration " + fmtClock(data.duration_s) + " · Intensity " +
-            intensity + " · " + tss + " TSS · FTP " + ftp + " W";
+            intensity + " · " + tss + " TSS · " + ftp;
         box.appendChild(meta);
 
         var graph = profileSvgNode(data.profile, data.duration_s, data.ftp);
@@ -2507,7 +2527,9 @@
         var status = document.getElementById("rampTestStatus");
         status.hidden = true;
         status.textContent = "";
+        rampTestConfirmOlder = false;
         var accept = document.getElementById("rampTestAcceptBtn");
+        accept.textContent = "Use this FTP";
         // Nothing to accept when the measurement failed or the activity was
         // never saved.
         accept.hidden = !result.offer || rampTestActivityId == null;
@@ -2521,6 +2543,9 @@
             rampTestDialog.setAttribute("open", "");
         }
     }
+    // Set once the server has said this test is older than the current FTP
+    // and the rider has been asked; the next click sends the confirmation.
+    var rampTestConfirmOlder = false;
     async function acceptRampTestFtp() {
         var accept = document.getElementById("rampTestAcceptBtn");
         var status = document.getElementById("rampTestStatus");
@@ -2532,15 +2557,31 @@
             var resp = await fetch("/api/ftp/ramp-test/accept", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({activity_id: rampTestActivityId})
+                body: JSON.stringify(rampTestConfirmOlder
+                    ? {activity_id: rampTestActivityId, confirm_older: true}
+                    : {activity_id: rampTestActivityId})
             });
             var data = await resp.json();
+            if (resp.status === 409 && data.needs_confirmation && !rampTestConfirmOlder) {
+                // Nothing was saved. Ask before replacing a newer FTP.
+                setLive(status, "This test is from " + data.ride_date
+                    + "; your FTP was set to " + Math.round(data.current_ftp)
+                    + " W since. Use the older result anyway?", "working");
+                rampTestConfirmOlder = true;
+                accept.textContent = "Use the older result";
+                accept.disabled = false;
+                return;
+            }
             if (!resp.ok) {
                 setLive(status, data.error || "Could not save the new FTP.", "failure");
                 accept.disabled = false;
                 return;
             }
             var saved = "FTP set to " + Math.round(data.ftp) + " W on " + data.date + ".";
+            if (data.ride_date && data.ride_date !== data.date) {
+                saved += " It is dated today, not the test's " + data.ride_date
+                    + ", because a newer FTP had been set since the test.";
+            }
             if (data.cleared_override != null) {
                 saved += " Your typed Settings FTP of "
                     + Math.round(data.cleared_override)
@@ -2553,7 +2594,14 @@
                     + Math.round(data.replaced.ftp_watts) + " W on that date.";
             }
             setLive(status, saved, "success");
+            // The dialog closes next; the page keeps the outcome.
+            var notice = document.getElementById("rampTestNotice");
+            notice.textContent = saved;
+            notice.hidden = false;
+            var needsFtp = document.getElementById("rideNeedsFtp");
+            if (needsFtp) needsFtp.hidden = true;
             rampTestActivityId = null;
+            rampTestConfirmOlder = false;
             accept.hidden = true;
             if (rampTestDialog) {
                 if (typeof rampTestDialog.close === "function") rampTestDialog.close();
@@ -2676,7 +2724,7 @@
         }
         if (st.simulated) {
             rate.hidden = true;
-            setLive(status, "Simulated rides are not rated, so FTP is left alone.", null);
+            setLive(status, "Simulated rides are not rated.", null);
             document.getElementById("rideDoneSkipBtn").textContent = "Done";
         } else if (st.activity_id == null) {
             rate.hidden = true;
@@ -2686,8 +2734,8 @@
         } else {
             rate.hidden = false;
             buildRpeButtons(st.activity_id);
-            document.getElementById("rideDoneRateHint").textContent = st.workout_id != null
-                ? "A rating on a verified planned workout tunes your FTP."
+            document.getElementById("rideDoneRateHint").textContent = st.rating_feeds_ftp
+                ? "A rating feeds wattracker's suggestion at your next weekly FTP check."
                 : "Saved with the ride as a subjective effort rating.";
         }
         openDialog(rideDoneDialog);
@@ -2729,26 +2777,12 @@
     }
     function rideRpeOutcome(data) {
         var msg = "RPE " + data.rpe + "/10 saved.";
-        if (!data.tunes_ftp) {
-            return msg + " This ride is not matched to a planned workout, so FTP is unchanged.";
+        // No rating changes FTP directly. A rating the weekly check reads
+        // feeds its suggestion; any other is kept with the ride.
+        if (data.ftp_weekly) {
+            return msg + " It feeds wattracker's suggestion at your next weekly FTP check.";
         }
-        if (data.ftp_changed && data.ftp_after != null) {
-            var before = data.ftp_before != null ? Math.round(data.ftp_before) + " W \u2192 " : "";
-            return msg + " FTP updated: " + before + Math.round(data.ftp_after) + " W.";
-        }
-        if (data.ftp_suggestion) {
-            return msg + " FTP feedback suggests " + Math.round(data.ftp_suggestion.suggested_ftp)
-                + " W. Your FTP is one you entered or measured with a ramp test,"
-                + " so it only changes if you accept the suggestion on your Profile page.";
-        }
-        if (data.ftp_feedback_applied) {
-            return msg + " FTP recalculated: no change needed.";
-        }
-        if (data.ftp_evidence_banked) {
-            return msg + " FTP unchanged for now: this rating counts toward FTP"
-                + " once enough hard workouts agree.";
-        }
-        return msg + " FTP recalculated: unchanged.";
+        return msg + " FTP is unchanged.";
     }
     // Only a JSON answer about this very rating counts as saved. A session
     // that expired is redirected to the login page, which arrives as a 200

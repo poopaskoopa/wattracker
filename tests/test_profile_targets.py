@@ -35,6 +35,9 @@ from wattracker.prescribe.planner import (
     vo2_target,
 )
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 MONDAY = dt.date(2026, 7, 6)
 NOW = dt.datetime(2026, 7, 15, 9, 0)  # a Wednesday, inside week 2
 

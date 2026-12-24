@@ -47,7 +47,7 @@ from typing import Dict, List, Optional
 
 from .. import db
 from ..backend import ExportManifest, get_backend
-from ..ingest.importer import current_ftp
+from ..ingest.importer import training_ftp
 from ..metrics import profile_store
 from ..timeutil import utc_now
 from . import zwo
@@ -182,7 +182,8 @@ def apply_adaptations(user_id: int, state, now: Optional[_dt.datetime] = None) -
     Returns a summary for the dashboard banner, with the SAME keys on every
     path: {status, adjusted (this run), skipped_raced (left alone because a
     race already owns the day), upcoming (kind -> count of future adapted
-    workouts), window_days}.
+    workouts), window_days, no_ftp (nothing adapted: the rider has no training
+    FTP to prescribe against)}.
     """
     now = now or utc_now()
     today = now.date().isoformat()
@@ -204,6 +205,7 @@ def apply_adaptations(user_id: int, state, now: Optional[_dt.datetime] = None) -
             "skipped_raced": 0,
             "upcoming": db.upcoming_adapted_counts(user_id, today),
             "window_days": ADAPT_WINDOW_DAYS,
+            "no_ftp": False,
             "post_race_until": (
                 _dt.date.fromisoformat(max(r["date"] for r in recent_races))
                 + _dt.timedelta(days=POST_RACE_QUIET_DAYS)
@@ -211,6 +213,25 @@ def apply_adaptations(user_id: int, state, now: Optional[_dt.datetime] = None) -
         }
 
     status = detection_status(state)
+    # Restamped with the rewritten content: export_ftp must keep describing the
+    # FTP the stored fractions were written for, or the completion matcher ends
+    # up checking fitted wattage against an FTP the prescription never used.
+    # A rider with no training FTP has nothing to prescribe against, so
+    # nothing is rewritten; ``no_ftp`` says so only when there was something
+    # to adapt.
+    export_ftp = training_ftp(user_id)
+    if export_ftp is None:
+        return {
+            "status": status,
+            "adjusted": 0,
+            "skipped_raced": 0,
+            "upcoming": db.upcoming_adapted_counts(user_id, today),
+            "window_days": ADAPT_WINDOW_DAYS,
+            "no_ftp": any(
+                _plan_change(status, w["type"], w["duration_s"] / 60.0)
+                for w in db.adaptable_plan_workouts(user_id, today, horizon)
+            ),
+        }
     adjusted = 0
     skipped_raced = 0
     # Race windows are per-plan, so they are resolved per-plan and memoized
@@ -219,10 +240,6 @@ def apply_adaptations(user_id: int, state, now: Optional[_dt.datetime] = None) -
     # Rebuilt sessions must match the exported .zwo, so adaptation uses the
     # same rider profile the generator and reflow do.
     profile = profile_store.for_user(user_id)
-    # Restamped with the rewritten content: export_ftp must keep describing the
-    # FTP the stored fractions were written for, or the completion matcher ends
-    # up checking fitted wattage against an FTP the prescription never used.
-    export_ftp = current_ftp(user_id)
     for w in db.adaptable_plan_workouts(user_id, today, horizon):
         change = _plan_change(status, w["type"], w["duration_s"] / 60.0)
         if change is None:
@@ -267,6 +284,7 @@ def apply_adaptations(user_id: int, state, now: Optional[_dt.datetime] = None) -
         "skipped_raced": skipped_raced,
         "upcoming": db.upcoming_adapted_counts(user_id, today),
         "window_days": ADAPT_WINDOW_DAYS,
+        "no_ftp": False,
     }
 
 
@@ -332,5 +350,9 @@ def banner_for(state, summary: Dict) -> Dict:
             f"{skipped} upcoming workout{'s' if plural else ''} left as "
             f"planned - {'they sit' if plural else 'it sits'} inside a race "
             "taper or recovery window, which already reduces the load."
+        )
+    if summary.get("no_ftp"):
+        banner["ftp_note"] = (
+            "Plan not adapted: no FTP yet. Take a ramp test or enter one."
         )
     return banner

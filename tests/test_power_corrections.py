@@ -49,7 +49,6 @@ def _activity(
 
 @pytest.fixture(autouse=True)
 def _cheap_refresh(monkeypatch):
-    monkeypatch.setattr(power_corrections.importer, "evaluate_ftp", lambda uid: False)
     monkeypatch.setattr(power_corrections.profile_store, "refresh", lambda uid: None)
     activity_cache.invalidate()
     yield

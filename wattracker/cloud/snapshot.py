@@ -283,20 +283,47 @@ def _ftp_as_of(
     return _finite(row["ftp_watts"]) if row else None
 
 
+def _training_ftp(
+    conn: sqlite3.Connection, user_id: int,
+    settings: Optional[Mapping[str, Any]] = None,
+) -> tuple[Optional[float], Optional[str]]:
+    """``importer.training_ftp`` on a read-only connection: (watts, source).
+
+    The manual setting when it is an assertion in the human range, else the
+    newest ``ftp_history`` row, whatever the history cutoff, when it is an
+    FTP (``importer.history_ftp``:
+    a legacy estimate below the plausibility floor is not). Nothing else: a
+    stale ``rider_profile.ftp`` or a live estimate is not the rider's FTP.
+    """
+    if settings is None:
+        settings = _settings(conn, user_id)
+    override = importer._asserted_override(user_id, dict(settings))
+    if override is not None:
+        return float(override), "Manual Training FTP setting"
+    if "ftp_history" not in _tables(conn):
+        return None, None
+    # No history_start_date filter: the cutoff is a window over rides and
+    # never hides the rider's current FTP (``db.latest_ftp``).
+    try:
+        row = conn.execute(
+            "SELECT date, ftp_watts, source FROM ftp_history WHERE user_id = ? "
+            "ORDER BY date DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None, None
+    value = importer.history_ftp(dict(row), user_id=user_id) if row else None
+    if value is None:
+        return None, None
+    return float(value), "Training FTP history"
+
+
 def _ftp_state(
     conn: sqlite3.Connection, user_id: int, settings: Mapping[str, Any],
     profile: Mapping[str, Any],
 ) -> dict:
-    value = _finite(settings.get("ftp"))
-    source = "Manual Training FTP setting" if value and value > 0 else None
-    if not value or value <= 0:
-        value = _ftp_as_of(conn, user_id, None)
-        source = "Training FTP history" if value and value > 0 else None
-    if not value or value <= 0:
-        value = _finite(profile.get("ftp"))
-        source = "Stored rider profile" if value and value > 0 else None
-    if not value or value <= 0:
-        value = None
+    value, source = _training_ftp(conn, user_id, settings)
+    if value is None:
         source = "No personalized FTP available"
     return {
         "available": value is not None,
@@ -1931,59 +1958,17 @@ PROFILE_OBJECT_ID = "profile"
 PROFILE_KIND = "profile"
 
 
-def _finite_positive(value: object) -> Optional[float]:
-    """``value`` as a usable wattage, or ``None``.
-
-    A NaN or an infinity would be refused by the wire model later, after the
-    caller had already built a batch around it; a non-positive number is not
-    an FTP.  Both are filtered here, at the read.
-    """
-
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if number != number or number in (float("inf"), float("-inf")) or number <= 0:
-        return None
-    return number
-
-
 def _current_ftp_watts(conn: sqlite3.Connection, user_id: int) -> Optional[float]:
-    """The FTP the desktop would show, read on a read-only connection.
+    """The rider's training FTP, read on a read-only connection.
 
-    Precedence mirrors :func:`wattracker.ingest.importer.current_ftp` for its
-    first two steps -- the rider's manual override, then the newest
-    ``ftp_history`` row -- and deliberately stops there.  The third step is a
-    live detraining-decayed *estimate*, which needs ``init_db()`` and a write
-    connection, and an estimate is not a fact about the rider worth publishing
-    to another device as though it were one.  A rider with neither a stated
-    nor a recorded FTP publishes no profile at all, rather than a default that
-    would arrive on the phone looking like a measurement.
+    Exactly :func:`wattracker.ingest.importer.training_ftp` (see
+    ``_training_ftp``), plausibility floor included, so a legacy 0.64 W row
+    never reaches the phone.  A rider with no FTP of their own publishes no
+    profile at all, rather than an estimate or a default that would arrive on
+    the phone looking like a measurement.
     """
 
-    try:
-        row = conn.execute(
-            "SELECT ftp FROM user_settings WHERE user_id = ?", (user_id,)
-        ).fetchone()
-    except sqlite3.Error:
-        row = None
-    if row is not None and row["ftp"] is not None:
-        override = _finite_positive(row["ftp"])
-        if override is not None:
-            return override
-    try:
-        row = conn.execute(
-            "SELECT ftp_watts FROM ftp_history WHERE user_id = ? "
-            "ORDER BY date DESC LIMIT 1",
-            (user_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    return _finite_positive(row["ftp_watts"])
+    return _training_ftp(conn, user_id)[0]
 
 
 def profile_object(

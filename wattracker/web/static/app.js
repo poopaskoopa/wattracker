@@ -11,7 +11,8 @@ const SERIES_TIPS = {
     CTL: "Chronic Training Load — 42-day average of training stress; your 'fitness'.",
     ATL: "Acute Training Load — 7-day average of training stress; your 'fatigue'.",
     TSB: "Training Stress Balance — CTL minus ATL; your 'form' (positive = fresh).",
-    "Training FTP": "Training FTP — best 20-min power x 0.95, adjusted for inactivity (plus recorded points).",
+    "Training FTP": "Training FTP — the FTP you entered, measured with a ramp test or accepted from a weekly check. It changes only when you change it.",
+    "FTP checks": "Weekly FTP checks — the FTP each check proposed: ▲ up, ▼ down, ● unchanged.",
 };
 
 // The fitness block is two stacked panels sharing one x axis (docs/ui-refresh
@@ -19,7 +20,7 @@ const SERIES_TIPS = {
 // everything that used to be implicit in "one chart" - the legend, the hover,
 // the zoom, the y-axis left edge - is wired explicitly below.
 let loadChart = null;   // CTL / ATL / TSB
-let ftpChart = null;    // Training FTP (estimate + recorded)
+let ftpChart = null;    // Training FTP history + weekly-check markers
 let panelCrosshair = null;
 let curveChart = null;
 let dashboardFtp = null; // the rider's Training FTP, for the curve reference line
@@ -29,27 +30,6 @@ function alignedFrom(labels, points, valueKey) {
     const m = {};
     (points || []).forEach((p) => { m[p.date] = p[valueKey]; });
     return labels.map((l) => (l in m ? m[l] : null));
-}
-
-// Like alignedFrom, but linearly interpolates between known samples so a
-// sparse series (e.g. weekly FTP estimates) has a value at EVERY label. The
-// drawn line is unchanged (spanGaps already drew the same straight chords),
-// but the shared index-mode tooltip can now always include the series.
-function interpolatedFrom(labels, points, valueKey) {
-    const out = alignedFrom(labels, points, valueKey);
-    const t = labels.map((l) => Date.parse(l));
-    const known = [];
-    out.forEach((v, i) => { if (v != null) known.push(i); });
-    for (let k = 0; k + 1 < known.length; k++) {
-        const i0 = known[k], i1 = known[k + 1];
-        const v0 = out[i0], v1 = out[i1];
-        const t0 = t[i0], t1 = t[i1];
-        for (let i = i0 + 1; i < i1; i++) {
-            const f = t1 > t0 ? (t[i] - t0) / (t1 - t0) : 0;
-            out[i] = Math.round((v0 + (v1 - v0) * f) * 10) / 10;
-        }
-    }
-    return out;
 }
 
 // `monthYearTicks` now lives in chart-theme.js - the volume small multiples
@@ -67,9 +47,18 @@ const LEGEND_GROUPS = [
     { label: "CTL", panel: "load", datasets: [0], token: "--s-1" },
     { label: "ATL", panel: "load", datasets: [1], token: "--s-2" },
     { label: "TSB", panel: "load", datasets: [2], token: "--s-3" },
-    // estimated line + recorded points, one unit
-    { label: "Training FTP", panel: "ftp", datasets: [0, 1], token: "--s-4" },
+    { label: "Training FTP", panel: "ftp", datasets: [0], token: "--s-4" },
+    { label: "FTP checks", panel: "ftp", datasets: [1], token: "--ok" },
 ];
+
+// Marker style for one weekly FTP check (#539): a triangle pointing the way
+// the check went, a dot when it found FTP unchanged.
+function ftpCheckStyle(check) {
+    if (!check) return { style: "circle", rotation: 0, color: cssVar("--muted") };
+    if (check.direction === "up") return { style: "triangle", rotation: 0, color: cssVar("--ok") };
+    if (check.direction === "down") return { style: "triangle", rotation: 180, color: cssVar("--alert") };
+    return { style: "circle", rotation: 0, color: cssVar("--muted") };
+}
 
 // The legend units for the fitness block, resolved against the live charts.
 function panelLegendUnits() {
@@ -84,7 +73,7 @@ function panelLegendUnits() {
 }
 
 // Most recent value across a legend unit's datasets (a later dataset in the
-// unit wins a tie on the same date, e.g. recorded FTP over the estimate).
+// unit wins a tie on the same date).
 function latestGroupValue(unit) {
     const chart = unit.chart;
     if (!chart) return null;
@@ -272,9 +261,12 @@ function panelZoomPlugins() {
 }
 
 function buildMainChart(load, ftpSeries) {
-    const est = (ftpSeries && ftpSeries.estimated) || [];
     const recorded = (ftpSeries && ftpSeries.recorded) || [];
-    const labels = unionDates(load, est, recorded);
+    const checks = (ftpSeries && ftpSeries.checks) || [];
+    const labels = unionDates(load, recorded, checks);
+    const checkByDate = {};
+    checks.forEach((c) => { checkByDate[c.date] = c; });
+    const checkStyles = labels.map((l) => ftpCheckStyle(checkByDate[l]));
 
     const loadCanvas = document.getElementById("mainChart");
     const ftpCanvas = document.getElementById("ftpChart");
@@ -338,13 +330,20 @@ function buildMainChart(load, ftpSeries) {
         data: {
             labels,
             datasets: [
-                { label: "Training FTP (est)", data: interpolatedFrom(labels, est, "ftp"),
-                  borderColor: ftpColor, spanGaps: true, borderDash: [4, 4] },
-                { label: "Training FTP (recorded)",
+                // The stored history only: a step holds each FTP until the
+                // rider changes it. The live estimate is not drawn (#540).
+                { label: "Training FTP",
                   data: alignedFrom(labels, recorded, "ftp_watts"),
                   borderColor: ftpColor, backgroundColor: ftpColor,
                   pointBorderColor: cssVar("--panel"), pointBorderWidth: 2,
-                  showLine: false, pointRadius: 4.5, pointHitRadius: 8, spanGaps: true },
+                  stepped: "before", pointRadius: 4.5, pointHitRadius: 8, spanGaps: true },
+                { label: "FTP check",
+                  data: alignedFrom(labels, checks, "proposed_ftp"),
+                  showLine: false, spanGaps: true, pointRadius: 6, pointHitRadius: 9,
+                  pointStyle: checkStyles.map((s) => s.style),
+                  rotation: checkStyles.map((s) => s.rotation),
+                  backgroundColor: checkStyles.map((s) => s.color),
+                  borderColor: checkStyles.map((s) => s.color) },
             ],
         },
         options: {
@@ -379,7 +378,7 @@ async function loadMainChart(months) {
         fetchJSON("/api/load" + q),
         fetchJSON("/api/ftp_series" + q),
     ]);
-    buildMainChart(load || [], ftpSeries || { estimated: [], recorded: [] });
+    buildMainChart(load || [], ftpSeries || { recorded: [], checks: [] });
 }
 
 function wireControls() {
@@ -640,8 +639,8 @@ function renderZoneSummary(targetId, summary, unit) {
 
 // Type-aware perceived-exertion (RPE) control on the activity detail page.
 // A ride matched to a verified plan/standalone workout drives that workout's
-// rating (feeding the FTP estimate); an unmatched ride stores a subjective
-// rating on the activity itself and does not affect FTP.
+// rating; an unmatched ride stores a subjective rating on the activity itself.
+// Either feeds the weekly FTP check when the server says it will.
 function renderActivityRpe(activityId, detail) {
     const section = document.getElementById("rpeSection");
     if (!section) return;
@@ -659,10 +658,13 @@ function renderActivityRpe(activityId, detail) {
             ? "/api/plan/workout/" + linked.id + "/rpe"
             : "/api/standalone-workout/" + linked.id + "/rpe";
         hint.textContent = "Matched to your planned “" + linked.name +
-            "” — this rating tunes your FTP estimate (10 = too hard).";
+            "” (10 = too hard).";
     } else {
         endpoint = "/api/activity/" + activityId + "/rpe";
         hint.textContent = "Subjective effort rating for this ride.";
+    }
+    if (detail.rating_feeds_ftp) {
+        hint.textContent += " A rating feeds wattracker's suggestion at your next weekly FTP check.";
     }
     let current = matched ? (linked.rpe || null) : (detail.rpe || null);
 

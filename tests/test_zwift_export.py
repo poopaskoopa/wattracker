@@ -12,6 +12,9 @@ from wattracker import db, exporter, paths  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 from wattracker.timeutil import utc_today  # noqa: E402
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 
 def _zwift_root() -> str:
     return os.environ["WATTRACKER_ZWIFT_WORKOUTS_ROOT"]

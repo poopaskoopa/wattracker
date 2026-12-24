@@ -129,15 +129,15 @@ def test_stale_backlog_estimate_is_never_written_to_ftp_history(tmp_path, monkey
     )
 
 
-def test_evaluate_ftp_refuses_an_implausible_estimate(tmp_path, monkeypatch):
-    """FAILS without the fix: returned True and appended the failed estimate."""
+def test_an_implausible_estimate_is_never_recorded(tmp_path, monkeypatch):
+    """The passive estimate is never written at all now (#540 revision 7),
+    implausible or not; before #60 a failed one was appended to history."""
     uid = _user()
     act = tmp_path / "Activities"
     act.mkdir()
     _stale_backlog(act, monkeypatch, 20)
     importer.scan_activities(uid, str(act))
 
-    assert importer.evaluate_ftp(uid) is False
     assert db.latest_ftp(uid) is None
 
 
@@ -149,7 +149,7 @@ def test_current_ftp_never_returns_an_implausible_estimate(tmp_path, monkeypatch
     _stale_backlog(act, monkeypatch, 20)
     importer.scan_activities(uid, str(act))
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved), f"current_ftp returned {resolved} W"
     assert resolved == importer.DEFAULT_FTP
 
@@ -163,7 +163,7 @@ def test_legacy_implausible_history_row_is_not_used_as_a_basis():
     uid = _user()
     db.add_ftp_entry(uid, utc_now().date().isoformat(), 0.64, "estimated")
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved), f"current_ftp returned {resolved} W"
 
 
@@ -233,7 +233,7 @@ def test_manual_override_below_the_floor_is_still_honoured():
     """
     uid = _user()
     db.save_user_settings(uid, {"ftp": 40.0})
-    assert importer.current_ftp(uid) == 40.0
+    assert importer.scoring_ftp(uid) == 40.0
 
 
 # ------------------------------------------------- provenance: asserted vs. estimated
@@ -468,9 +468,14 @@ def test_asserted_sub_floor_ftp_survives_a_database_round_trip(tmp_path, monkeyp
 
     Both halves are checked here: what the database says, and what a scorer that
     reads it computes.
+
+    Since #540 revision 7 the durable record is written when the rider sets
+    the FTP - every route that writes the override also writes this manual
+    row - and no background pass writes ``ftp_history`` at all.
     """
     uid = _user()
     db.save_user_settings(uid, {"ftp": 40.0})
+    db.add_ftp_entry(uid, "2026-06-30", 40.0, "manual")
     act = tmp_path / "Activities"
     act.mkdir()
     (act / "ride.fit").write_bytes(b"fit")
@@ -511,7 +516,7 @@ def test_manual_history_row_is_asserted_after_a_round_trip():
     assert training_stress_score(3600, 200.0, 40.0, path=path) == pytest.approx(2500.0)
     # Only that value, and only because the rider stated it.
     assert is_plausible_ftp(41.0) is False
-    assert importer.current_ftp(uid) == pytest.approx(40.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(40.0)
 
 
 def test_rescore_uses_the_supplied_database_for_sub_floor_provenance(tmp_path):
@@ -553,12 +558,12 @@ def test_an_unknown_history_source_is_not_a_rider_assertion():
     assert is_asserted_source("MANUAL ") is True
     assert is_asserted_source(None) is False
     assert is_plausible_ftp(3.7) is False
-    assert importer.current_ftp(uid) == importer.DEFAULT_FTP
+    assert importer.scoring_ftp(uid) == importer.DEFAULT_FTP
 
     # ...and the same 3.7 W under the now-RECOGNISED source is still refused,
     # because an assertion is bounded by the range a human body can produce.
     db.add_ftp_entry(uid, "2026-06-02", 3.7, "ramp_test", replace_existing=True)
-    assert importer.current_ftp(uid) == importer.DEFAULT_FTP
+    assert importer.scoring_ftp(uid) == importer.DEFAULT_FTP
 
 
 # ------------------------------------------------------- bounds on an assertion
@@ -593,7 +598,7 @@ def test_an_out_of_range_override_is_not_used_as_a_basis():
     uid = _user()
     db.save_user_settings(uid, {"ftp": 0.64})
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved)
     assert resolved == importer.DEFAULT_FTP
 

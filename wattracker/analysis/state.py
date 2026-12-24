@@ -48,7 +48,8 @@ def zone_bounds_watts(zone: str, ftp: float) -> Tuple[float, float]:
 class TrainingState:
     """Snapshot of the athlete's current training state."""
 
-    ftp: float = 0.0
+    # The training FTP; None when the rider has none yet.
+    ftp: Optional[float] = 0.0
     cp: Optional[float] = None
     wprime: Optional[float] = None
     ctl: float = 0.0
@@ -64,7 +65,7 @@ class TrainingState:
 
     def to_dict(self) -> Dict:
         return {
-            "ftp": round(self.ftp, 1),
+            "ftp": round(self.ftp, 1) if self.ftp is not None else None,
             "cp": round(self.cp, 1) if self.cp is not None else None,
             "wprime": round(self.wprime, 1) if self.wprime is not None else None,
             "ctl": round(self.ctl, 2),

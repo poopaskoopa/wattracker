@@ -11,7 +11,7 @@ the same data directory. An existing browser login does not transfer.
 
 1. Sign in or register a local account.
 2. Select your Zwift Activities folder or upload FIT files.
-3. Choose an estimated or manual FTP.
+3. Enter your FTP, or choose to take a ramp test as your first ride.
 
 ## Desktop builds
 

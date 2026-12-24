@@ -220,7 +220,8 @@ FTP_ASSERTION_MAX_WATTS = 700.0
 # ftp_history as source='estimated' makes an invented number indistinguishable
 # from an analysed one for every later reader - the same class of defect as
 # #44/#54/#60. Nothing writes it to ftp_history; it is resolved at read time by
-# current_ftp when there is genuinely nothing to resolve, which means it also
+# scoring_ftp (and run at by a no-FTP ramp test or Simulate) when there is
+# genuinely nothing to resolve, which means it also
 # disappears by itself the moment a real ride or a rider assertion exists.
 #
 # 200 W is the conventional mid-range adult cyclist FTP and is only ever a
@@ -234,11 +235,8 @@ DEFAULT_FTP = 200.0
 # and stores IF 2.7 / TSS 750 for a normal hour, and 325 existing rows sit in
 # the 50-100 W band for exactly that reason. Scoring each ride against the FTP
 # effective on its own date is the actual repair and lives in #54/#59; it is
-# deliberately not attempted here. evaluate_ftp likewise still persists a
-# heavily decayed estimate: as an answer to "what could this rider hold today"
-# it is correct and is what a returning rider's dashboard should show, so
-# refusing to record it would break the estimator's legitimate use to paper
-# over a scoring bug that has its own fix.
+# deliberately not attempted here. (The estimate is no longer persisted at
+# all: since #540 revision 7 it only pre-fills setup.)
 
 
 class AssertedFTP(float):

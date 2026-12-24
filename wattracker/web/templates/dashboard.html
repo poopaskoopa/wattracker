@@ -13,6 +13,9 @@
 {% set rating_next = '/' %}
 {% include "_pending_ratings.html" %}
 
+{% include "_ftp_check.html" %}
+{% include "_ftp_confirm.html" %}
+
 {# Hero row: the status banner (its ok/warn/danger level is the inset bar,
    the icon/headline colour and a faint level tint) beside the readiness
    ring. Readiness lives only here, not again in the tiles below. #}
@@ -50,6 +53,9 @@
         {% if banner.race_note %}
         <span class="status-detail muted">{{ banner.race_note }}</span>
         {% endif %}
+        {% if banner.ftp_note %}
+        <span class="status-detail muted">{{ banner.ftp_note }}</span>
+        {% endif %}
     </span>
 </section>
 
@@ -73,8 +79,27 @@
 </div>
 
 <section class="cards dash-tiles">
-    <div class="card dash-tile-ftp" title="Training FTP — your inactivity-adjusted FTP estimate; it drives workout targets and training zones.">
-        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span></div>
+    <div class="card dash-tile-ftp" title="Training FTP — the FTP you entered or measured with a ramp test; it drives workout targets and training zones.">
+        <span class="label">Training FTP</span>
+        {% if state.ftp is none %}
+        <span class="value dash-no-ftp" id="dashNoFtp">No FTP yet: <a href="/profile">take a ramp test or enter one</a></span>
+        {% else %}
+        <span class="value">{{ state.ftp }} W</span>
+        {% endif %}
+        {% set badge = ftp_check.badge if ftp_check else none %}
+        {% if badge %}
+        <span class="ftp-check-badge ftp-check-badge-{{ badge.direction if badge.direction not in ('up', 'down') or badge.suggestion_pending else 'unchanged' }}"
+              title="{% if badge.kind == 'reset' %}FTP set by you{% else %}Weekly FTP check{% endif %} on {{ badge.checked_date }}; next check around {{ badge.next_check }}.">
+            {#- "suggested" only while the suggestion is still pending: once
+                dismissed (or superseded) the tile says when it was checked. -#}
+            {%- if badge.kind == 'reset' -%}&#9679; set {{ badge.checked_label }}
+            {%- elif badge.direction == 'up' and badge.suggestion_pending -%}&#9650; +{{ badge.delta }} W suggested
+            {%- elif badge.direction == 'down' and badge.suggestion_pending -%}&#9660; {{ badge.delta }} W suggested
+            {%- elif badge.direction == 'unchanged' -%}&#9679; unchanged &middot; checked {{ badge.checked_label }}
+            {%- else -%}&#9679; checked {{ badge.checked_label }}{%- endif -%}
+        </span>
+        {% endif %}
+    </div>
     <div class="card" title="Critical Power — the power you could theoretically hold indefinitely; the asymptote of your power–duration curve.">
         <span class="label">CP</span><span class="value">{{ state.cp if state.cp is not none else '&mdash;'|safe }} W</span></div>
     <div class="card" title="W-prime — your finite anaerobic work capacity (in joules) available above Critical Power before exhaustion.">
