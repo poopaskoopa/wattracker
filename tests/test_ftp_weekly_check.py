@@ -1036,27 +1036,23 @@ def test_new_rides_and_the_sweep_never_restart_the_clock(user_id, monkeypatch):
     assert db.latest_ftp(user_id)["ftp_watts"] == CURRENT
 
 
-def test_profile_reset_restarts_the_clock_and_retires_the_suggestion(client):
+def test_profile_ftp_reset_is_refused_and_changes_nothing(client):
+    """Owner decision (#540 revision 8): no FTP reset. A posted reset (an old
+    form, a stale tab) is a 400 that leaves the override, the history, the
+    weekly clock and the pending suggestion exactly as they were."""
     db.add_ftp_entry(client.uid, "2026-11-01", 230.0, "manual")
     row = _check(client.uid, "up", 247.0)
+    history = db.ftp_history_list(client.uid)
     r = client.post("/profile/ftp", data={"action": "reset"}, follow_redirects=False)
-    assert r.status_code == 303
-    latest = db.latest_ftp_check(client.uid)
-    assert latest["kind"] == "reset" and latest["source"] == "reset"
-    assert latest["current_ftp"] == 230.0
-    assert db.pending_ftp_suggestion_by_id(client.uid, row["suggestion_id"]) is None
-    # The retired suggestion can no longer be accepted.
-    client.post("/ftp-suggestion", data={
-        "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
-    })
-    assert float(importer.scoring_ftp(client.uid)) == 230.0
-
-
-def test_profile_reset_refuses_to_leave_the_rider_without_an_ftp(client):
-    r = client.post("/profile/ftp", data={"action": "reset"})
-    assert r.status_code == 200
-    assert "no FTP history or estimate to fall back on" in r.text
+    assert r.status_code == 400
+    assert "FTP reset is no longer available" in r.text
     assert db.get_user_settings(client.uid)["ftp"] == CURRENT
+    assert db.ftp_history_list(client.uid) == history
+    assert db.latest_ftp_check(client.uid)["id"] == row["id"]
+    assert db.pending_ftp_suggestion_by_id(client.uid, row["suggestion_id"]) is not None
+    assert importer.training_ftp(client.uid) == CURRENT
+    page = client.get("/profile").text
+    assert 'value="reset"' not in page.split('id="hr-zone-title"')[0]
 
 
 def test_a_stale_suggestion_is_not_applied_from_the_wrong_base(client):
@@ -1681,11 +1677,10 @@ def test_the_prompt_stays_and_the_estimate_is_frozen_until_answered(
 
 
 def test_setting_ftp_elsewhere_answers_the_prompt_for_good(estimated_client):
-    """Typed on Profile, then reset back to history: still not asked again."""
+    """Typed on Profile, then the override cleared: still not asked again."""
     uid = estimated_client.uid
     estimated_client.post("/profile/ftp", data={"ftp": "250"})
-    estimated_client.post("/profile/ftp", data={"action": "reset"})
-    assert not importer.rider_owns_ftp(uid)
+    db.set_user_ftp_override(uid, None)
     assert ftp_check.confirm_prompt(uid) is None
 
 

@@ -525,7 +525,7 @@ def test_a_reset_manual_ftp_is_not_superseded_by_an_estimate(client, monkeypatch
     db.save_user_settings(uid, {"ftp": 150.0})
     db.add_ftp_entry(uid, _test_day().isoformat(), 150.0, "manual")
 
-    db.set_user_ftp_override(uid, None)             # the reset button
+    db.set_user_ftp_override(uid, None)             # the override cleared
     _sweep(monkeypatch, utc_now() + dt.timedelta(days=30))
 
     assert db.latest_ftp(uid)["source"] == "manual"

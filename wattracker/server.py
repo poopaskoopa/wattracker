@@ -2733,21 +2733,17 @@ def create_app() -> FastAPI:
     ):
         uid = _uid(request)
         if action == "reset":
-            if not importer.has_ftp_basis(uid, include_override=False):
-                # Every rider trains on an FTP of their own; clearing the only
-                # one would drop them onto the placeholder.
-                return _profile_response(
-                    request,
-                    "There is no FTP history or estimate to fall back on. "
-                    "Enter a new FTP, or take a ramp test.",
-                )
-            db.set_user_ftp_override(uid, None)
-            ftp_check.note_rider_set_ftp(uid, importer.training_ftp(uid), "reset")
-            try:
-                profile_store.refresh(uid)
-            except Exception:
-                _log.warning("profile refresh after FTP reset failed", exc_info=True)
-            return RedirectResponse("/profile?saved=ftp", status_code=303)
+            # Owner decision (#540 revision 8): there is no FTP reset. A rider
+            # changes FTP by entering one (here, Settings or setup), taking a
+            # ramp test or accepting wattracker's suggestion. Refused with no
+            # state change, so an old form or a stale tab cannot clear it.
+            response = _profile_response(
+                request,
+                "FTP reset is no longer available. Enter your FTP, or take a "
+                "ramp test.",
+            )
+            response.status_code = 400
+            return response
         parsed = parse_ftp_input(ftp, confirmed=_checked(confirm_low_ftp))
         if parsed.watts is None:
             return _profile_response(

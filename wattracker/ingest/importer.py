@@ -326,21 +326,16 @@ def scoring_ftp(
     return DEFAULT_FTP
 
 
-def _stored_ftp(
-    user_id: int, *, include_override: bool = True, path: Optional[str] = None,
-):
+def _stored_ftp(user_id: int, *, path: Optional[str] = None):
     """The rider's stored FTP (``training_ftp``), or None.
 
     The override, then the latest ``ftp_history`` row - each only when it is
     usable (an assertion inside the human range, an estimate above the
     plausibility floor).
     """
-    if include_override:
-        override = _asserted_override(
-            user_id, db.get_user_settings(user_id, path=path)
-        )
-        if override is not None:
-            return override
+    override = _asserted_override(user_id, db.get_user_settings(user_id, path=path))
+    if override is not None:
+        return override
     latest = db.latest_ftp(user_id, path=path)
     if latest and latest.get("ftp_watts", 0) > 0:
         stored = float(latest["ftp_watts"])
@@ -1285,19 +1280,13 @@ def rider_owns_ftp(user_id: int, path: Optional[str] = None) -> bool:
     return latest.get("source") == RAMP_TEST_SOURCE
 
 
-def has_ftp_basis(
-    user_id: int, *, include_override: bool = True, path: Optional[str] = None,
-) -> bool:
+def has_ftp_basis(user_id: int, *, path: Optional[str] = None) -> bool:
     """True once the rider has a training FTP (``training_ftp`` is not None).
 
     A rider enters one or takes a ramp test before their first ride; until
     then nothing may be trained or judged against an FTP.
-    ``include_override=False`` asks whether one would remain if the manual
-    override were cleared.
     """
-    return _stored_ftp(
-        user_id, include_override=include_override, path=path
-    ) is not None
+    return _stored_ftp(user_id, path=path) is not None
 
 
 def rating_feeds_weekly_check(
