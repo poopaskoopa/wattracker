@@ -286,6 +286,12 @@ class DesktopCloudSync:
         self._installation_locks_guard = threading.Lock()
         self._installation_locks: dict[int, threading.Lock] = {}
         self._replacing: set[int] = set()
+        # Credential writes that failed without showing which credential the
+        # keyring now holds: the endpoint to reopen, and the ids of the writers
+        # that must not be paired with it.  Memory only, and no secrets.
+        self._unsettled_swaps: dict[
+            int, tuple[Optional[str], frozenset[str]]
+        ] = {}
 
     @staticmethod
     def _user_id(user_id: int) -> int:
@@ -480,15 +486,22 @@ class DesktopCloudSync:
         self._replacing.add(user_id)
         with self._installation_lock(user_id):
             self._replacing.discard(user_id)
+            self._settle_failed_swap(user_id)
+            previous_sync_endpoint, attempted = self._unsettled_swaps.get(
+                user_id,
+            ) or (
+                db.get_cloud_sync_state(user_id, path=self.path)["sync_endpoint"],
+                frozenset(),
+            )
+            self._unsettled_swaps[user_id] = (
+                previous_sync_endpoint, attempted | {credentials.credential_id},
+            )
             # Every invitation names a new, empty server scope, so the ledger
             # describes a cloud the new writer will never talk to.  SQLite and
             # the keyring cannot commit together, so an absent sync endpoint
             # marks the swap as unfinished: publication then refuses with a
             # visible error, instead of trusting the old ledger and uploading
             # nothing, if this process dies part-way.
-            previous_sync_endpoint = db.get_cloud_sync_state(
-                user_id, path=self.path,
-            )["sync_endpoint"]
             db.save_cloud_sync_state(
                 user_id, {"sync_endpoint": None}, path=self.path,
             )
@@ -498,14 +511,9 @@ class DesktopCloudSync:
             try:
                 self.credential_store.save_writer(credentials, user_id=user_id)
             except Exception:
-                # A backend can store the value and then raise.  Reopen the old
-                # installation only when its credential is provably in place.
-                if self.credential_store.load_writer(user_id=user_id) != credentials:
-                    db.save_cloud_sync_state(
-                        user_id, {"sync_endpoint": previous_sync_endpoint},
-                        path=self.path,
-                    )
+                self._settle_failed_swap(user_id)
                 raise
+            self._unsettled_swaps.pop(user_id, None)
             # Keeps the revision high-water mark (a new scope starts at zero).
             # Applied RPE edit ids also stay: they guard local ratings.
             clear_snapshot_publication(self.path, user_id)
@@ -528,6 +536,30 @@ class DesktopCloudSync:
                 self._edit_schedules.pop(user_id, None)
             self._devices_cache.pop(user_id, None)
         return self.status(user_id)
+
+    def _settle_failed_swap(self, user_id: int) -> None:
+        """Reopen the old installation if a failed swap left its credential.
+
+        The caller holds the installation lock.  A backend can store a value
+        and then raise, delete the old value and then fail to add the new one,
+        or refuse to be read at all.  Only a readable credential that no failed
+        swap was storing is the old one.  While the keyring cannot be read the
+        endpoint stays absent and the next cycle asks again; a restart forgets
+        the question, and then the rider has to enroll again.
+        """
+        swap = self._unsettled_swaps.get(user_id)
+        if swap is None:
+            return
+        sync_endpoint, attempted = swap
+        try:
+            stored = self.credential_store.load_writer(user_id=user_id)
+            if stored is not None and stored.credential_id not in attempted:
+                db.save_cloud_sync_state(
+                    user_id, {"sync_endpoint": sync_endpoint}, path=self.path,
+                )
+        except Exception:
+            return
+        self._unsettled_swaps.pop(user_id, None)
 
     def _installation_lock(self, user_id: int) -> threading.Lock:
         with self._installation_locks_guard:
@@ -643,6 +675,7 @@ class DesktopCloudSync:
     def _sync_once_locked(self, user_id: int) -> list[SyncResult]:
         if not self._state_enabled(user_id):
             return []
+        self._settle_failed_swap(user_id)
         now = float(self.clock())
         schedule = self._edit_schedule(user_id)
         edit_acks: list[dict[str, str]] = []

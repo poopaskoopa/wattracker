@@ -292,6 +292,112 @@ def test_credential_store_failure_never_pairs_new_writer_with_old_ledger(tmp_pat
     assert cloud.object_ids(writer) == _local_ids(path, user_id)
 
 
+class LockingSecrets(MemorySecrets):
+    """A keyring that can refuse the writer record after the probe passed."""
+
+    mode = None
+
+    def get(self, account):
+        if self.mode in ("refuse", "store") and account.startswith("writer-credentials"):
+            raise CloudCredentialUnavailable("OS secure storage is unavailable")
+        return super().get(account)
+
+    def set(self, account, value):
+        if self.mode is None or not account.startswith("writer-credentials"):
+            return super().set(account, value)
+        if self.mode == "store":
+            super().set(account, value)
+        elif self.mode == "lose":
+            self.delete(account)
+        raise CloudCredentialUnavailable("OS secure storage is unavailable")
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_locked_keyring_does_not_disable_the_working_installation(tmp_path, attempts):
+    cloud, secrets = Cloud(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, secrets)
+    # No sync in between: a finished enrollment must not leave its writer listed
+    # as one that a failed swap was storing.
+    desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    desktop.set_enabled(user_id, True)
+    writer = desktop.credential_store.load_writer(user_id=user_id)
+
+    secrets.mode = "refuse"
+    for _attempt in range(attempts):
+        with pytest.raises(CloudCredentialUnavailable):
+            desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    # Nobody can tell yet which credential is stored, so nothing is sent.
+    assert desktop.sync_once(user_id) == []
+    assert db.get_cloud_sync_state(user_id, path=path)["sync_endpoint"] is None
+    assert cloud.pushed_by == []
+
+    secrets.mode = None
+    assert [r.ok for r in desktop.sync_once(user_id)] == [True]
+    assert set(cloud.pushed_by) == {writer.credential_id}
+    assert cloud.object_ids(writer) == _local_ids(path, user_id)
+    assert desktop.status(user_id).last_error is None
+
+
+@pytest.mark.parametrize("last_mode", ["store", "lose"])
+def test_locked_keyring_never_reopens_without_the_old_credential(tmp_path, last_mode):
+    cloud, secrets = Cloud(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, secrets)
+    _enroll_and_sync(desktop, cloud, user_id)
+    _add_ride(path, user_id, 9)
+    cloud.pushed_by.clear()
+
+    # The credential changes hands on the first attempt; the second attempt
+    # must not mistake what the first one left behind for the old writer.
+    for secrets.mode in (last_mode, "refuse"):
+        with pytest.raises(CloudCredentialUnavailable):
+            desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    secrets.mode = None
+
+    assert not any(r.ok for r in desktop.sync_once(user_id))
+    assert db.get_cloud_sync_state(user_id, path=path)["sync_endpoint"] is None
+    assert cloud.pushed_by == []
+    assert desktop.status(user_id).last_error
+
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    assert cloud.object_ids(writer) == _local_ids(path, user_id)
+
+
+def test_concurrent_state_updates_do_not_undo_each_other(tmp_path, monkeypatch):
+    path, user_id = _database(tmp_path)
+    db.save_cloud_sync_state(user_id, {"sync_endpoint": "https://old.example"}, path=path)
+    about_to_write, resume = threading.Event(), threading.Event()
+    connect = db.connect
+
+    def pausing_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        if threading.current_thread() is toggle:
+            def pause(statement):
+                if statement.startswith("INSERT INTO cloud_sync_state"):
+                    about_to_write.set()
+                    resume.wait(10)
+            conn.set_trace_callback(pause)
+        return conn
+
+    toggle = threading.Thread(target=db.save_cloud_sync_state, args=(
+        user_id, {"enabled": True}), kwargs={"path": path})
+    swap = threading.Thread(target=db.save_cloud_sync_state, args=(
+        user_id, {"sync_endpoint": "https://new.example"}), kwargs={"path": path})
+    monkeypatch.setattr(db, "connect", pausing_connect)
+    toggle.start()
+    assert about_to_write.wait(10)
+    swap.start()
+    # Without the write lock the swap lands here, between the read and write.
+    swap.join(timeout=0.5)
+    resume.set()
+    toggle.join(timeout=20)
+    swap.join(timeout=20)
+
+    state = db.get_cloud_sync_state(user_id, path=path)
+    assert (state["enabled"], state["sync_endpoint"]) == (True, "https://new.example")
+
+
 def test_crash_after_storing_the_credential_is_visible_and_recoverable(
     tmp_path, monkeypatch,
 ):
