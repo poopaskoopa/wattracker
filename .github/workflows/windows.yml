@@ -219,7 +219,9 @@ jobs:
 
   macos-preview:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: macos-latest
+    # Use the macOS 15 arm64 pool rather than macos-latest (macOS 26) so
+    # preview builds do not contend with iOS 26 / macos-latest capacity.
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       WATTRACKER_AUTO_SCAN: "0"

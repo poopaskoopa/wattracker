@@ -60,14 +60,19 @@ def test_every_self_hosted_job_excludes_fork_pull_requests():
         if not re.search(r"(?m)^  pull_request:", text):
             continue
         for name, body in _jobs(text):
-            cloud_macos_job = path.name == "cloud.yml" and name in {
+            cloud_gated_job = path.name == "cloud.yml" and name in {
+                "changes",
                 "tests",
                 "ios-tests",
             }
-            if not cloud_macos_job and not re.search(r"(?m)^\s*runs-on:.*self-hosted", body):
+            if not cloud_gated_job and not re.search(r"(?m)^\s*runs-on:.*self-hosted", body):
                 continue
             gates = re.findall(r"(?m)^    if: (.+)$", body)
-            assert FORK_GATE in gates or "${{ false }}" in " ".join(gates), (
+            expected_gates = {
+                FORK_GATE,
+                f"({FORK_GATE}) && needs.changes.outputs.ios == 'true'",
+            }
+            assert any(g in expected_gates for g in gates) or "${{ false }}" in " ".join(gates), (
                 f"{path.name}:{name} is reachable from a fork pull request. "
                 "Add the fork gate."
             )
@@ -76,18 +81,50 @@ def test_every_self_hosted_job_excludes_fork_pull_requests():
     # A refactor that renames the jobs or restructures the workflows must not
     # quietly reduce this to asserting nothing at all.
     assert sorted(checked) == [
+        "cloud.yml:changes",
         "cloud.yml:ios-tests",
         "cloud.yml:tests",
     ]
 
 
-def test_cloud_macos_jobs_use_hosted_runners_without_sleep_assertions():
-    jobs = dict(_jobs((WORKFLOW_DIR / "cloud.yml").read_text(encoding="utf-8")))
-    for name, runner in (("tests", "macos-latest"), ("ios-tests", "macos-26")):
-        job = jobs[name]
-        assert re.search(rf"(?m)^    runs-on: {runner}$", job)
-        assert "caffeinate" not in job
-        assert "pgrep -x Runner.Worker" not in job
+def test_cloud_runner_allocation_avoids_unnecessary_macos_load():
+    cloud_text = (WORKFLOW_DIR / "cloud.yml").read_text(encoding="utf-8")
+    assert re.search(
+        r"(?m)^concurrency:\n"
+        r"  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n"
+        r"  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$",
+        cloud_text,
+    )
+
+    jobs = dict(_jobs(cloud_text))
+    changes_job = jobs["changes"]
+    assert re.search(r"(?m)^    runs-on: ubuntu-latest$", changes_job)
+    assert "run_ios=true" in changes_job
+    assert "--no-renames" in changes_job
+    for pattern in (
+        "ios/*",
+        "wattracker/cloud/*",
+        "tests/vectors/*",
+        ".github/workflows/cloud.yml",
+        ".github/workflows/ios-release.yml",
+    ):
+        assert pattern in changes_job
+
+    tests_job = jobs["tests"]
+    assert re.search(r"(?m)^    runs-on: ubuntu-24\.04$", tests_job)
+    assert 'QTWEBENGINE_DISABLE_SANDBOX: "1"' in tests_job
+    assert "playwright install --with-deps chromium" in tests_job
+    assert "caffeinate" not in tests_job
+    assert "pgrep -x Runner.Worker" not in tests_job
+
+    ios_job = jobs["ios-tests"]
+    assert re.search(r"(?m)^    runs-on: macos-26$", ios_job)
+    assert re.search(r"(?m)^    needs: changes$", ios_job)
+    assert "caffeinate" not in ios_job
+    assert "pgrep -x Runner.Worker" not in ios_job
+
+    windows_jobs = dict(_jobs((WORKFLOW_DIR / "windows.yml").read_text(encoding="utf-8")))
+    assert re.search(r"(?m)^    runs-on: macos-15$", windows_jobs["macos-preview"])
 
 
 def test_windows_coverage_jobs_use_hosted_python_312_without_fork_gates():
@@ -108,7 +145,8 @@ def test_cloud_ios_tests_job_has_required_security_and_test_configuration():
     ios_job = jobs["ios-tests"]
 
     assert re.search(r"(?m)^  pull_request:$", text)
-    assert f"if: {FORK_GATE}" in ios_job
+    assert re.search(r"(?m)^    needs: changes$", ios_job)
+    assert f"if: ({FORK_GATE}) && needs.changes.outputs.ios == 'true'" in ios_job
     assert re.search(r"(?m)^    runs-on: macos-26$", ios_job)
     assert not re.search(r"(?m)^\s*continue-on-error:\s*true\s*$", ios_job)
     assert not re.search(r"\|\|\s*true\b", ios_job)
