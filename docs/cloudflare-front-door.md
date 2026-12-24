@@ -31,15 +31,55 @@ Run one command at a time, from the repository root, in one terminal window.
       reports success and leaves the cloud empty.
 - [ ] The domain is active in Cloudflare on the Free plan or higher.
 - [ ] Your `infra/azure/main.local.bicepparam` works today with
-      `scripts/deploy_cloud.py`, and the secrets it reads are exported
-      (see [DEPLOY.md](../infra/azure/DEPLOY.md)).
+      `scripts/deploy_cloud.py` (see [DEPLOY.md](../infra/azure/DEPLOY.md)).
+
+Then set up this terminal window. If you open a new one later, do this again.
 
 ```sh
 az login
 ```
 
+This prints the resource group to use in the next command:
+
+```sh
+az containerapp list --query "[?name=='wattracker-read'].resourceGroup" --output tsv
+```
+
 ```sh
 export RESOURCE_GROUP='TODO_RESOURCE_GROUP'
+```
+
+The parameter file reads two secrets from the environment. **Use the values the
+cloud already has.** A new server secret would lock out every desktop and phone.
+These commands copy the live values from Azure without printing them; your
+password manager should hold the same ones.
+
+```sh
+export WATTRACKER_CLOUD_SERVER_SECRET="$(az containerapp secret show --name wattracker-read --resource-group "$RESOURCE_GROUP" --secret-name cloud-server-secret --query value --output tsv)"
+```
+
+```sh
+export WATTRACKER_OPERATOR_TOKEN="$(az containerapp secret show --name wattracker-read --resource-group "$RESOURCE_GROUP" --secret-name operator-token --query value --output tsv)"
+```
+
+This must print `ready`:
+
+```sh
+test -n "$WATTRACKER_CLOUD_SERVER_SECRET" && test -n "$WATTRACKER_OPERATOR_TOKEN" && echo ready
+```
+
+Only if your parameter file sets `staticRepositoryUrl`, also export
+`WATTRACKER_STATIC_REPOSITORY_TOKEN`: the GitHub token you made for that site.
+
+The operator CLI reads the same operator token under another name, and needs the
+address of the read app. For now that is the Azure hostname; Part D changes it.
+
+```sh
+export WATTRACKER_CLOUD_OPERATOR_TOKEN="$WATTRACKER_OPERATOR_TOKEN"
+```
+
+```sh
+export WATTRACKER_CLOUD_READ_ENDPOINT="https://$(az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
 ```
 
 Record the installation you have now. You revoke it at the end of Part E.
@@ -151,8 +191,9 @@ must be able to reach the app, which Part F prevents
    dig +short TXT asuid.sync.wattracker.com
    ```
 
-4. In `infra/azure/main.local.bicepparam`, add these lines. Leave the
-   restriction off.
+4. In `infra/azure/main.local.bicepparam`, set these four parameters. If a line
+   is already there, change its value; add it only if it is missing, because a
+   parameter written twice is an error. Leave the restriction off.
 
    ```bicep
    param readCustomDomain = 'cloud.wattracker.com'
@@ -161,16 +202,31 @@ must be able to reach the app, which Part F prevents
    param restrictIngressToCloudflare = false
    ```
 
-   The first three go together. If one is missing, the deployment stops before
-   it changes anything. From now on keep them in the file: a deployment without
+   Write bare hostnames, without `https://`. The first three go together. If one
+   is missing or malformed, the deployment stops before it changes anything.
+   From now on keep them in the file: a deployment without
    them removes the names from the apps.
 
-5. Deploy from an up-to-date, clean `main`. `--always-deploy` is needed because
-   no new image is involved.
+5. Deploy from an up-to-date, clean `main`. The first deployment after this
+   change was merged usually carries a new cloud image as well, and the script
+   then updates both image lines in your parameter file by itself. That image
+   must be published first, so check that the newest run says `completed` and
+   `success`:
+
+   ```sh
+   /opt/homebrew/bin/gh run list --workflow cloud-publish.yml --branch main --limit 1
+   ```
+
+   `--always-deploy` makes the script deploy the new settings even when the
+   image is already current, as it is in Part F.
 
    ```sh
    .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP" --always-deploy
    ```
+
+   If it says the deployment **succeeded** but the version could not be
+   confirmed, do not undo anything. Run the check it prints. The app may still
+   have been starting.
 
 6. Confirm both names show `SniEnabled`.
 
@@ -203,8 +259,12 @@ also hits any other site on the domain.
    Rule**). Match with this expression:
 
    ```text
-   http.host in {"cloud.wattracker.com" "sync.wattracker.com"}
+   (lower(http.host) contains "cloud.wattracker.com" or lower(http.host) contains "sync.wattracker.com")
    ```
+
+   The rules use `lower(...)` and `contains` because comparisons are
+   case-sensitive and Cloudflare documents `http.host` as the header the client
+   sent. An odd spelling, or a port added to the name, must not slip past.
 
    Then set:
    - **SSL: Strict**. Cloudflare checks Azure's certificate, and a missing
@@ -213,9 +273,10 @@ also hits any other site on the domain.
      with error 1010, and installed desktop apps still send that one.
    - **I'm Under Attack: Off**, if it is offered.
 
-3. **Cache rule** (**Caching > Cache Rules**), same expression, **Cache
-   eligibility: Bypass cache**. JSON is not cached by default and the API sends
-   `no-store`; this rule keeps rider data out of the edge even if either changes.
+3. **Cache rule** (**Caching > Cache Rules**), **Cache eligibility: Bypass
+   cache**, with the same expression as step 2. JSON is not cached by default
+   and the API sends `no-store`; this rule keeps rider data out of the edge even
+   if either changes.
 
 4. **Custom rule** (**Security > Security rules > Custom rules**), action
    **Block**. It refuses plain HTTP and every path the API does not serve, so
@@ -223,8 +284,8 @@ also hits any other site on the domain.
    expression** and paste:
 
    ```text
-   (http.host in {"cloud.wattracker.com" "sync.wattracker.com"} and not ssl)
-   or (http.host eq "cloud.wattracker.com" and not (
+   ((lower(http.host) contains "cloud.wattracker.com" or lower(http.host) contains "sync.wattracker.com") and not ssl)
+   or (lower(http.host) contains "cloud.wattracker.com" and not (
      starts_with(http.request.uri.path, "/api/v1/account/wipe")
      or starts_with(http.request.uri.path, "/api/v1/admin/")
      or starts_with(http.request.uri.path, "/api/v1/context")
@@ -232,7 +293,7 @@ also hits any other site on the domain.
      or starts_with(http.request.uri.path, "/api/v1/edits")
      or starts_with(http.request.uri.path, "/api/v1/enrollment/")
    ))
-   or (http.host eq "sync.wattracker.com" and not (
+   or (lower(http.host) contains "sync.wattracker.com" and not (
      starts_with(http.request.uri.path, "/api/v1/admin/version")
      or starts_with(http.request.uri.path, "/api/v1/sync/")
    ))
@@ -292,10 +353,26 @@ also hits any other site on the domain.
    curl -sSi https://sync.wattracker.com/api/v1/sync/status
    ```
 
-5. Unknown paths are blocked. Expect `403`.
+5. Unknown paths are blocked, however the name is spelled. Expect `403` from
+   both.
 
    ```sh
    curl -sS -o /dev/null -w '%{http_code}\n' https://cloud.wattracker.com/
+   ```
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' -H 'Host: CLOUD.wattracker.com' https://cloud.wattracker.com/
+   ```
+
+   Plain HTTP is refused on both names. Expect `403`, or `301` if your domain
+   has **Always Use HTTPS** on.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' http://cloud.wattracker.com/api/v1/context
+   ```
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' http://sync.wattracker.com/api/v1/sync/status
    ```
 
 6. The operator CLI works on both. Each prints the running commit.
@@ -348,9 +425,9 @@ there.
    /opt/homebrew/bin/gh secret set WATTRACKER_ANDROID_CLOUD_AUTHORITY --env android-code-signing
    ```
 
-3. Install the new build on every phone. **Settings** should show
-   `cloud.wattracker.com`. The pairing survives the update, so the phone should
-   still load data.
+3. Install the new build on every phone. On an iPhone, **Settings** should show
+   **Paired with** `cloud.wattracker.com`; Android does not show the host. The
+   pairing survives the update, so the phone should still load data.
 
 4. **Each desktop.** It stored the Azure hostnames when it enrolled, and today
    the only way to change them is to enroll again. Print an invitation:
@@ -365,8 +442,28 @@ there.
    objects** to reach 0. This first upload sends everything again.
 
 5. **Pair every phone again.** Enrolling creates a new, separate cloud space,
-   and phones paired before it stay on the old one. Generate a code on the
-   desktop and pair as usual, then check that a recent ride appears.
+   and phones paired before it stay on the old one. A phone that is still paired
+   does not offer to pair, so remove the old pairing on it first. Do this before
+   step 6, while the cloud still recognises the phone.
+
+   On an iPhone or iPad:
+   1. Open **Settings** and set **Read data from** to **Cloud**. With **This
+      desktop** selected, the next button removes that pairing instead.
+   2. Tap **Remove this device**, then **Remove**. The pairing screen opens.
+   3. On the desktop, select **Generate pairing code**.
+   4. On the phone, keep **Data source** on **Cloud**, scan the QR code or type
+      the code, and tap **Pair**.
+
+   On Android:
+   1. Open **Settings** and select the **Cloud** tab under **Backend Source**.
+   2. Tap **Remove this device**. It acts at once, without asking. The panel
+      changes to **Pair Cloud Device**. A note that the server could not confirm
+      is fine here.
+   3. On the desktop, select **Generate pairing code**.
+   4. On the phone, type the code and tap **Pair Device**.
+
+   Then check that a recent ride appears. If you read from the desktop directly
+   before, switch that setting back.
 
 6. Revoke the old installation. Compare with the list you saved at the start,
    and revoke only a handle that was already on it.
@@ -472,10 +569,27 @@ the same minutes. If the 20 requests appear there, assume they count toward the
   Azure hostname. The custom names keep working.
 - **A Cloudflare rule.** Turn that rule off in the dashboard. It takes effect in
   seconds. If the custom rule blocks something real, turning it off is safe.
-- **Cloudflare itself is down.** Undo Part F so the Azure hostname answers. The
-  operator CLI can use it at once. Desktops need a new enrollment against it and
-  phones need a build with the old host, so for a short outage waiting is better:
-  the desktop is the source of truth and catches up by itself.
+- **Cloudflare itself is down.** For a short outage, wait: the desktop is the
+  source of truth and catches up by itself. Undoing Part F opens the Azure
+  hostname again, but only the operator CLI can use it at once. Desktops need a
+  new enrollment against it, and phones need a build with the old host.
+
+  If you do undo it, point this terminal at the Azure hostname **first**. The
+  deployment script and the operator CLI both use this address, and
+  `cloud.wattracker.com` is down:
+
+  ```sh
+  export WATTRACKER_CLOUD_READ_ENDPOINT="https://$(az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
+  ```
+
+  Then set `restrictIngressToCloudflare = false`, deploy with the same command
+  as Part F, and check:
+
+  ```sh
+  .venv/bin/python -m wattracker.cloud.admin version
+  ```
+
+  When Cloudflare is back, repeat Part D step 8 and Part F.
 - **Everything.** Undo Part F first, move the clients back, and only then remove
   the three custom-domain lines and the DNS records. Never remove them while
   phones still use the names.

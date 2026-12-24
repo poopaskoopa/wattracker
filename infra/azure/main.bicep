@@ -96,9 +96,11 @@ var customDomainsEnabled = empty(readCustomDomain) && empty(syncCustomDomain) &&
   ? false
   : empty(readCustomDomain) || empty(syncCustomDomain) || empty(customDomainCertificateName)
       ? fail('readCustomDomain, syncCustomDomain and customDomainCertificateName must be set together')
-      : toLower(readCustomDomain) == toLower(syncCustomDomain)
-          ? fail('readCustomDomain and syncCustomDomain must be different hostnames')
-          : true
+      : length(filter(['/', ':', ' '], mark => contains('${readCustomDomain}${syncCustomDomain}', mark))) > 0
+          ? fail('readCustomDomain and syncCustomDomain must be bare hostnames, without a scheme, port, path or spaces')
+          : toLower(readCustomDomain) == toLower(syncCustomDomain)
+              ? fail('readCustomDomain and syncCustomDomain must be different hostnames')
+              : true
 var customDomainCertificateId = '${appEnv.id}/certificates/${customDomainCertificateName}'
 // Checked in with its source and date; scripts/check_cloudflare_ips.py compares
 // it with what Cloudflare publishes today.

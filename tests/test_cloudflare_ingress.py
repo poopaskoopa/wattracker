@@ -63,6 +63,10 @@ def test_half_configured_combinations_stop_the_deployment():
         "empty(customDomainCertificateName) ? fail(" in domains
     )
     assert ": toLower(readCustomDomain) == toLower(syncCustomDomain) ? fail(" in domains
+    assert (
+        ": length(filter(['/', ':', ' '], mark => "
+        "contains('${readCustomDomain}${syncCustomDomain}', mark))) > 0 ? fail(" in domains
+    )
     rules = _var("ingressAllowRules")
     assert ": !customDomainsEnabled ? fail(" in rules
     # An empty rule list means "allow everyone" to Container Apps.
@@ -172,26 +176,42 @@ def test_drift_check_runs_on_a_schedule_without_credentials():
 # --- the runbook -----------------------------------------------------------
 
 
-def _waf_expression():
-    return next(
-        block for block in re.findall(r"```text\n(.*?)```", RUNBOOK, re.DOTALL)
-        if "not ssl" in block
-    )
+READ_HOST, SYNC_HOST = "cloud.wattracker.com", "sync.wattracker.com"
 
 
-def _allowed_prefixes(host):
-    """The paths the runbook's custom rule lets through for one hostname."""
-    clause = re.search(
-        rf'http\.host eq "{re.escape(host)}" and not \((.*?)\n\s*\)\)', _waf_expression(), re.DOTALL
-    ).group(1)
-    prefixes = re.findall(r'starts_with\(http\.request\.uri\.path, "([^"]+)"\)', clause)
-    assert len(prefixes) == clause.count("starts_with")
-    return prefixes
+def _rule(name):
+    """One numbered rule of Part C, by its bold name."""
+    part = RUNBOOK.split("\n## Part C.", 1)[1].split("\n## Part D.", 1)[0]
+    rules = [rule for rule in re.split(r"\n(?=\d\. \*\*)", part) if f". **{name}" in rule[:80]]
+    assert len(rules) == 1, name
+    return rules[0]
 
 
-@pytest.mark.parametrize("plane, host", [
-    ("read", "cloud.wattracker.com"), ("sync", "sync.wattracker.com"),
-])
+def _prose(name):
+    return " ".join(_rule(name).split())
+
+
+def _expression(name):
+    blocks = re.findall(r"```text\n(.*?)```", _rule(name), re.DOTALL)
+    assert len(blocks) == 1, name
+    return blocks[0]
+
+
+def _matches(expression, host, path="/", tls=True):
+    """Evaluate the small part of Cloudflare's rules language the runbook uses.
+
+    `and`, `or`, `not` and parentheses mean the same in Python, and bind the same.
+    """
+    code = re.sub(r'lower\(http\.host\) contains "([^"]+)"', r'("\1" in HOST)', expression)
+    code = re.sub(r'starts_with\(http\.request\.uri\.path, "([^"]+)"\)', r'PATH.startswith("\1")', code)
+    code = re.sub(r"\bssl\b", "TLS", code)
+    left = re.sub(r'"[^"]*"|PATH\.startswith|HOST|TLS|\b(?:in|and|or|not)\b|[()\s]', "", code)
+    assert left == "", f"not understood: {left}"
+    names = {"__builtins__": {}, "HOST": host.lower(), "PATH": path, "TLS": tls}
+    return eval("(" + code + ")", names)
+
+
+@pytest.mark.parametrize("plane, host", [("read", READ_HOST), ("sync", SYNC_HOST)])
 def test_the_custom_rule_forwards_every_real_route_and_nothing_else(plane, host):
     from wattracker.cloud.api import CloudConfig, create_cloud_app
 
@@ -202,21 +222,112 @@ def test_the_custom_rule_forwards_every_real_route_and_nothing_else(plane, host)
         require_gateway_proof=False,
         allow_account_wipe=True,
     ))
-    paths = {route.path for route in app.routes}
+    paths = sorted({route.path for route in app.routes})
     assert len(paths) >= 3
-    prefixes = _allowed_prefixes(host)
-    assert [p for p in sorted(paths) if not p.startswith(tuple(prefixes))] == []
-    # And no prefix is left over from a route that no longer exists.
+    blocked = _expression("Custom rule")
+    assert [path for path in paths if _matches(blocked, host, path)] == []
+    for spelling in (host, host.upper(), host + ":443", host + "."):
+        for junk in (
+            "/", "/.env", "/wp-login.php", "/docs", "/openapi.json", "/api/v1/", "/api/v2/context",
+        ):
+            assert _matches(blocked, spelling, junk), (spelling, junk)
+    # No allowed prefix is left over from a route that no longer exists.
+    clause = re.split(r"\n\s*\)\)", blocked.split(f'contains "{host}" and not (', 1)[1], maxsplit=1)[0]
+    prefixes = re.findall(r'"(/[^"]+)"', clause)
+    assert prefixes
     assert [p for p in prefixes if not any(path.startswith(p) for path in paths)] == []
-    for junk in ("/", "/.env", "/wp-login.php", "/docs", "/openapi.json", "/api/v1/", "/api/v2/context"):
-        assert not junk.startswith(tuple(prefixes)), junk
+
+
+@pytest.mark.parametrize("host, path", [
+    (READ_HOST, "/api/v1/context"), (SYNC_HOST, "/api/v1/sync/status"),
+])
+def test_the_custom_rule_refuses_plain_http_on_both_names(host, path):
+    blocked = _expression("Custom rule")
+    assert not _matches(blocked, host, path, tls=True)
+    for spelling in (host, host.upper()):
+        assert _matches(blocked, spelling, path, tls=False)
+
+
+def test_the_rules_leave_other_sites_on_the_domain_alone():
+    for name in ("Configuration rule", "Custom rule"):
+        for host in ("wattracker.com", "www.wattracker.com"):
+            assert not _matches(_expression(name), host, "/", tls=False)
+
+
+def test_the_custom_rule_blocks():
+    assert "action **Block**." in _prose("Custom rule")
+
+
+def test_answers_are_never_cached_at_the_edge_for_either_name():
+    text = _prose("Cache rule")
+    assert "**Cache eligibility: Bypass cache**, with the same expression as step 2." in text
+    assert _rule("Configuration rule").startswith("2. ")
+    for host in (READ_HOST, SYNC_HOST, READ_HOST.upper(), SYNC_HOST.upper()):
+        assert _matches(_expression("Configuration rule"), host)
+
+
+def test_the_configuration_rule_is_strict_and_lets_python_clients_in():
+    text = _prose("Configuration rule")
+    assert "- **SSL: Strict**." in text
+    assert "- **Browser Integrity Check: Off**." in text
 
 
 def test_the_rules_fit_the_free_plan():
-    assert "matches(" not in _waf_expression() and " ~ " not in _waf_expression()
+    # `matches` (regex) needs a paid plan, and one rule of each kind is used.
+    assert "matches" not in _expression("Custom rule")
     # The rate rule may use the path only: no hostname on the Free plan.
-    assert "```text\n   starts_with(http.request.uri.path, \"/api/v1/\")\n   ```" in RUNBOOK
-    assert "per **10 seconds**" in RUNBOOK
+    assert _expression("Rate limiting rule").strip() == (
+        'starts_with(http.request.uri.path, "/api/v1/")'
+    )
+    text = _prose("Rate limiting rule")
+    assert "- When rate exceeds: **300 requests** per **10 seconds**" in text
+    assert "- Action: **Block**, for **10 seconds**" in text
+
+
+def test_every_variable_is_set_before_the_commands_that_need_it():
+    def first(text):
+        return RUNBOOK.index(text)
+
+    secrets = ("WATTRACKER_CLOUD_SERVER_SECRET", "WATTRACKER_OPERATOR_TOKEN")
+    # Every environment variable the template's skeleton insists on.
+    assert set(re.findall(r"readEnvironmentVariable\('(\w+)'\)", PARAMS)) == set(secrets)
+    for name in secrets:
+        assert first(f"export {name}=") < first("scripts/deploy_cloud.py infra/azure")
+    for name in ("RESOURCE_GROUP", "WATTRACKER_CLOUD_OPERATOR_TOKEN", "WATTRACKER_CLOUD_READ_ENDPOINT"):
+        assert first(f"export {name}=") < first("python -m wattracker.cloud.admin"), name
+
+
+def test_undoing_the_lock_while_cloudflare_is_down_uses_the_azure_host_first():
+    undo = RUNBOOK.split("**Cloudflare itself is down.**", 1)[1].split("\n- **", 1)[0]
+    order = [undo.index(text) for text in (
+        'export WATTRACKER_CLOUD_READ_ENDPOINT="https://$(az containerapp show --name wattracker-read',
+        "`restrictIngressToCloudflare = false`, deploy",
+        "-m wattracker.cloud.admin version",
+    )]
+    assert order == sorted(order)
+
+
+def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():
+    step = RUNBOOK.split("5. **Pair every phone again.**", 1)[1].split("\n6. ", 1)[0]
+    iphone, android = step.split("On an iPhone or iPad:", 1)[1].split("On Android:", 1)
+    ios = "".join(
+        (ROOT / "ios/WatTracker/WatTracker" / name).read_text()
+        for name in ("Screens/SettingsScreen.swift", "Screens/PairingScreen.swift", "Shell/SessionGate.swift")
+    )
+    strings = (ROOT / "android/app/src/main/res/values/strings.xml").read_text()
+    for labels, text, source, quote in (
+        (("Remove this device", "Remove", "Pair"), iphone, ios, 'Button("{}"'),
+        (("Read data from", "Data source"), iphone, ios, 'Picker("{}"'),
+        (("Cloud", "This desktop"), iphone, ios, 'return "{}"'),
+        (("Cloud", "Backend Source", "Remove this device", "Pair Cloud Device", "Pair Device"),
+         android, strings, ">{}</string>"),
+    ):
+        flat = " ".join(text.split())
+        for label in labels:
+            assert f"**{label}**" in flat, label
+            assert quote.format(label) in source, label
+    for text in (iphone, android):
+        assert text.index("**Remove this device**") < text.index("**Generate pairing code**")
 
 
 def test_the_lock_is_turned_on_after_every_client_has_moved():
@@ -267,7 +378,7 @@ LOCKED = (
 @pytest.mark.parametrize("text", [
     "", "param restrictIngressToCloudflare = false\n",
     "// param restrictIngressToCloudflare = true\n",
-    "param readCustomDomain = readEnvironmentVariable('X')\n",
+    "param readCustomDomain = 'cloud.example.com'\nparam syncCustomDomain = 'sync.example.com'\n",
 ])
 def test_deploy_keeps_the_operators_endpoint_when_ingress_is_open(text, tmp_path):
     assert _load("deploy_cloud")._restricted_read_endpoint(_params(tmp_path, text)) is None
@@ -294,8 +405,6 @@ def test_deploy_checks_the_version_through_the_custom_domain_when_locked(tmp_pat
 @pytest.mark.parametrize("text", [
     "param restrictIngressToCloudflare = true\n",
     "param restrictIngressToCloudflare = true\nparam readCustomDomain = ''\n",
-    "param restrictIngressToCloudflare = true\nparam readCustomDomain = 'https://a.example.com'\n",
-    "param restrictIngressToCloudflare = true\nparam readCustomDomain = readEnvironmentVariable('X')\n",
     "param restrictIngressToCloudflare = bool(readEnvironmentVariable('X'))\n" + LOCKED.splitlines()[0],
     LOCKED + "param restrictIngressToCloudflare = false\n",
 ])
@@ -304,6 +413,28 @@ def test_deploy_stops_before_azure_when_it_cannot_tell_the_endpoint(text, tmp_pa
     monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: pytest.fail("ran az"))
     with pytest.raises(module.DeployError):
         module._run_azure_deployment(_params(tmp_path, text), "rg", "name")
+
+
+@pytest.mark.parametrize("locked", ["true", "false"])
+@pytest.mark.parametrize("name, other", [
+    ("readCustomDomain", "syncCustomDomain"), ("syncCustomDomain", "readCustomDomain"),
+])
+@pytest.mark.parametrize("value", [
+    "'https://a.example.com'", "'a.example.com/'", "'a.example.com:443'", "'a.example.com '",
+    "' a.example.com'", "'a example.com'", "'*.example.com'", "'example'", "'a..example.com'",
+    "readEnvironmentVariable('X')",
+])
+def test_deploy_refuses_a_malformed_domain_before_azure(
+    locked, name, other, value, tmp_path, monkeypatch
+):
+    module = _load("deploy_cloud")
+    monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: pytest.fail("ran az"))
+    path = _params(tmp_path, (
+        f"param {name} = {value}\nparam {other} = 'ok.example.com'\n"
+        f"param restrictIngressToCloudflare = {locked}\n"
+    ))
+    with pytest.raises(module.DeployError, match=name):
+        module._run_azure_deployment(path, "rg", "name")
 
 
 class _FakeResponse:
