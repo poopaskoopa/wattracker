@@ -278,8 +278,9 @@
         <div class="rpe-section" id="wmRpe" hidden>
             <h4>Perceived exertion</h4>
             <p class="hint">How hard did this session feel? 1 = easiest,
-                10 = hardest and means the workout was too hard. A rating of
-                10 informs future estimated FTP calculations.</p>
+                10 = hardest and means the workout was too hard. Ratings can feed
+                the weekly FTP check, which may suggest a change; your FTP
+                changes only when you accept one.</p>
             <div class="rpe-buttons" id="wmRpeButtons" role="group"
                  aria-label="Perceived exertion 1 to 10"></div>
             <p class="hint" id="wmRpeStatus"></p>
@@ -365,7 +366,7 @@
             });
             status.textContent = current
                 ? (current === 10
-                    ? "Graded 10/10 — too hard. This will inform future estimated FTP calculations."
+                    ? "Graded 10/10 — too hard. It can feed the weekly FTP check."
                     : "Graded " + current + "/10.")
                 : "Not graded yet.";
         }

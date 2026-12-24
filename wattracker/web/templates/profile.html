@@ -212,7 +212,7 @@
             Yes, my FTP really is that low &mdash; save it as entered.
         </label>
         {% endif %}
-        <button type="submit" name="action" value="save">Save FTP</button>
+        <button type="submit">Save FTP</button>
     </form>
 </section>
 
@@ -238,8 +238,8 @@
     <form class="hrmax-form" method="post" action="/profile/hr-max">
         <label for="hr-max">Manual HRmax override (80–230 bpm)</label>
         <input id="hr-max" name="hr_max" type="number" min="80" max="230" step="1" value="{{ manual_hr_max or '' }}" inputmode="numeric">
-        <button type="submit" name="action" value="save">Save HRmax</button>
-        {% if manual_hr_max %}<button class="button-secondary" type="submit" name="action" value="reset">Use FIT estimate</button>{% endif %}
+        <button type="submit" name="hr_action" value="save">Save HRmax</button>
+        {% if manual_hr_max %}<button class="button-secondary" type="submit" name="hr_action" value="reset">Use FIT estimate</button>{% endif %}
     </form>
 </section>
 {% if power_profile.available %}

@@ -250,7 +250,7 @@ def test_hint_uses_the_window_at_the_next_check(client):
 
     uid = client.uid
     db.set_user_ftp_override(uid, 250.0)
-    ftp_check.note_rider_set_ftp(uid, 250.0, "manual")      # checked today
+    db.record_ftp_clock_reset(uid, 250.0, "manual")         # checked today
     aid = _ride(uid, WINDOW_DAYS - 2, 240, tag="edge")
     assert len(ftp_check.rides_for_estimate(uid)) == 1      # in it today...
     nxt = ftp_check.next_check_at(uid)

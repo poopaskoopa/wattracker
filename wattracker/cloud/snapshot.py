@@ -290,7 +290,8 @@ def _training_ftp(
     """``importer.training_ftp`` on a read-only connection: (watts, source).
 
     The manual setting when it is an assertion in the human range, else the
-    newest ``ftp_history`` row when it is an FTP (``importer.history_ftp``:
+    newest ``ftp_history`` row, whatever the history cutoff, when it is an
+    FTP (``importer.history_ftp``:
     a legacy estimate below the plausibility floor is not). Nothing else: a
     stale ``rider_profile.ftp`` or a live estimate is not the rider's FTP.
     """
@@ -301,12 +302,13 @@ def _training_ftp(
         return float(override), "Manual Training FTP setting"
     if "ftp_history" not in _tables(conn):
         return None, None
-    cutoff = settings.get("history_start_date")
+    # No history_start_date filter: the cutoff is a window over rides and
+    # never hides the rider's current FTP (``db.latest_ftp``).
     try:
         row = conn.execute(
             "SELECT date, ftp_watts, source FROM ftp_history WHERE user_id = ? "
-            + ("AND date >= ? " if cutoff else "") + "ORDER BY date DESC LIMIT 1",
-            (user_id, cutoff) if cutoff else (user_id,),
+            "ORDER BY date DESC LIMIT 1",
+            (user_id,),
         ).fetchone()
     except sqlite3.Error:
         return None, None

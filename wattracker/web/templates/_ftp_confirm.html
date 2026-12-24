@@ -8,6 +8,9 @@ change it or accept wattracker's suggestion.</p>
 {% elif request.query_params.get('ftp_confirm') == 'invalid' %}
 <p class="alert" role="status">That FTP could not be saved. Enter it on the
 Profile page instead.</p>
+{% elif request.query_params.get('ftp_confirm') == 'stale' %}
+<p class="alert" role="status">Your FTP changed while you were confirming it,
+so nothing was saved. Your Training FTP is the one shown below.</p>
 {% endif %}
 {% if ftp_confirm and ftp_confirm.ftp is none %}
 <section class="status-banner status-warn ftp-confirm-prompt" role="status"

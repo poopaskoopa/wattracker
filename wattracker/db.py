@@ -542,8 +542,52 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         # and is asked once to confirm it as their own FTP; this records when
         # they answered, so the prompt never comes back. NULL for everyone.
         "ALTER TABLE users ADD COLUMN ftp_confirm_answered TEXT",
+        # Every FTP setter now writes the override and its history row in one
+        # transaction (``set_rider_ftp``). An override saved before that may
+        # have no row behind it, and imports were then scored against old
+        # history while every screen showed the override. Give each such
+        # override its manual row, dated today.
+        lambda conn: _backfill_override_rows(conn),
     ],
 }
+
+
+def _backfill_override_rows(conn: sqlite3.Connection) -> None:
+    """A manual ``ftp_history`` row for each override that has none.
+
+    "Has none" means the newest row (whatever ``history_start_date`` says) is
+    not the override's value. Only an override inside the human range is
+    backfilled - one outside it is not a training FTP (``_asserted_override``).
+    Dated today (UTC): when the override was set was never recorded, and rides
+    before today keep the history they were scored against.
+    """
+    from .metrics.power import FTP_ASSERTION_MAX_WATTS, FTP_ASSERTION_MIN_WATTS
+
+    today = utc_now().date().isoformat()
+    rows = conn.execute(
+        "SELECT s.user_id, s.ftp, "
+        "  (SELECT h.ftp_watts FROM ftp_history h WHERE h.user_id = s.user_id "
+        "   ORDER BY h.date DESC LIMIT 1) AS latest "
+        "FROM user_settings s WHERE s.ftp IS NOT NULL"
+    ).fetchall()
+    for user_id, ftp, latest in rows:
+        try:
+            value = float(ftp)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(value)
+                and FTP_ASSERTION_MIN_WATTS <= value <= FTP_ASSERTION_MAX_WATTS):
+            continue
+        try:
+            if latest is not None and abs(float(latest) - value) < 0.05:
+                continue
+        except (TypeError, ValueError):
+            pass
+        conn.execute(
+            "INSERT OR REPLACE INTO ftp_history (user_id, date, ftp_watts, source) "
+            "VALUES (?, ?, ?, 'manual')",
+            (user_id, today, value),
+        )
 
 _DROP = """
 DROP TABLE IF EXISTS cloud_publication_state;
@@ -2910,18 +2954,111 @@ def add_ftp_entry(
 
 
 def latest_ftp(user_id: int, path: Optional[str] = None) -> Optional[dict]:
+    """The newest ``ftp_history`` row: the rider's current FTP record.
+
+    ``history_start_date`` deliberately does not apply. The cutoff is a display
+    and analysis window over rides; it must never hide the FTP the rider is on
+    now. A ramp test accepted before the cutoff is still their FTP (#540).
+    """
     conn = connect(path)
     try:
-        cutoff = get_user_settings(user_id, path).get("history_start_date")
         row = conn.execute(
             "SELECT date, ftp_watts, source FROM ftp_history "
-            "WHERE user_id = ? " + ("AND date >= ? " if cutoff else "") +
-            "ORDER BY date DESC LIMIT 1",
-            (user_id, cutoff) if cutoff else (user_id,),
+            "WHERE user_id = ? ORDER BY date DESC LIMIT 1",
+            (user_id,),
         ).fetchone()
         if not row:
             return None
         return {"date": row["date"], "ftp_watts": row["ftp_watts"], "source": row["source"]}
+    finally:
+        conn.close()
+
+
+def ftp_history_all(user_id: int, path: Optional[str] = None) -> List[dict]:
+    """Every ``ftp_history`` row, oldest first, ignoring ``history_start_date``.
+
+    For scoring: a ride is scored against the FTP in effect on its date, and
+    the analysis window does not change what that FTP was.
+    """
+    conn = connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT date, ftp_watts, source FROM ftp_history "
+            "WHERE user_id = ? ORDER BY date ASC",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+_ANY_CHECK = object()
+
+
+def set_rider_ftp(
+    user_id: int,
+    watts: float,
+    *,
+    date_iso: str,
+    history_source: str = "manual",
+    override: bool = True,
+    reset_source: str = "manual",
+    expected_latest_check_id: object = _ANY_CHECK,
+    when: Optional[_dt.datetime] = None,
+    path: Optional[str] = None,
+) -> Optional[int]:
+    """The rider set their FTP: write all of it in ONE transaction.
+
+    - ``user_settings.ftp``: set to ``watts`` (``override``), or cleared (an
+      accepted ramp test replaces the rider's earlier statement);
+    - the ``ftp_history`` row for ``date_iso`` (replacing any row that date);
+    - the weekly clock's reset row, retiring any pending suggestion;
+    - the one-time confirm prompt, answered.
+
+    Before this, each was its own commit, and a failed history write left an
+    override with no row behind it: rides were then scored against old history
+    while every screen showed the override. Now it all lands or none of it does.
+
+    Given ``expected_latest_check_id``, it is a compare-and-set: nothing is
+    written, and None is returned, unless the newest ``ftp_checks`` row id is
+    still that (None: no row yet). Every FTP change writes one. Returns the
+    reset row's id otherwise.
+    """
+    value = float(watts)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"bad FTP {watts!r}")
+    stamp = (when or utc_now()).isoformat()
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_latest_check_id is not _ANY_CHECK and (
+            _latest_ftp_check_id(conn, user_id) != expected_latest_check_id
+        ):
+            conn.rollback()
+            return None
+        conn.execute(
+            "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,)
+        )
+        conn.execute(
+            "UPDATE user_settings SET ftp = ? WHERE user_id = ?",
+            (value if override else None, user_id),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO ftp_history (user_id, date, ftp_watts, source) "
+            "VALUES (?, ?, ?, ?)",
+            (user_id, date_iso, value, history_source),
+        )
+        row_id = _record_ftp_change(conn, user_id, value, reset_source, stamp)
+        conn.execute(
+            "UPDATE users SET ftp_confirm_answered = ? "
+            "WHERE id = ? AND ftp_confirm_answered IS NULL",
+            (stamp, user_id),
+        )
+        conn.commit()
+        return row_id
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

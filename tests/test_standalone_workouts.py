@@ -1079,7 +1079,7 @@ def test_accepting_a_suggestion_writes_it_as_the_manual_value(user_id):
         assert "wattracker's suggestion" in client.get("/settings").text
         assert "wattracker's suggestion" in client.get("/profile").text
         response = client.post("/ftp-suggestion", data={
-            "suggestion_id": suggestion["id"], "action": "use",
+            "suggestion_id": suggestion["id"], "decision": "use",
             "next_path": "/settings",
         })
         assert response.status_code == 200  # followed the 303
@@ -1105,7 +1105,7 @@ def test_dismissing_a_suggestion_changes_nothing_and_it_does_not_return(user_id)
     with TestClient(app) as client:
         client.post("/login", data={"username": "tester", "password": "password123"})
         response = client.post("/ftp-suggestion", data={
-            "suggestion_id": suggestion["id"], "action": "dismiss",
+            "suggestion_id": suggestion["id"], "decision": "dismiss",
             "next_path": "/profile",
         })
         assert response.status_code == 200
@@ -1230,7 +1230,7 @@ def test_an_out_of_range_suggestion_is_refused_rather_than_clamped(user_id):
     with TestClient(app) as client:
         client.post("/login", data={"username": "tester", "password": "password123"})
         response = client.post("/ftp-suggestion", data={
-            "suggestion_id": suggestion["id"], "action": "use",
+            "suggestion_id": suggestion["id"], "decision": "use",
             "next_path": "/settings",
         })
         assert response.status_code == 200
@@ -1255,7 +1255,7 @@ def test_a_refused_suggestion_is_recorded_as_rejected(user_id):
     with TestClient(app) as client:
         client.post("/login", data={"username": "tester", "password": "password123"})
         response = client.post("/ftp-suggestion", data={
-            "suggestion_id": suggestion["id"], "action": "use",
+            "suggestion_id": suggestion["id"], "decision": "use",
             "next_path": "/settings",
         }, follow_redirects=False)
         message = client.get(response.headers["location"])
@@ -1288,7 +1288,7 @@ def test_using_a_low_suggestion_confirms_it_through_the_shared_policy(user_id):
     with TestClient(app) as client:
         client.post("/login", data={"username": "tester", "password": "password123"})
         response = client.post("/ftp-suggestion", data={
-            "suggestion_id": suggestion["id"], "action": "use",
+            "suggestion_id": suggestion["id"], "decision": "use",
             "next_path": "/settings",
         })
 

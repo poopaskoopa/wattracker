@@ -88,12 +88,15 @@
         {% endif %}
         {% set badge = ftp_check.badge if ftp_check else none %}
         {% if badge %}
-        <span class="ftp-check-badge ftp-check-badge-{{ badge.direction }}"
+        <span class="ftp-check-badge ftp-check-badge-{{ badge.direction if badge.direction not in ('up', 'down') or badge.suggestion_pending else 'unchanged' }}"
               title="{% if badge.kind == 'reset' %}FTP set by you{% else %}Weekly FTP check{% endif %} on {{ badge.checked_date }}; next check around {{ badge.next_check }}.">
+            {#- "suggested" only while the suggestion is still pending: once
+                dismissed (or superseded) the tile says when it was checked. -#}
             {%- if badge.kind == 'reset' -%}&#9679; set {{ badge.checked_label }}
-            {%- elif badge.direction == 'up' -%}&#9650; +{{ badge.delta }} W suggested
-            {%- elif badge.direction == 'down' -%}&#9660; {{ badge.delta }} W suggested
-            {%- else -%}&#9679; unchanged &middot; checked {{ badge.checked_label }}{%- endif -%}
+            {%- elif badge.direction == 'up' and badge.suggestion_pending -%}&#9650; +{{ badge.delta }} W suggested
+            {%- elif badge.direction == 'down' and badge.suggestion_pending -%}&#9660; {{ badge.delta }} W suggested
+            {%- elif badge.direction == 'unchanged' -%}&#9679; unchanged &middot; checked {{ badge.checked_label }}
+            {%- else -%}&#9679; checked {{ badge.checked_label }}{%- endif -%}
         </span>
         {% endif %}
     </div>

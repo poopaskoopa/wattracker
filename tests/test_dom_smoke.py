@@ -3139,3 +3139,66 @@ def test_dashboard_asks_an_auto_estimated_rider_once_to_confirm_their_ftp(
     assert db.get_user_settings(live_server.uid)["ftp"] == 232.0
     assert importer.rider_owns_ftp(live_server.uid)
     _assert_clean(console_errors, "dashboard FTP confirm")
+
+
+# ---------------------------------------------------- #540 revision 10
+def _no_ftp(uid):
+    """A rider with no stored FTP: no history row and no override."""
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM ftp_history WHERE user_id=?", (uid,))
+        conn.execute("UPDATE user_settings SET ftp=NULL WHERE user_id=?", (uid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_just_ride_details_for_a_rider_with_no_ftp_show_no_watts(
+        page, live_server, console_errors):
+    """#540 review B3: Just Ride -> Threshold read "targets scaled to null W
+    (not your FTP)" for a rider with no FTP, where the preview card says
+    there are no watt targets."""
+    from wattracker.ingest import importer
+
+    _no_ftp(live_server.uid)
+    assert importer.training_ftp(live_server.uid) is None
+    page.goto(f"{live_server.base}/ride")
+    page.get_by_role("button", name="Just ride", exact=True).click()
+    page.wait_for_selector("#rideVariantPicker:not([hidden])", timeout=10_000)
+    page.select_option("#rideTypeSelect", "threshold")
+    page.wait_for_function(
+        "() => document.querySelector('#workoutDetails').textContent"
+        ".includes('no FTP yet')", timeout=10_000)
+    details = page.locator("#workoutDetails").inner_text()
+    assert "no FTP yet, so no watt targets" in details, details
+    assert "null" not in details and "W (not your FTP)" not in details, details
+    _assert_clean(console_errors, "/ride Just ride with no FTP")
+
+
+def test_ftp_check_use_and_hr_max_buttons_submit_without_a_script_error(
+        page, live_server, console_errors):
+    """#540 review item 7: a button named "action" shadows form.action, so
+    navigation.js's ``new URL(form.action)`` threw "Invalid URL" on submit."""
+    from wattracker.ingest import importer
+
+    uid = live_server.uid
+    db.set_user_ftp_override(uid, 240.0)
+    db.record_ftp_check(
+        uid, expected_latest_id=db.latest_ftp_check_id(uid), current_ftp=240.0,
+        estimate_ftp=247.0, proposed_ftp=247.0, direction="up", confidence=0.7,
+        low_confidence=False, reasons=["x"], signals=[], rides=4)
+    page.goto(f"{live_server.base}/")
+    page.locator("section.ftp-check").get_by_role(
+        "button", name="Use 247 W").click()
+    page.wait_for_url(re.compile(r"ftp_suggestion=used"))
+    assert importer.training_ftp(uid) == 247.0
+
+    page.goto(f"{live_server.base}/profile")
+    page.fill("#hr-max", "191")
+    page.get_by_role("button", name="Save HRmax").click()
+    page.wait_for_url(re.compile(r"saved=1"))
+    assert db.get_user_settings(uid)["hr_max"] == 191
+    page.get_by_role("button", name="Use FIT estimate").click()
+    page.wait_for_url(re.compile(r"saved=1"))
+    assert db.get_user_settings(uid)["hr_max"] is None
+    _assert_clean(console_errors, "FTP check Use and HRmax buttons")

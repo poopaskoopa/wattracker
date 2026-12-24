@@ -871,8 +871,12 @@
         document.getElementById("rideChartTitle").textContent =
             workout.name || "Workout metrics";
         setChartClocks(0, workoutDuration);
+        // workout.ftp is null for a rider with no FTP yet (the Just Ride
+        // preview): no watts at all, as in the preview card.
         document.getElementById("workoutDetails").textContent = workout.name + " — " +
-            fmt(workout.duration_s) + (workout.ftp_is_training === false
+            fmt(workout.duration_s) + (workout.ftp == null
+                ? " — no FTP yet, so no watt targets"
+                : workout.ftp_is_training === false
                 ? " — targets scaled to " + workout.ftp + " W (not your FTP)"
                 : " — FTP " + workout.ftp + " W");
         var prescribed = [];
@@ -2553,6 +2557,10 @@
                 return;
             }
             var saved = "FTP set to " + Math.round(data.ftp) + " W on " + data.date + ".";
+            if (data.ride_date && data.ride_date !== data.date) {
+                saved += " It is dated today, not the test's " + data.ride_date
+                    + ", because a newer FTP had been set since the test.";
+            }
             if (data.cleared_override != null) {
                 saved += " Your typed Settings FTP of "
                     + Math.round(data.cleared_override)

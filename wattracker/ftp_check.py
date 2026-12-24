@@ -14,8 +14,8 @@ proposed is still computed and stored with each check (``rpe_feedback``),
 beside every signal's own estimate, so a later ramp test can score the two.
 
 Every FTP change restarts the clock: the rider's own (a typed value, an
-accepted suggestion, an accepted ramp test) via :func:`note_rider_set_ftp`,
-the passive estimate and RPE feedback batches inside ``importer``/``db``.
+accepted suggestion, an accepted ramp test) via ``db.set_rider_ftp``, which
+writes the FTP, its history row and the clock reset in one transaction.
 """
 from __future__ import annotations
 
@@ -217,33 +217,6 @@ def run_weekly_check(
         result.confidence,
     )
     return row
-
-
-# Sources that do not make the FTP the rider's own: clearing the override
-# ("reset") falls back to history, and "estimated" is the passive estimator.
-_NOT_THE_RIDERS = ("reset", "estimated")
-
-
-def note_rider_set_ftp(user_id: int, watts: float, source: str) -> None:
-    """The rider overwrote FTP: record it and restart the weekly clock.
-
-    Never allowed to fail the request that set the FTP - the FTP itself is
-    already saved, and a missing reset only means the next check comes on the
-    old schedule.
-    """
-    try:
-        db.record_ftp_clock_reset(user_id, float(watts), source)
-    except Exception:
-        _log.warning("could not reset the FTP check clock for user %s",
-                     user_id, exc_info=True)
-    if source not in _NOT_THE_RIDERS:
-        # The rider has now set an FTP of their own, so the one-time prompt
-        # to confirm an estimated one (``confirm_prompt``) is answered.
-        try:
-            db.answer_ftp_confirm(user_id)
-        except Exception:
-            _log.warning("could not retire the FTP confirm prompt for user %s",
-                         user_id, exc_info=True)
 
 
 def confirm_prompt(user_id: int) -> Optional[dict]:

@@ -269,13 +269,13 @@ def test_profile_get_post_validation_reset_and_isolation(client):
     assert "Power zones" in page.text and "Training FTP: 240.0 W" in page.text
     assert "Heart-rate zones" in page.text
 
-    bad = client.post("/profile/hr-max", data={"hr_max": "231", "action": "save"})
+    bad = client.post("/profile/hr-max", data={"hr_max": "231", "hr_action": "save"})
     assert bad.status_code == 200
     assert "80 to 230" in bad.text
     assert db.get_user_settings(alice)["hr_max"] is None
 
     saved = client.post(
-        "/profile/hr-max", data={"hr_max": "190", "action": "save"},
+        "/profile/hr-max", data={"hr_max": "190", "hr_action": "save"},
         follow_redirects=False,
     )
     assert saved.status_code == 303 and saved.headers["location"] == "/profile?saved=1"
@@ -288,7 +288,7 @@ def test_profile_get_post_validation_reset_and_isolation(client):
     assert "HRmax: 190 bpm" not in client.get("/profile").text
     client.post("/logout")
     client.post("/login", data={"username": "alice", "password": "password123"})
-    reset = client.post("/profile/hr-max", data={"action": "reset"}, follow_redirects=False)
+    reset = client.post("/profile/hr-max", data={"hr_action": "reset"}, follow_redirects=False)
     assert reset.status_code == 303
     assert db.get_user_settings(alice)["hr_max"] is None
 
@@ -391,12 +391,12 @@ def test_ftp_override_set_and_change_refreshes_profile(client):
 
 def test_hr_max_set_and_clear_refreshes_profile_and_source(client):
     uid = _register(client, "hrmax-refresh")
-    client.post("/profile/hr-max", data={"hr_max": "192", "action": "save"})
+    client.post("/profile/hr-max", data={"hr_max": "192", "hr_action": "save"})
     metrics = profile_store.for_user(uid)
     assert metrics.hr_max == pytest.approx(192)
     assert metrics.hr_max_source == "manual"
 
-    client.post("/profile/hr-max", data={"action": "reset"})
+    client.post("/profile/hr-max", data={"hr_action": "reset"})
     metrics = profile_store.for_user(uid)
     assert metrics.hr_max_source != "manual"
 

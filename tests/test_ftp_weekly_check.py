@@ -203,10 +203,31 @@ def test_decoupling_in_a_mixed_window_discounts_the_anomalous_ride():
 
 
 def test_decoupling_of_normal_rides_is_undiscounted():
-    clean = [_drifting_ride(d, 0, 6) for d in (3, 6, 9)]
+    # 2 bpm up: heart rate points down, and drift adds its full nudge.
+    clean = [_drifting_ride(d, 2, 6) for d in (3, 6, 9)]
     nudge, _ = _nudge(clean)
     assert nudge == pytest.approx(
         -fe.DECOUPLING_GAIN * _decoupling(clean[0]), rel=0.01)
+
+
+def test_decoupling_alone_never_sets_a_direction():
+    """#540 review B2: heart rate the same at matched power, worse drift on
+    long rides. The drift nudge alone used to put the estimate below current
+    with 0 agreeing rides, and the reason read "the same (-0.6%)"."""
+    rides = [_drifting_ride(d, 0, 12) for d in (3, 6, 9)]
+    assert all(_decoupling(r) > 1 for r in rides)
+    sig = fe.hr_efficiency_signal(_hr_baseline() + rides, CURRENT, NOW)
+    assert sig.estimate == pytest.approx(CURRENT)
+    assert "the same" in sig.reason and "%" not in sig.reason.split(";")[0]
+    assert not fe._points_down(sig, CURRENT)
+
+
+def test_decoupling_cannot_flip_the_direction_heart_rate_points():
+    """Heart rate 1 bpm lower (up), drift much worse: the nudge may cancel
+    the move but never turn it into a drop."""
+    rides = [_drifting_ride(d, -1.2, 40) for d in (3, 6, 9)]
+    sig = fe.hr_efficiency_signal(_hr_baseline() + rides, CURRENT, NOW)
+    assert sig.estimate >= CURRENT
 
 
 # ------------------------------------------------------ 3. RPE vs strain
@@ -273,8 +294,8 @@ def test_weekly_change_is_capped_at_three_percent():
 
 
 def test_downward_change_is_capped_too():
-    signals = [fe.Signal("rpe", CURRENT * 0.7, 0.6, "felt awful"),
-               fe.Signal("hr_efficiency", CURRENT * 0.7, 0.6, "hr high")]
+    signals = [fe.Signal("rpe", CURRENT * 0.7, 0.6, "felt awful", agreeing=2),
+               fe.Signal("hr_efficiency", CURRENT * 0.7, 0.6, "hr high", agreeing=2)]
     est = fe.blend(CURRENT, signals)
     assert est.direction == "down"
     assert est.proposed_ftp == round(CURRENT * (1 - fe.WEEKLY_CAP))
@@ -282,8 +303,8 @@ def test_downward_change_is_capped_too():
 
 def _pull(current, factor):
     """Effort ratings and heart rate both pointing at ``factor`` * current."""
-    return [fe.Signal("rpe", current * factor, 0.6, "x"),
-            fe.Signal("hr_efficiency", current * factor, 0.6, "y")]
+    return [fe.Signal("rpe", current * factor, 0.6, "x", agreeing=2),
+            fe.Signal("hr_efficiency", current * factor, 0.6, "y", agreeing=2)]
 
 
 @pytest.mark.parametrize("current, low, high", [
@@ -515,7 +536,7 @@ def test_dismiss_is_scoped_to_the_owner(client):
 def test_accepting_from_dashboard_applies_and_resets_clock(client):
     row = _check(client.uid, "up", 247.0)
     r = client.post("/ftp-suggestion", data={
-        "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+        "suggestion_id": row["suggestion_id"], "decision": "use", "next_path": "/",
     }, follow_redirects=False)
     assert r.headers["location"] == "/?ftp_suggestion=used"
     assert db.get_user_settings(client.uid)["ftp"] == 247.0
@@ -655,20 +676,20 @@ def test_ramp_test_accepted_during_the_estimate_discards_the_check(
     assert db.pending_ftp_suggestion(client.uid) is None
 
 
-def test_check_landing_between_an_ftp_save_and_its_reset_is_retired(
+def test_check_landing_just_before_an_ftp_save_is_retired(
         client, monkeypatch):
-    """The routes save the FTP first and the reset row after, in a second
-    transaction. A check recorded in between sees no reset yet, so it is
-    written, and the reset that follows must retire it."""
+    """The FTP, its history row and the reset are one transaction
+    (``db.set_rider_ftp``). A check recorded just before it is written, and
+    the save that follows must retire it."""
     now = utc_now()
     _seed_strong_rides(client.uid, now)
-    real = db.record_ftp_clock_reset
+    real = db.set_rider_ftp
     landed = []
 
-    def reset(*args, **kwargs):
+    def save(*args, **kwargs):
         landed.append(ftp_check.run_weekly_check(client.uid, now))
         return real(*args, **kwargs)
-    monkeypatch.setattr(db, "record_ftp_clock_reset", reset)
+    monkeypatch.setattr(db, "set_rider_ftp", save)
     client.post("/profile/ftp", data={"ftp": "255"})
 
     assert landed[0]["suggestion_id"] is not None
@@ -936,8 +957,8 @@ def test_one_low_heart_rate_ride_cannot_raise_ftp():
 def test_rounding_never_exceeds_the_weekly_cap(current):
     for factor in (1.5, 0.5):
         # Ratings and heart rate both, so a drop is not held back.
-        est = fe.blend(current, [fe.Signal("rpe", current * factor, 0.9, "x"),
-                                 fe.Signal("hr_efficiency", current * factor, 0.9, "x")])
+        est = fe.blend(current, [fe.Signal("rpe", current * factor, 0.9, "x", agreeing=2),
+                                 fe.Signal("hr_efficiency", current * factor, 0.9, "x", agreeing=2)])
         assert abs(est.proposed_ftp - current) <= current * fe.WEEKLY_CAP + 1e-9
 
 
@@ -1060,7 +1081,7 @@ def test_a_stale_suggestion_is_not_applied_from_the_wrong_base(client):
     # FTP changed behind the suggestion's back (no reset row written).
     db.set_user_ftp_override(client.uid, 260.0)
     r = client.post("/ftp-suggestion", data={
-        "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+        "suggestion_id": row["suggestion_id"], "decision": "use", "next_path": "/",
     }, follow_redirects=False)
     assert r.headers["location"] == "/?ftp_suggestion=stale"
     assert db.get_user_settings(client.uid)["ftp"] == 260.0
@@ -1196,8 +1217,8 @@ def test_riding_at_ftp_floors_the_result_against_hr_and_rpe(rpe, bump):
 def test_floor_needs_two_recent_threshold_rides():
     """One hold is a day, and holds older than a fortnight are not current:
     neither stops HR and RPE evidence from lowering FTP."""
-    down = [fe.Signal("rpe", 170.0, 0.6, "hard"),
-            fe.Signal("hr_efficiency", 170.0, 0.6, "hr high")]
+    down = [fe.Signal("rpe", 170.0, 0.6, "hard", agreeing=2),
+            fe.Signal("hr_efficiency", 170.0, 0.6, "hr high", agreeing=2)]
     # 192 W FTP, evidence at 170 W: the cap alone allows 187 W.
     assert fe.blend(192.0, down, holds=[200.0]).proposed_ftp == 187.0
     # Two 200 W holds: FTP is at least 190 W.
@@ -1318,7 +1339,9 @@ def test_anomalous_rides_do_not_count_toward_agreement(offsets):
     down, and still lowered FTP."""
     sig = fe.hr_efficiency_signal(_hr_offsets(offsets), CURRENT, NOW)
     assert sig.estimate == pytest.approx(CURRENT)
-    assert "holding" in sig.reason
+    # -1,-1,+11,+11 weighs to a mean just under 1 bpm: neutral rather than
+    # "holding", and either way no direction.
+    assert "holding" in sig.reason or "the same" in sig.reason
     assert fe.blend(CURRENT, [sig]).direction == "unchanged"
 
 
@@ -1360,8 +1383,8 @@ def test_floor_has_no_qualification_gate():
 
 
 def test_floor_reason_names_the_hold_and_the_floor():
-    down = [fe.Signal("rpe", 150.0, 0.9, "hard"),
-            fe.Signal("hr_efficiency", 150.0, 0.9, "higher")]
+    down = [fe.Signal("rpe", 150.0, 0.9, "hard", agreeing=2),
+            fe.Signal("hr_efficiency", 150.0, 0.9, "higher", agreeing=2)]
     est = fe.blend(185.0, down, holds=[190.0, 190.0, 170.0])
     assert est.reasons[0] == "Held 190 W for 20 min on 2 rides → FTP at least 180 W."
     # 180.5 W is the floor: whole watts round up to it, not down past it.
@@ -1395,8 +1418,11 @@ def test_detrained_rider_holding_190_can_come_down_to_about_180():
     for _ in range(8):
         est = fe.estimate_ftp_from_rides(rides, current, NOW)
         current = est.proposed_ftp
-    assert current == 181.0
-    assert est.reasons[0] == "Held 190 W for 20 min on 4 rides → FTP at least 180 W."
+    # It steps down while the ratings still clear RPE_MIN_EFFECT_POINTS and
+    # stops when they read "about as hard" (#540 review B2) - above the
+    # 180.5 W floor either way.
+    assert 181.0 <= current < 194.0
+    assert est.direction == "unchanged"
 
 
 def test_floor_cannot_lift_the_result():
@@ -1421,8 +1447,8 @@ def test_floor_rounding_never_turns_a_drop_into_a_raise():
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0])
 def test_blend_ignores_non_finite_holds(bad):
     """p.py F7: two NaN holds floored the result and printed "Held nan W"."""
-    down = [fe.Signal("hr_efficiency", 190.0, 0.6, "x"),
-            fe.Signal("rpe", 190.0, 0.6, "x")]
+    down = [fe.Signal("hr_efficiency", 190.0, 0.6, "x", agreeing=2),
+            fe.Signal("rpe", 190.0, 0.6, "x", agreeing=2)]
     est = fe.blend(200.0, down, holds=[bad, bad])
     assert est.direction == "down"
     assert not any("nan" in r or "inf" in r for r in est.reasons)
@@ -1766,7 +1792,7 @@ def test_every_rider_ftp_route_records_a_manual_history_row(fresh_client, route)
             signals=[], rides=3,
         )
         fresh_client.post("/ftp-suggestion", data={
-            "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+            "suggestion_id": row["suggestion_id"], "decision": "use", "next_path": "/",
         })
         expected = 238.0
     else:

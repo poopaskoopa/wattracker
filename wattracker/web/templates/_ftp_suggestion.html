@@ -29,8 +29,8 @@ have since changed, so it was not applied. The next weekly check will look again
         <form method="post" action="/ftp-suggestion" class="ftp-suggestion-actions">
             <input type="hidden" name="suggestion_id" value="{{ ftp_suggestion.id }}">
             <input type="hidden" name="next_path" value="{{ ftp_suggestion_next }}">
-            <button type="submit" name="action" value="use">Use this</button>
-            <button class="button-secondary" type="submit" name="action" value="dismiss">Dismiss</button>
+            <button type="submit" name="decision" value="use">Use this</button>
+            <button class="button-secondary" type="submit" name="decision" value="dismiss">Dismiss</button>
         </form>
     </span>
 </section>

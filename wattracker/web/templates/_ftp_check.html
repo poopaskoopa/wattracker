@@ -39,7 +39,7 @@ have since changed, so it was not applied. The next weekly check will look again
             <form method="post" action="/ftp-suggestion">
                 <input type="hidden" name="suggestion_id" value="{{ check.suggestion_id }}">
                 <input type="hidden" name="next_path" value="/">
-                <button type="submit" name="action" value="use">Use {{ check.proposed_ftp|round|int }} W</button>
+                <button type="submit" name="decision" value="use">Use {{ check.proposed_ftp|round|int }} W</button>
             </form>
             {% endif %}
             <form method="post" action="/ftp-check/dismiss">

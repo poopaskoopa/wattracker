@@ -113,6 +113,10 @@ HR_IMPLAUSIBLE_EF = 0.08    # the same limit for the power-per-beat fallback
 # beat) before it counts as pointing a direction.
 HR_POINT_MIN_BPM = 0.5
 HR_POINT_MIN_EF = 0.003
+# The signal's mean offset must be at least this before heart rate points a
+# direction at all; below it the reason says "the same" and the signal holds
+# (the power-per-beat fallback uses HR_POINT_MIN_EF).
+HR_NEUTRAL_BPM = 1.0
 HR_MAX_SHIFT = 0.05
 DECOUPLING_MIN_S = 2400
 DECOUPLING_STEADY_FRACTION = 0.7
@@ -133,6 +137,10 @@ RPE_HOURS_EXPONENT = 0.19
 RPE_MIN_DURATION_S = 1200
 RPE_MIN_IF = 0.5
 RPE_RIDE_CLAMP = 0.15
+# Ratings must sit at least this far (weighted mean, in RPE points) from what
+# the rides' intensity and duration predict before they point a direction;
+# closer than that is rounding noise ("about as hard"), and the signal holds.
+RPE_MIN_EFFECT_POINTS = 0.5
 
 # Signal 4: cadence stability
 CAD_BLOCK_S = 180
@@ -510,7 +518,7 @@ def hr_efficiency_signal(
     shift = float(np.average([r[4] for r in kept], weights=weights))
     if slope is not None:
         mean_resid = float(np.average([r[3] for r in kept], weights=weights))
-        if round(abs(mean_resid)) < 1:
+        if abs(mean_resid) < HR_NEUTRAL_BPM:
             shift = 0.0
             detail = ("at matched power your heart rate is the same as 2-7 "
                       "weeks ago")
@@ -523,6 +531,8 @@ def hr_efficiency_signal(
         # weight relative to the other recent rides.
         conf_scale = clean / float(total)
     else:
+        if abs(shift) < HR_POINT_MIN_EF:
+            shift = 0.0
         detail = "power per heartbeat compared with 2-7 weeks ago"
         conf_scale = 0.8 * clean / float(total)
     shift = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, shift))
@@ -560,7 +570,9 @@ def hr_efficiency_signal(
     nudge = 0.0
     dec_note = ""
     recent_dec = [(r[2], _discount(r)) for r in kept if r[2] is not None]
-    if base_dec and recent_dec:
+    # Decoupling adjusts the size of a move heart rate already points to; it
+    # never sets the direction alone (no move when heart rate is the same).
+    if base_dec and recent_dec and shift != 0:
         # Heat or illness raises drift too, so an anomalous ride's drift is
         # discounted like its heart rate. The mean alone would not do it: with
         # only anomalous rides the discount cancels out, so the nudge is also
@@ -571,6 +583,9 @@ def hr_efficiency_signal(
         nudge = max(-DECOUPLING_MAX_NUDGE,
                     min(DECOUPLING_MAX_NUDGE, DECOUPLING_GAIN * improvement))
         nudge *= sum(dec_weights) / len(dec_weights)
+        # Nor may it flip the direction heart rate points: at most it cancels.
+        if (shift + nudge) * shift < 0:
+            nudge = -shift
         if abs(improvement) >= 0.5:
             dec_note = (f"; HR drift on long steady rides "
                         f"{drift:.1f}% vs "
@@ -672,15 +687,19 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
     conf = 0.6 * min(1.0, len(r) / 6.0) * max(0.3, 1.0 - spread / 0.1)
     gap = float(np.average(gaps, weights=w))
     agreeing = int(np.sum((r - 1.0) * (mean - 1.0) > 0))
+    if abs(gap) < RPE_MIN_EFFECT_POINTS:
+        # Too close to the prediction to point anywhere: hold.
+        return Signal("rpe", float(current), conf,
+                      f"Effort ratings: {len(r)} rated rides felt about as "
+                      f"hard as their intensity and duration predict.",
+                      rides=len(r), agreeing=0)
     if mean != 1.0 and agreeing < MIN_AGREEING_RIDES:
         return Signal("rpe", float(current), 0.5 * conf,
                       f"Effort ratings: only {agreeing} of {len(r)} rated rides "
                       f"point {'up' if mean > 1 else 'down'}; holding.",
                       rides=len(r), agreeing=agreeing)
     est = current * mean
-    if abs(gap) < 0.3:
-        feel = "about as hard as their intensity and duration predict"
-    elif gap > 0:
+    if gap > 0:
         feel = f"{gap:.1f} points easier than their intensity and duration predict"
     else:
         feel = f"{-gap:.1f} points harder than their intensity and duration predict"
@@ -809,8 +828,13 @@ def threshold_floor(holds: Iterable[float], current: float) -> Optional[float]:
 
 # ------------------------------------------------------------- blend
 def _points_down(signal: Optional[Signal], current: float) -> bool:
+    """A signal counts toward a drop only with weight, an estimate below
+    current FTP, and ``MIN_AGREEING_RIDES`` rides pointing that way. Each
+    signal holds at current FTP (no direction) below its minimum effect size:
+    ``HR_NEUTRAL_BPM`` and ``RPE_MIN_EFFECT_POINTS``."""
     return (signal is not None and signal.weight > 0
-            and signal.estimate < current)
+            and signal.estimate < current
+            and signal.agreeing >= MIN_AGREEING_RIDES)
 
 
 def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
