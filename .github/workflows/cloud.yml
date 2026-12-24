@@ -9,15 +9,78 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  # Runs on a GitHub-hosted macOS runner. Hosted macOS runners are free and
-  # unlimited for public repositories, are torn down after each job, and do
-  # not suffer the sleep/lid-close failures that plagued the previous
-  # self-hosted laptop runner.
+  # Lightweight change detector so iOS simulator tests only consume a hosted
+  # macOS 26 runner when iOS, cloud API contract, shared vectors, or the
+  # relevant workflows change. Runs on Ubuntu and fails closed (ios=true) if a
+  # diff base is unavailable.
+  changes:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.filter.outputs.ios }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether iOS tests are needed
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          run_ios=true
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ] \
+            && [ -n "$PR_BASE_SHA" ] \
+            && [ -n "$PR_HEAD_SHA" ] \
+            && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+            && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git -c core.quotepath=false diff --no-renames --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}")"
+            run_ios=false
+          elif [ "$EVENT_NAME" = "push" ] \
+            && [ -n "$PUSH_BEFORE_SHA" ] \
+            && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+            && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git -c core.quotepath=false diff --no-renames --name-only "${PUSH_BEFORE_SHA}..${HEAD_SHA}")"
+            run_ios=false
+          fi
+          if [ "$run_ios" = "false" ]; then
+            while IFS= read -r path; do
+              case "$path" in
+                ios/*|wattracker/cloud/*|tests/vectors/*|.github/workflows/cloud.yml|.github/workflows/ios-release.yml)
+                  run_ios=true
+                  break
+                  ;;
+              esac
+            done <<< "$changed"
+          fi
+          echo "ios=$run_ios" >> "$GITHUB_OUTPUT"
+
+  # Runs the full Python + Playwright + offscreen Qt suite on GitHub-hosted
+  # Ubuntu 24.04 instead of macOS, avoiding macOS arm64 runner capacity
+  # contention. Real macOS pytest execution remains covered by macos-preview
+  # (on main) and macos-release.yml (on release tags).
   tests:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
+      # which breaks QtWebEngine's Chromium sandbox under offscreen QPA.
+      QTWEBENGINE_DISABLE_SANDBOX: "1"
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -27,6 +90,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Install Qt system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libopengl0 libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xkb1 libxcb-render-util0 libnss3 libasound2t64
 
       - name: Install dependencies
         run: |
@@ -39,7 +107,7 @@ jobs:
           python -c "import wattracker.cloud.runtime"
 
       - name: Install Playwright Chromium
-        run: python -m playwright install chromium
+        run: python -m playwright install --with-deps chromium
 
       - name: Exercise desktop shutdown offscreen
         env:
@@ -53,12 +121,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m pytest -q -n auto --dist worksteal
 
-  # Runs on a GitHub-hosted macOS 26 runner with Xcode and iOS Simulator
-  # preinstalled. Hosted runners are ephemeral VMs, not persistent machines,
-  # so they do not need sleep assertions and are safe for fork PRs.
+  # Runs on a GitHub-hosted macOS 26 Intel runner with Xcode 26 and iOS
+  # Simulator preinstalled, when iOS or cloud-contract files change (and fails
+  # closed if the `changes` job itself fails). Using the Intel pool avoids the
+  # macOS arm64 runner capacity crunch while job-level skipping reports a
+  # `skipped` check run on unrelated PRs.
   ios-tests:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-26
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.ios != 'false' }}
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - name: Check out source

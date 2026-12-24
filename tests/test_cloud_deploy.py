@@ -259,11 +259,25 @@ def test_gh_resolution_uses_arm64_homebrew_path(monkeypatch, deploy_cloud):
         result.stdout = "{}"
         return result
 
+    expected = Path("/opt/homebrew/bin/gh")
+    assert module.GH_PATH == expected
+    real_is_file = Path.is_file
+    real_access = module.os.access
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setattr(module, "_run_process", lambda command, **kwargs: calls.append(command) or "{}")
-    monkeypatch.setattr(module, "GH_PATH", Path("/opt/homebrew/bin/gh"))
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: True if self == expected else real_is_file(self),
+    )
+    monkeypatch.setattr(
+        module.os,
+        "access",
+        lambda path, mode: True if Path(path) == expected and mode == module.os.X_OK else real_access(path, mode),
+    )
     module._run_gh(["run", "list"])
-    assert calls[-1][0] == "/opt/homebrew/bin/gh"
+    assert calls[-1][0] == str(expected)
+    assert Path(calls[-1][0]).as_posix() == "/opt/homebrew/bin/gh"
     assert "/usr/local/bin/gh" not in calls[-1]
 
 
