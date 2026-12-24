@@ -370,6 +370,24 @@ def _format_azure_commands(
     )
 
 
+def _confirm_running(parameter_file: Path) -> str:
+    """The running commit, or an error saying that the deployment itself worked."""
+
+    try:
+        return _running_commit()
+    except DeployError as exc:
+        command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
+        endpoint = _restricted_read_endpoint(parameter_file)
+        if endpoint is not None:
+            command += ["--endpoint", endpoint]
+        raise DeployError(
+            "the Azure deployment SUCCEEDED, but the running version could not be "
+            f"confirmed ({exc}). The parameter file matches what was deployed; do not "
+            f"undo it. Check with:\n  {shlex.join(command)}\n"
+            "If the endpoint it uses is unreachable, pass another with --endpoint."
+        ) from exc
+
+
 def _running_commit() -> str:
     try:
         result = subprocess.run(
@@ -391,24 +409,6 @@ def _running_commit() -> str:
     if not isinstance(commit, str) or (commit != "source" and _COMMIT_RE.fullmatch(commit) is None):
         raise DeployError("cloud admin version command returned invalid data")
     return commit
-
-
-def _confirm_running(parameter_file: Path) -> str:
-    """The running commit, or an error saying that the deployment itself worked."""
-
-    try:
-        return _running_commit()
-    except DeployError as exc:
-        command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
-        endpoint = _restricted_read_endpoint(parameter_file)
-        if endpoint is not None:
-            command += ["--endpoint", endpoint]
-        raise DeployError(
-            "the Azure deployment SUCCEEDED, but the running version could not be "
-            f"confirmed ({exc}). The parameter file matches what was deployed; do not "
-            f"undo it. Check with:\n  {shlex.join(command)}\n"
-            "If the endpoint it uses is unreachable, pass another with --endpoint."
-        ) from exc
 
 
 def _validate_cli_value(value: str, label: str) -> str:
