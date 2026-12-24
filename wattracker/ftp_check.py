@@ -149,9 +149,10 @@ def run_weekly_check(
     latest_id = db.latest_ftp_check_id(user_id)
     if not force and not weekly_check_due(user_id, now):
         return None
-    if not importer.has_ftp_basis(user_id):
+    current = importer.training_ftp(user_id)
+    if current is None:
         return None
-    current = float(importer.current_ftp(user_id, now=now))
+    current = float(current)
     if not math.isfinite(current) or current <= 0:
         return None
     result = estimate_ftp_from_rides(rides_for_estimate(user_id, now), current, now)
@@ -227,17 +228,24 @@ def confirm_prompt(user_id: int) -> Optional[dict]:
     frozen - nothing updates it any more (#540, owner decision A) - and is
     asked to confirm it or enter a different FTP. The prompt stays until they
     do one or the other; there is no "keep it automatic".
+
+    A legacy estimate below the plausibility floor is no FTP at all, so there
+    is nothing to confirm: ``{"ftp": None}`` asks that rider to take a ramp
+    test or enter one instead.
     """
     if not db.onboarding_complete(user_id) or db.ftp_confirm_answered(user_id):
         return None
-    if importer.rider_owns_ftp(user_id) or not importer.has_ftp_basis(user_id):
+    if importer.rider_owns_ftp(user_id):
         return None
     latest = db.latest_ftp(user_id) or {}
     if latest.get("source") != "estimated":
         return None
-    watts = float(importer.current_ftp(user_id))
+    watts = importer.training_ftp(user_id)
+    if watts is None:
+        return {"ftp": None}
+    watts = float(watts)
     if not math.isfinite(watts) or watts <= 0:
-        return None
+        return {"ftp": None}
     return {"ftp": int(round(watts))}
 
 

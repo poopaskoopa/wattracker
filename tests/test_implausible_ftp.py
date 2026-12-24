@@ -149,7 +149,7 @@ def test_current_ftp_never_returns_an_implausible_estimate(tmp_path, monkeypatch
     _stale_backlog(act, monkeypatch, 20)
     importer.scan_activities(uid, str(act))
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved), f"current_ftp returned {resolved} W"
     assert resolved == importer.DEFAULT_FTP
 
@@ -163,7 +163,7 @@ def test_legacy_implausible_history_row_is_not_used_as_a_basis():
     uid = _user()
     db.add_ftp_entry(uid, utc_now().date().isoformat(), 0.64, "estimated")
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved), f"current_ftp returned {resolved} W"
 
 
@@ -233,7 +233,7 @@ def test_manual_override_below_the_floor_is_still_honoured():
     """
     uid = _user()
     db.save_user_settings(uid, {"ftp": 40.0})
-    assert importer.current_ftp(uid) == 40.0
+    assert importer.scoring_ftp(uid) == 40.0
 
 
 # ------------------------------------------------- provenance: asserted vs. estimated
@@ -516,7 +516,7 @@ def test_manual_history_row_is_asserted_after_a_round_trip():
     assert training_stress_score(3600, 200.0, 40.0, path=path) == pytest.approx(2500.0)
     # Only that value, and only because the rider stated it.
     assert is_plausible_ftp(41.0) is False
-    assert importer.current_ftp(uid) == pytest.approx(40.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(40.0)
 
 
 def test_rescore_uses_the_supplied_database_for_sub_floor_provenance(tmp_path):
@@ -558,12 +558,12 @@ def test_an_unknown_history_source_is_not_a_rider_assertion():
     assert is_asserted_source("MANUAL ") is True
     assert is_asserted_source(None) is False
     assert is_plausible_ftp(3.7) is False
-    assert importer.current_ftp(uid) == importer.DEFAULT_FTP
+    assert importer.scoring_ftp(uid) == importer.DEFAULT_FTP
 
     # ...and the same 3.7 W under the now-RECOGNISED source is still refused,
     # because an assertion is bounded by the range a human body can produce.
     db.add_ftp_entry(uid, "2026-06-02", 3.7, "ramp_test", replace_existing=True)
-    assert importer.current_ftp(uid) == importer.DEFAULT_FTP
+    assert importer.scoring_ftp(uid) == importer.DEFAULT_FTP
 
 
 # ------------------------------------------------------- bounds on an assertion
@@ -598,7 +598,7 @@ def test_an_out_of_range_override_is_not_used_as_a_basis():
     uid = _user()
     db.save_user_settings(uid, {"ftp": 0.64})
 
-    resolved = importer.current_ftp(uid)
+    resolved = importer.scoring_ftp(uid)
     assert is_plausible_ftp(resolved)
     assert resolved == importer.DEFAULT_FTP
 

@@ -9,7 +9,22 @@ change it or accept wattracker's suggestion.</p>
 <p class="alert" role="status">That FTP could not be saved. Enter it on the
 Profile page instead.</p>
 {% endif %}
-{% if ftp_confirm %}
+{% if ftp_confirm and ftp_confirm.ftp is none %}
+<section class="status-banner status-warn ftp-confirm-prompt" role="status"
+         aria-labelledby="ftpConfirmTitle">
+    <span class="status-icon" aria-hidden="true">&#9679;</span>
+    <span class="status-body">
+        <strong class="status-headline" id="ftpConfirmTitle">No FTP yet: take a ramp test or enter one</strong>
+        <span class="status-detail">The FTP estimated from your past rides is
+            too low to be a real FTP, so workouts have no watt targets until
+            you set one.</span>
+        <span class="ftp-suggestion-actions">
+            <a class="button" href="/ride">Take a ramp test</a>
+            <a class="button button-secondary" href="/profile">Enter your FTP</a>
+        </span>
+    </span>
+</section>
+{% elif ftp_confirm %}
 <section class="status-banner status-ok ftp-confirm-prompt" role="status"
          aria-labelledby="ftpConfirmTitle">
     <span class="status-icon" aria-hidden="true">&#9679;</span>

@@ -10,7 +10,6 @@ from typing import Iterable, Optional
 
 from .. import db
 from ..ingest import importer
-from ..metrics.power import best_20min_power
 from ..timeutil import parse_naive, utc_now
 
 
@@ -141,39 +140,24 @@ def zone_ranges(anchor: float, definitions) -> list[dict]:
 
 
 def resolve_current_ftp(user_id: int) -> dict:
-    """Return a real personalized Training FTP, never the 200 W fallback."""
-    setting = _finite(db.get_user_settings(user_id).get("ftp"))
-    if setting is not None and setting > 0:
-        return {"available": True, "value": setting, "source": "Manual Training FTP setting"}
-    latest = db.latest_ftp(user_id)
-    if latest and _finite(latest.get("ftp_watts")) and float(latest["ftp_watts"]) > 0:
-        source = latest.get("source") or "recorded"
-        return {
-            "available": True, "value": float(latest["ftp_watts"]),
-            "source": f"Training FTP history ({source}, {latest['date']})",
-        }
+    """The rider's Training FTP (``importer.training_ftp``), or unavailable.
 
-    # current_ftp is personalized only when a usable 20-minute FIT effort
-    # exists. Guard it so its generic 200 W empty-data fallback cannot leak.
-    usable = False
-    for activity in db.full_activities(user_id):
-        streams = activity.get("streams")
-        if not isinstance(streams, Mapping):
-            continue
-        power = streams.get("power")
-        if not isinstance(power, (list, tuple)) or not power:
-            continue
-        try:
-            usable = best_20min_power(power) > 0
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if usable:
-            break
-    if usable:
-        value = _finite(importer.current_ftp(user_id))
-        if value is not None and value > 0:
-            return {"available": True, "value": value, "source": "FIT power estimate"}
-    return {"available": False, "value": None, "source": "No personalized FTP available"}
+    Never the live estimate from past rides and never the 200 W placeholder:
+    a rider with no FTP of their own has no power zones until they take a
+    ramp test or enter one.
+    """
+    value = _finite(importer.training_ftp(user_id))
+    if value is None or value <= 0:
+        return {"available": False, "value": None,
+                "source": "No FTP yet: take a ramp test or enter one"}
+    if _finite(db.get_user_settings(user_id).get("ftp")) == value:
+        return {"available": True, "value": value, "source": "Manual Training FTP setting"}
+    latest = db.latest_ftp(user_id) or {}
+    source = latest.get("source") or "recorded"
+    return {
+        "available": True, "value": value,
+        "source": f"Training FTP history ({source}, {latest.get('date')})",
+    }
 
 
 def resolve_activity_ftp(user_id: int, activity: dict) -> dict:

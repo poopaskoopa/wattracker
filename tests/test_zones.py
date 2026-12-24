@@ -180,7 +180,7 @@ def test_hrmax_cache_recomputes_when_evidence_ages_out(user_id):
 def test_current_power_profile_never_uses_unexplained_200_default(user_id):
     empty = zones.resolve_current_ftp(user_id)
     assert empty == {
-        "available": False, "value": None, "source": "No personalized FTP available"
+        "available": False, "value": None, "source": "No FTP yet: take a ramp test or enter one"
     }
     db.save_user_settings(user_id, {"ftp": 247})
     manual = zones.resolve_current_ftp(user_id)
@@ -198,13 +198,16 @@ def test_current_ftp_skips_corrupt_nonsequence_power(user_id, monkeypatch, paylo
     assert zones.resolve_current_ftp(user_id) == {
         "available": False,
         "value": None,
-        "source": "No personalized FTP available",
+        "source": "No FTP yet: take a ramp test or enter one",
     }
 
 
-def test_current_ftp_skips_persisted_corrupt_power_then_uses_valid_list(
-    user_id, monkeypatch
-):
+def test_rides_alone_give_no_training_ftp_and_no_zones(user_id, monkeypatch):
+    """#540 revision 8: a rider with rides but no FTP of their own has none.
+
+    The live estimate (237.5 W from these rides) used to be shown as the
+    Training FTP and anchored the power zones; it moves with every import.
+    """
     frozen = dt.datetime(2026, 7, 25, 12)
     monkeypatch.setattr(zones.importer, "utc_now", lambda: frozen)
     db.insert_activity(user_id, {
@@ -218,10 +221,11 @@ def test_current_ftp_skips_persisted_corrupt_power_then_uses_valid_list(
         user_id, "valid-power", frozen.isoformat(), power=[250] * 1200
     )
     assert zones.resolve_current_ftp(user_id) == {
-        "available": True,
-        "value": pytest.approx(237.5),
-        "source": "FIT power estimate",
+        "available": False,
+        "value": None,
+        "source": "No FTP yet: take a ramp test or enter one",
     }
+    assert zones.rider_profile(user_id)["power"]["zones"] == []
 
 
 def test_activity_ftp_prefers_history_then_np_if_recovery(user_id):

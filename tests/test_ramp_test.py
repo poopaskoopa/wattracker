@@ -331,13 +331,13 @@ def test_nothing_is_written_before_the_rider_accepts(client):
     db.save_user_settings(uid, {"ftp": None})
     db.add_ftp_entry(uid, "2026-08-01", 209.0, "manual")
     before_rows = _all_ftp_rows(uid)
-    before_ftp = importer.current_ftp(uid)
+    before_ftp = importer.scoring_ftp(uid)
     assert before_ftp == pytest.approx(209.0)
 
     _record_ramp_test(uid)
 
     assert _all_ftp_rows(uid) == before_rows
-    assert importer.current_ftp(uid) == pytest.approx(before_ftp)
+    assert importer.scoring_ftp(uid) == pytest.approx(before_ftp)
 
 
 def test_an_ordinary_ride_still_feeds_the_passive_estimator(client):
@@ -357,7 +357,7 @@ def test_an_ordinary_ride_still_feeds_the_passive_estimator(client):
     # Read live, never written (#540 revision 7): no FTP is stored for the
     # rider, but the estimate that pre-fills one has learned from the ride.
     assert _all_ftp_rows(uid) == []
-    assert importer.current_ftp(uid) == pytest.approx(150.0, abs=1.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(150.0, abs=1.0)
 
 
 def test_an_undeclared_ramp_in_an_imported_ride_is_still_recognized():
@@ -386,7 +386,7 @@ def test_accepting_writes_a_ramp_test_row_dated_the_test_day(client):
     assert [r["date"] for r in rows] == [_test_day().isoformat()]
     assert float(rows[0]["ftp_watts"]) == pytest.approx(expected, abs=0.5)
     # ...and it is now the FTP everything else is prescribed from.
-    assert importer.current_ftp(uid) == pytest.approx(expected, abs=0.5)
+    assert importer.scoring_ftp(uid) == pytest.approx(expected, abs=0.5)
 
 
 def test_accepting_replaces_an_entry_already_dated_that_day(client):
@@ -500,7 +500,7 @@ def test_an_accepted_result_survives_the_next_evaluation_window(client, monkeypa
     _sweep(monkeypatch, later)
 
     assert db.latest_ftp(uid)["source"] == "ramp_test"
-    assert importer.current_ftp(uid, now=later) == pytest.approx(measured, abs=0.5)
+    assert importer.scoring_ftp(uid, now=later) == pytest.approx(measured, abs=0.5)
 
 
 def test_a_reset_manual_ftp_is_not_superseded_by_an_estimate(client, monkeypatch):
@@ -529,7 +529,7 @@ def test_a_reset_manual_ftp_is_not_superseded_by_an_estimate(client, monkeypatch
     _sweep(monkeypatch, utc_now() + dt.timedelta(days=30))
 
     assert db.latest_ftp(uid)["source"] == "manual"
-    assert importer.current_ftp(uid) == pytest.approx(150.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(150.0)
 
 
 def test_an_unusable_asserted_row_is_not_replaced_by_an_estimate(client, monkeypatch):
@@ -623,7 +623,7 @@ def test_accepting_clears_a_typed_settings_override(client):
     assert body["cleared_override"] == pytest.approx(209.0)
     assert db.get_user_settings(uid).get("ftp") is None
     # The tested value is what everything is prescribed from now, not the 209.
-    assert importer.current_ftp(uid) == pytest.approx(body["ftp"], abs=0.5)
+    assert importer.scoring_ftp(uid) == pytest.approx(body["ftp"], abs=0.5)
     assert body["effective_ftp"] == pytest.approx(body["ftp"], abs=0.5)
 
 

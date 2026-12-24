@@ -5,6 +5,10 @@ import sqlite3
 from wattracker import auth, db
 from wattracker.prescribe import plan as planmod
 from wattracker.prescribe import planner, reflow, zwo
+import pytest
+
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
 
 MONDAY = dt.date(2026, 7, 6)          # plan starts here
 NOW = dt.datetime(2026, 7, 15, 9, 0)  # a Wednesday, inside week 2
@@ -520,7 +524,7 @@ def test_reflow_restamps_export_ftp_on_rewritten_and_inserted_rows(
     from wattracker.ingest import importer
 
     plan_id = _seed_plan(user_id)  # seeds with export_ftp NULL, like legacy rows
-    monkeypatch.setattr(reflow, "current_ftp", lambda uid: 231.0)
+    monkeypatch.setattr(reflow, "training_ftp", lambda uid: 231.0)
     # A recipe change that both rewrites existing days and inserts new ones.
     _set_recipe(user_id, plan_id, reflow.build_recipe([0, 1, 2, 4], 10.0, 1))
 
@@ -534,7 +538,7 @@ def test_reflow_restamps_export_ftp_on_rewritten_and_inserted_rows(
     past = [r for r in _rows(user_id, plan_id)
             if r["date"] <= NOW.date().isoformat()]
     assert all(r["export_ftp"] is None for r in past)
-    assert importer.current_ftp  # the real source the call site uses
+    assert importer.training_ftp  # the real source the call site uses
 
 
 def test_adapt_restamps_export_ftp_when_it_rewrites_a_workout(user_id,
@@ -549,7 +553,7 @@ def test_adapt_restamps_export_ftp_when_it_rewrites_a_workout(user_id,
 
     plan_id = _seed_plan(user_id)
     target = _future(user_id, plan_id)[0]
-    monkeypatch.setattr(adapt, "current_ftp", lambda uid: 188.0)
+    monkeypatch.setattr(adapt, "training_ftp", lambda uid: 188.0)
     monkeypatch.setattr(adapt, "detection_status", lambda state: "overreach")
 
     summary = adapt.apply_adaptations(user_id, object(), now=NOW)

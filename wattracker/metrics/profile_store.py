@@ -4,7 +4,7 @@
 build the mean-maximal curve and up to a year of heart-rate streams to detect
 HRmax - so it cannot run on a request. It is also not memoizable in process,
 which is the mistake this module exists to correct: the profile's inputs
-include WALL-CLOCK TIME. ``current_ftp`` falls back to an estimate that decays
+include WALL-CLOCK TIME. ``scoring_ftp`` falls back to an estimate that decays
 with detraining and HRmax detection has a rolling lookback, so a rider who
 takes a month off has a materially different profile with an identical activity
 set. Measured on that scenario: a cache keyed on the activity set served

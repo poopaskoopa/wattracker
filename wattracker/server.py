@@ -1011,6 +1011,17 @@ _RIDE_NEEDS_FTP = (
     "You have no FTP yet. Take the Ramp test (under Just ride) as your first "
     "ride, or enter your FTP on the Profile page."
 )
+def _rounded_or_none(value, digits: int):
+    """``round(float(value), digits)``, or None for a rider with no FTP."""
+    return None if value is None else round(float(value), digits)
+
+
+# Workouts and plans are prescribed against the rider's training FTP, and a
+# rider with none gets none rather than a drifting estimate (#540 revision 8).
+_PLAN_NEEDS_FTP = (
+    "No FTP yet: take a ramp test or enter one on the Profile page, then "
+    "build workouts and plans against it."
+)
 # Every rider enters an FTP or takes a ramp test before their first ride. An
 # estimate from past rides is not a choice of its own: it pre-fills the FTP
 # field, and confirming it stores it as the rider's own (#540 revision 5).
@@ -2300,7 +2311,7 @@ def create_app() -> FastAPI:
         failed = 0
         imported_activity_ids = []
         uid = _uid(request)
-        batch_ftp = importer.current_ftp(uid)
+        batch_ftp = importer.scoring_ftp(uid)
         for safe_name, content in staged:
             try:
                 activity_id = importer.ingest_upload(
@@ -2325,7 +2336,7 @@ def create_app() -> FastAPI:
             # the same rides).
             importer.rescore_imported_activities(
                 uid, imported_activity_ids, path=config.db_path(),
-                fallback_ftp=importer.current_ftp(uid),
+                fallback_ftp=importer.scoring_ftp(uid),
             )
             importer.match_plan_completions(uid)
             importer.profile_store.refresh(uid)
@@ -2731,7 +2742,7 @@ def create_app() -> FastAPI:
                     "Enter a new FTP, or take a ramp test.",
                 )
             db.set_user_ftp_override(uid, None)
-            ftp_check.note_rider_set_ftp(uid, importer.current_ftp(uid), "reset")
+            ftp_check.note_rider_set_ftp(uid, importer.training_ftp(uid), "reset")
             try:
                 profile_store.refresh(uid)
             except Exception:
@@ -2775,9 +2786,10 @@ def create_app() -> FastAPI:
         if row is None:
             return RedirectResponse(target, status_code=303)
         outcome = "dismissed"
-        if action == "use" and abs(
-            float(row["current_ftp"]) - float(importer.current_ftp(uid))
-        ) >= 0.5:
+        training = importer.training_ftp(uid)
+        if action == "use" and (training is None or abs(
+            float(row["current_ftp"]) - float(training)
+        ) >= 0.5):
             # Judged against an FTP the rider is no longer on (every FTP change
             # retires pending suggestions; this is the backstop for one that
             # slipped through). Applying it would step from the wrong base.
@@ -2854,6 +2866,9 @@ def create_app() -> FastAPI:
         prompt = ftp_check.confirm_prompt(uid)
         if prompt is None:
             return RedirectResponse("/", status_code=303)
+        if prompt["ftp"] is None:
+            # An unusable legacy estimate: nothing to confirm, so enter one.
+            return RedirectResponse("/profile", status_code=303)
         # Clicking Confirm is the rider's explicit confirmation for the
         # input policy's low-but-usable band.
         parsed = parse_ftp_input(str(prompt["ftp"]), confirmed=True)
@@ -2952,9 +2967,13 @@ def create_app() -> FastAPI:
         detail = pipeline.activity_detail(uid, activity_id)
         if not detail:
             return JSONResponse({"error": "not found"}, status_code=404)
-        # A ride completed against a plan/standalone workout drives that
-        # workout's RPE (feeding the FTP loop) instead of a subjective rating;
-        # only expose the link when the completion is verified.
+        # A ride completed against a plan/standalone workout stores its RPE on
+        # that workout instead of the ride; only expose the link when the
+        # completion is verified. Whether the rating feeds the weekly FTP
+        # check is its own question (``rating_feeds_weekly_check``).
+        detail["rating_feeds_ftp"] = importer.rating_feeds_weekly_check(
+            uid, activity_id
+        )
         link = db.linked_workout_for_activity(uid, activity_id)
         if link:
             target = importer.resolve_rpe_target(uid, activity_id)
@@ -3052,7 +3071,7 @@ def create_app() -> FastAPI:
                 "heartrate": samples.get("heartrate") or [],
             },
             str(body.get("name") or "Ride"),
-            float(body.get("ftp") or importer.current_ftp(device["user_id"])),
+            float(body.get("ftp") or importer.scoring_ftp(device["user_id"])),
             workout_id,
         )
         _log.info(
@@ -3189,7 +3208,7 @@ def create_app() -> FastAPI:
             # normal case, so an accepted FTP came out below the one the
             # rider had just been shown.
             ramp_test_prescribed_window(),
-            importer.current_ftp(uid),
+            _ride_ftp(uid),
             act.get("duration_s"),
             path=config.db_path(),
         )
@@ -3210,7 +3229,7 @@ def create_app() -> FastAPI:
         replaced = db.ftp_entry_on(uid, date_iso, path=config.db_path())
         db.add_ftp_entry(uid, date_iso, result["ftp"], source=ramp_test_mod.SOURCE,
                          path=config.db_path(), replace_existing=True)
-        # user_settings.ftp outranks ftp_history in current_ftp(), so leaving a
+        # user_settings.ftp outranks ftp_history in training_ftp(), so leaving a
         # typed override in place would accept the test and change nothing the
         # rider can see. Accepting a measured FTP is the rider replacing their
         # own earlier statement, so the statement goes.
@@ -3219,13 +3238,15 @@ def create_app() -> FastAPI:
             db.set_user_ftp_override(uid, None, path=config.db_path())
         ftp_check.note_rider_set_ftp(uid, result["ftp"], ramp_test_mod.SOURCE)
         importer.profile_store.refresh(uid)
-        effective = importer.current_ftp(uid)
+        effective = importer.training_ftp(uid)
         return JSONResponse({
             "ftp": result["ftp"],
             "date": date_iso,
             "source": ramp_test_mod.SOURCE,
             "activity_id": activity_id,
-            "effective_ftp": round(float(effective), 1),
+            "effective_ftp": (
+                round(float(effective), 1) if effective is not None else None
+            ),
             "completed_ramp": result["completed_ramp"],
             "cleared_override": (
                 round(float(previous_override), 1)
@@ -3829,6 +3850,8 @@ def create_app() -> FastAPI:
         error: Optional[str] = None
         session_dict = None
         try:
+            if state.ftp is None:
+                raise ValueError(_PLAN_NEEDS_FTP)
             session = plan_workout(state, duration_min,
                                    profile=profile_store.for_user(uid))
             session = llm.shape_session(session, state)
@@ -3897,6 +3920,12 @@ def create_app() -> FastAPI:
             "model": model, "goal": goal_key,
         }
         try:
+            # The FTP these fractions are written for, stored alongside them
+            # so a later completion match can sanity-check the wattage it
+            # fitted - the same thing a standalone export has always carried.
+            export_ftp = importer.training_ftp(uid)
+            if export_ftp is None:
+                raise ValueError(_PLAN_NEEDS_FTP)
             # Born profile-aware: without this a new plan is built on the
             # population constants and the very next nightly reflow rewrites
             # every workout in it.
@@ -3928,10 +3957,6 @@ def create_app() -> FastAPI:
                 uid, name or "Training Plan", generated["start_date"],
                 generated["weeks"], model=generated["model"], recipe=recipe,
             )
-            # The FTP these fractions were written for, stored alongside them
-            # so a later completion match can sanity-check the wattage it
-            # fitted - the same thing a standalone export has always carried.
-            export_ftp = importer.current_ftp(uid)
             for w in generated["workouts"]:
                 zwo_str = zwo.zwo_string(w["session"])
                 db.add_plan_workout(
@@ -4880,7 +4905,7 @@ def create_app() -> FastAPI:
             # subscribing. The hostname is configuration, not a secret.
             calendar_public_host=config.public_host(),
             calendar_public_scheme=config.public_scheme(),
-            current_ftp=round(importer.current_ftp(uid), 1),
+            current_ftp=_rounded_or_none(importer.training_ftp(uid), 1),
             recent_best_effort_ftp=round(importer.recent_best_effort_ftp(uid), 1),
             api_key_set=bool(llm_cfg.api_key),
             llm_endpoint=llm_endpoint_display,
@@ -5275,12 +5300,14 @@ def create_app() -> FastAPI:
         if history_start_update is not None:
             db.save_user_settings(uid, {"history_start_date": clean_history_start})
         # A manual FTP entry records a source='manual' row for today (per user).
-        if ftp_value is not None:
+        # The settings form re-submits the FTP field on every save; only a
+        # changed value is the rider overwriting FTP, so an unchanged one
+        # leaves today's history row and the weekly clock alone.
+        if ftp_value is not None and (
+            previous_ftp is None or abs(float(previous_ftp) - ftp_value) >= 0.05
+        ):
             db.add_ftp_entry(uid, utc_today().isoformat(), ftp_value, "manual")
-            # The settings form re-submits the FTP field on every save; only a
-            # changed value is the rider overwriting FTP.
-            if previous_ftp is None or abs(float(previous_ftp) - ftp_value) >= 0.05:
-                ftp_check.note_rider_set_ftp(uid, ftp_value, "manual")
+            ftp_check.note_rider_set_ftp(uid, ftp_value, "manual")
         # A typed weight is a measurement: a manual log for the rider's local
         # today. record_weight re-syncs the legacy scalar to it (a fresh manual
         # log is always the latest-dated row), so scalar readers stay current.
@@ -5695,6 +5722,18 @@ def create_app() -> FastAPI:
         s = build_workout("endurance", 45, profile=profile)
         return s, s.name, None
 
+    def _ride_ftp(uid: int) -> float:
+        """The FTP a live ride's targets are built from.
+
+        The training FTP. A rider with none can only Simulate or take the
+        ramp test (``ride_ws`` refuses anything else), and those run against
+        the fixed ``DEFAULT_FTP`` placeholder - never the live estimate, which
+        moves with every import - so the ramp result is evaluated against the
+        same ramp that was ridden.
+        """
+        ftp = importer.training_ftp(uid)
+        return float(ftp) if ftp is not None else float(DEFAULT_FTP)
+
     def _ride_workout_payload(session, ftp: float, name: Optional[str] = None) -> dict:
         blocks, total_s = flatten_session(session)
         profile = []
@@ -5770,7 +5809,7 @@ def create_app() -> FastAPI:
                                     profile=rider_profile)
         except (ValueError, OverflowError) as e:
             return JSONResponse({"error": str(e)}, status_code=400)
-        ftp = importer.current_ftp(uid)
+        ftp = _ride_ftp(uid)
         payload = _ride_workout_payload(session, ftp)
         info = workout_type_info(kind) or {}
         info["low_watts"] = _watts(info.get("low"), ftp)
@@ -5952,7 +5991,7 @@ def create_app() -> FastAPI:
                 selected_workout_id=workout_id,
                 ride_types=WORKOUT_TYPE_INFO,
                 ride_durations=JUST_RIDE_DURATIONS,
-                ftp=round(importer.current_ftp(uid), 0),
+                ftp=_rounded_or_none(importer.training_ftp(uid), 0),
                 needs_ftp=not importer.has_ftp_basis(uid),
                 ble_cache_key=f"wattracker.ride.ble.v1.user-{uid}",
             ),
@@ -6365,7 +6404,7 @@ def create_app() -> FastAPI:
             await websocket.send_json({"status": "error", "error": _RIDE_NEEDS_FTP})
             await websocket.close()
             return
-        ftp = importer.current_ftp(uid)
+        ftp = _ride_ftp(uid)
         workout_payload = _ride_workout_payload(session, ftp, ride_name)
         await websocket.send_json({"status": "workout", "workout": workout_payload})
         available, reason = (False, "") if sim else await _ble_available(uid)
@@ -7122,7 +7161,9 @@ def create_app() -> FastAPI:
         if not w:
             return JSONResponse({"error": "workout not found"}, status_code=404)
         completion_verified = importer.plan_workout_completion_verified(uid, w)
-        ftp = importer.current_ftp(uid)
+        # None for a rider with no training FTP: the session keeps its %FTP
+        # fractions, but there are no wattage targets or watt profile.
+        ftp = importer.training_ftp(uid)
         session = build_workout(w["type"], max(1, w["duration_s"] / 60),
                                 w.get("variant"),
                                 profile=profile_store.for_user(uid))
@@ -7136,7 +7177,7 @@ def create_app() -> FastAPI:
         # Flattened timeline (intervals expanded, ramps kept) for the chart.
         blocks, total_s = flatten_session(session)
         profile = []
-        for (s, e, kind, val) in blocks:
+        for (s, e, kind, val) in (blocks if ftp is not None else ()):
             lo, hi = val if kind == "ramp" else (val, val)
             # See _ride_workout_payload: a "free" block carries the ERG
             # resistance, not a target, and the UI must not read it as one.
@@ -7179,7 +7220,7 @@ def create_app() -> FastAPI:
                     completed
                     or w["date"] <= utc_today().isoformat()
                 ),
-                "ftp": round(ftp, 1),
+                "ftp": _rounded_or_none(ftp, 1),
                 "description": session.description,
                 "total_duration": total_s,
                 "segments": segments,

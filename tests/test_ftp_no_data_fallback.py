@@ -119,7 +119,7 @@ def test_setup_endpoint_does_not_report_a_rejected_history_source(client):
     response = client.post("/setup/ftp", data={"choice": "estimated"})
 
     assert response.status_code == 400
-    assert importer.current_ftp(uid) == pytest.approx(importer.DEFAULT_FTP)
+    assert importer.scoring_ftp(uid) == pytest.approx(importer.DEFAULT_FTP)
 
 
 def test_a_superseded_manual_row_is_not_replaced_by_an_invention(client):
@@ -166,7 +166,7 @@ def test_a_superseded_manual_row_is_not_replaced_by_an_invention(client):
     assert [r["source"] for r in rows] == ["manual"]
     assert rows[0]["ftp_watts"] == pytest.approx(275.0)
     assert db.get_user_settings(uid)["ftp"] == pytest.approx(275.0)
-    assert importer.current_ftp(uid) == pytest.approx(275.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(275.0)
 
 
 def test_the_wizard_offers_no_placeholder_when_there_is_no_data(client):
@@ -293,7 +293,7 @@ def test_the_wizard_never_deletes_a_same_day_row_it_did_not_create(client):
     assert len(rows) == 1, f"the rider's own row was destroyed: {rows}"
     assert rows[0]["ftp_watts"] == pytest.approx(275.0)
     assert rows[0]["source"] == "manual"
-    assert importer.current_ftp(uid) == pytest.approx(275.0)
+    assert importer.scoring_ftp(uid) == pytest.approx(275.0)
 
 
 def test_completing_setup_without_an_analysis_keeps_real_history(client, monkeypatch):

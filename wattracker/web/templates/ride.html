@@ -291,7 +291,7 @@
     </div>
     <div id="rideDoneWorking" class="ride-done-working" hidden>
         <span class="ride-done-pulse" aria-hidden="true"><span class="spinner"></span></span>
-        <span>Saving your rating and recalculating FTP&hellip;</span>
+        <span>Saving your rating&hellip;</span>
     </div>
     <p id="rideDoneStatus" class="ride-done-status" role="status" aria-live="polite"></p>
     <div class="toolbar ride-confirm-actions">
@@ -2692,8 +2692,8 @@
         } else {
             rate.hidden = false;
             buildRpeButtons(st.activity_id);
-            document.getElementById("rideDoneRateHint").textContent = st.workout_id != null
-                ? "A rating on a verified planned workout tunes your FTP."
+            document.getElementById("rideDoneRateHint").textContent = st.rating_feeds_ftp
+                ? "A rating feeds wattracker's suggestion at your next weekly FTP check."
                 : "Saved with the ride as a subjective effort rating.";
         }
         openDialog(rideDoneDialog);
@@ -2739,21 +2739,12 @@
             var before = data.ftp_before != null ? Math.round(data.ftp_before) + " W \u2192 " : "";
             return msg + " FTP updated: " + before + Math.round(data.ftp_after) + " W.";
         }
-        // Matched to a workout or not, a rating feeds the weekly check.
+        // No rating changes FTP directly. A rating the weekly check reads
+        // feeds its suggestion; any other is kept with the ride.
         if (data.ftp_weekly) {
             return msg + " It feeds wattracker's suggestion at your next weekly FTP check.";
         }
-        if (!data.tunes_ftp) {
-            return msg + " This ride is not matched to a planned workout, so FTP is unchanged.";
-        }
-        if (data.ftp_feedback_applied) {
-            return msg + " FTP recalculated: no change needed.";
-        }
-        if (data.ftp_evidence_banked) {
-            return msg + " FTP unchanged for now: this rating counts toward FTP"
-                + " once enough hard workouts agree.";
-        }
-        return msg + " FTP recalculated: unchanged.";
+        return msg + " FTP is unchanged.";
     }
     // Only a JSON answer about this very rating counts as saved. A session
     // that expired is redirected to the login page, which arrives as a 200

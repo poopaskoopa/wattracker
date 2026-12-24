@@ -840,7 +840,7 @@ def test_activity_rpe_reports_unlinked_ride_runs_no_ftp_feedback(client):
     body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 7}).json()
     assert body == {
         "id": aid, "rpe": 7, "rated": "activity", "tunes_ftp": False,
-        "ftp_feedback_applied": False, "ftp_evidence_banked": False,
+        "ftp_feedback_applied": False,
         "ftp_before": 200.0,
         "ftp_after": 200.0, "ftp_changed": False, "ftp_suggestion": None,
         "ftp_weekly": True,
@@ -891,23 +891,20 @@ def test_activity_rpe_on_an_estimated_ftp_changes_nothing(client, monkeypatch):
     assert db.pending_ftp_suggestion(uid)["id"] == check["suggestion_id"]
 
 
-def test_activity_rpe_reports_feedback_banked_without_enough_evidence(
-    client, monkeypatch,
-):
+def test_activity_rpe_reply_no_longer_says_banked(client, monkeypatch):
+    """#538 review P3: no rating counts toward FTP directly any more, so the
+    reply carries no "banked" claim; ``ftp_weekly`` is the only FTP claim."""
     uid = _register(client)
     now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
     monkeypatch.setattr(importer, "utc_now", lambda: now)
     db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
-    aid, wid = _two_hard_plan_rides(uid, peer_rpe=None)
+    aid, _ = _two_hard_plan_rides(uid, peer_rpe=None)
 
     body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 6}).json()
 
-    assert body["tunes_ftp"] is True
-    assert body["ftp_feedback_applied"] is False
-    # Felt easy on a threshold session: real evidence, waiting for a peer.
-    assert body["ftp_evidence_banked"] is True
+    assert "ftp_evidence_banked" not in body
+    assert body["ftp_weekly"] is True
     assert body["ftp_changed"] is False
-    assert body["ftp_after"] == 200.0
     assert body["ftp_suggestion"] is None
 
 
@@ -933,32 +930,27 @@ def test_activity_rpe_on_manual_ftp_feeds_the_weekly_check(
     assert db.pending_ftp_suggestion(uid) is None
 
 
-def _one_plan_ride(uid, workout_type):
-    plan_id = db.create_plan(uid, "Base", "2026-06-01", 4)
-    aid = _insert(uid, seconds=3600, start="2026-06-10T10:00:00")
-    wid = db.add_plan_workout(
-        plan_id, uid, "2026-06-10", "Workout", workout_type, 3600, 50.0, "<>",
-    )
-    assert db.mark_plan_workout_completed(uid, wid, aid, "2026-06-10", .95, 230.0)
-    return aid
-
-
-@pytest.mark.parametrize("workout_type, rpe", [
-    ("endurance", 3),   # never FTP evidence, however it felt
-    ("threshold", 8),   # neutral for a full threshold dose: moves nothing
+@pytest.mark.parametrize("seconds, watts, feeds", [
+    (3600, 200.0, True),    # an hour at FTP: the RPE signal reads it
+    (3600, 60.0, False),    # IF 0.3: below the signal's intensity floor
+    (900, 200.0, False),    # 15 minutes: too short for the signal
 ])
-def test_activity_rpe_does_not_call_ineligible_ratings_banked(
-    client, monkeypatch, workout_type, rpe,
+def test_activity_rpe_says_weekly_only_when_the_signal_reads_the_ride(
+    client, seconds, watts, feeds,
 ):
+    """#538 review P3: "feeds the weekly check" is claimed exactly when the
+    weekly RPE signal will read the rating (``ftp_estimate.rpe_intensity``),
+    whatever the workout type."""
     uid = _register(client)
-    now = dt.datetime(2026, 6, 15, tzinfo=dt.timezone.utc)
-    monkeypatch.setattr(importer, "utc_now", lambda: now)
-    db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
-    aid = _one_plan_ride(uid, workout_type)
-
-    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": rpe}).json()
-
-    assert body["tunes_ftp"] is True
-    assert body["ftp_feedback_applied"] is False
-    assert body["ftp_evidence_banked"] is False
-    assert body["ftp_changed"] is False
+    db.save_user_settings(uid, {"ftp": 200})
+    aid = db.insert_activity(uid, {
+        "dedup_hash": f"signal-{seconds}-{watts}", "filename": "ride.fit",
+        "start_time": "2026-06-10T10:00:00", "duration_s": seconds,
+        "distance_m": 1000.0, "avg_power": watts, "avg_hr": 140.0,
+        "np": watts, "if_": watts / 200, "tss": 50.0,
+        "streams": {"time": [None] * seconds, "power": [watts] * seconds},
+    })
+    detail = client.get(f"/api/activity/{aid}").json()
+    assert detail["rating_feeds_ftp"] is feeds
+    body = client.post(f"/api/activity/{aid}/rpe", json={"rpe": 5}).json()
+    assert body["ftp_weekly"] is feeds

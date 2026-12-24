@@ -596,6 +596,21 @@ def implied_intensity(rpe: float, duration_s: float, scale: float = RPE_SCALE) -
     return (float(rpe) / (scale * hours ** RPE_HOURS_EXPONENT)) ** (1.0 / RPE_IF_EXPONENT)
 
 
+def rpe_intensity(
+    duration_s: float, power: Sequence, current: float
+) -> Optional[float]:
+    """The ride's IF if its rating can enter ``rpe_signal``, else None.
+
+    A rating counts only on a ride of 20+ minutes with a power channel and real
+    intensity against the training FTP. Shared with the ride-rating replies so
+    they say "feeds the weekly check" exactly when it will.
+    """
+    if duration_s < RPE_MIN_DURATION_S or not _has_channel(power):
+        return None
+    intensity = normalized_power(_zeroed(clean_power(power))) / current
+    return intensity if intensity >= RPE_MIN_IF else None
+
+
 def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Signal:
     """FTP from how hard rides felt against how hard they should have felt.
 
@@ -615,11 +630,8 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
     for ride in rides:
         if ride.rpe is None or not 1 <= int(ride.rpe) <= 10:
             continue
-        if ride.duration_s < RPE_MIN_DURATION_S or not _has_channel(ride.power):
-            continue
-        npw = normalized_power(_zeroed(clean_power(ride.power)))
-        intensity = npw / current
-        if intensity < RPE_MIN_IF:
+        intensity = rpe_intensity(ride.duration_s, ride.power, current)
+        if intensity is None:
             continue
         rpe = int(ride.rpe)
         hours = ride.duration_s / 3600.0

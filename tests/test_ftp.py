@@ -76,7 +76,7 @@ def test_the_sweep_leaves_a_stale_estimated_ftp_frozen(user_id, monkeypatch):
     assert db.ftp_history_list(user_id) == [
         {"date": last, "ftp_watts": 200.0, "source": "estimated"}
     ]
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(200.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(200.0)
 
 
 def test_the_sweep_never_seeds_a_first_ftp(user_id, monkeypatch):
@@ -125,7 +125,7 @@ def test_the_live_estimate_reads_a_zwift_ramp_test(user_id):
         },
     )
 
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(228.0, abs=0.5)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(228.0, abs=0.5)
     assert db.latest_ftp(user_id) is None
 
 
@@ -143,7 +143,7 @@ def test_recent_best_effort_ftp_is_undecayed_90_day_estimate(user_id):
     )
 
     assert importer.recent_best_effort_ftp(user_id, now=now) == pytest.approx(237.5)
-    assert importer.current_ftp(user_id, now=now) < 285.0
+    assert importer.scoring_ftp(user_id, now=now) < 285.0
 
 
 def test_recent_best_effort_ftp_is_zero_without_usable_power(user_id):
@@ -200,30 +200,30 @@ def test_estimate_decays_after_layoff_anchored_at_now(user_id):
     effort = now - dt.timedelta(days=33)
     _insert_activity(user_id, effort.isoformat(), power_watts=300.0)
     expected = _decayed(300.0, effort, now, [effort])
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(expected, abs=0.5)
-    assert importer.current_ftp(user_id, now=now) > 250.0
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(expected, abs=0.5)
+    assert importer.scoring_ftp(user_id, now=now) > 250.0
 
 
 def test_current_ftp_precedence(user_id):
     now = dt.datetime(2026, 7, 1, 12, 0)
     _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(), power_watts=300.0)
     # No history, no override -> estimate (~285, minus a fraction for staleness).
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(285.0, abs=1.5)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(285.0, abs=1.5)
     # A manual history row now wins.
     db.add_ftp_entry(user_id, now.date().isoformat(), 260.0, "manual")
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(260.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(260.0)
     # An explicit Rider Profile override wins over history.
     db.set_user_ftp_override(user_id, 275.0)
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(275.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(275.0)
     db.set_user_ftp_override(user_id, None)
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(260.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(260.0)
 
 
 def test_settings_ftp_override_used_before_estimate(user_id):
     now = dt.datetime(2026, 7, 1, 12, 0)
     _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(), power_watts=300.0)
     db.save_user_settings(user_id, {"ftp": 270.0})
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(270.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(270.0)
 
 
 def test_ftp_history_isolated_per_user():

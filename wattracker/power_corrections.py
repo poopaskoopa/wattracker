@@ -229,7 +229,7 @@ def _recovered_ftp(activity: dict, user_id: int) -> float:
         if recovered is not None and recovered > 0:
             return recovered
     try:
-        current = _number(importer.current_ftp(user_id))
+        current = _number(importer.scoring_ftp(user_id))
     except (TypeError, ValueError, OverflowError):
         # A stream so malformed the estimator cannot even coerce it; the audit
         # column still needs a number and nothing here is used to score.

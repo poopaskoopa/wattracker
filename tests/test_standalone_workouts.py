@@ -692,7 +692,7 @@ def test_a_ramp_test_after_a_legacy_batch_survives_a_correction(user_id):
 
     assert db.ftp_history_list(user_id) == history
     assert db.latest_ftp_check(user_id) is None
-    assert importer.current_ftp(user_id) == pytest.approx(251.0)
+    assert importer.scoring_ftp(user_id) == pytest.approx(251.0)
 
 
 def test_plan_ratings_never_change_ftp(user_id):
@@ -1086,7 +1086,7 @@ def test_accepting_a_suggestion_writes_it_as_the_manual_value(user_id):
         assert "wattracker's suggestion" not in response.text
 
     assert db.get_user_settings(user_id)["ftp"] == 247
-    assert importer.current_ftp(user_id) == 247.0
+    assert importer.scoring_ftp(user_id) == 247.0
     assert db.pending_ftp_suggestion(user_id) is None
     # Still nothing automatic: the estimated history row was never touched,
     # and the accepted value is recorded as the rider's own (#540 rev 7).
@@ -1236,7 +1236,7 @@ def test_an_out_of_range_suggestion_is_refused_rather_than_clamped(user_id):
         assert response.status_code == 200
 
     assert db.get_user_settings(user_id)["ftp"] == before
-    assert importer.current_ftp(user_id) != 1.0
+    assert importer.scoring_ftp(user_id) != 1.0
 
 
 def test_a_refused_suggestion_is_recorded_as_rejected(user_id):

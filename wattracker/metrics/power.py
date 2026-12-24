@@ -220,7 +220,8 @@ FTP_ASSERTION_MAX_WATTS = 700.0
 # ftp_history as source='estimated' makes an invented number indistinguishable
 # from an analysed one for every later reader - the same class of defect as
 # #44/#54/#60. Nothing writes it to ftp_history; it is resolved at read time by
-# current_ftp when there is genuinely nothing to resolve, which means it also
+# scoring_ftp (and run at by a no-FTP ramp test or Simulate) when there is
+# genuinely nothing to resolve, which means it also
 # disappears by itself the moment a real ride or a rider assertion exists.
 #
 # 200 W is the conventional mid-range adult cyclist FTP and is only ever a

@@ -662,8 +662,8 @@ function renderZoneSummary(targetId, summary, unit) {
 
 // Type-aware perceived-exertion (RPE) control on the activity detail page.
 // A ride matched to a verified plan/standalone workout drives that workout's
-// rating (feeding the FTP estimate); an unmatched ride stores a subjective
-// rating on the activity itself and does not affect FTP.
+// rating; an unmatched ride stores a subjective rating on the activity itself.
+// Either feeds the weekly FTP check when the server says it will.
 function renderActivityRpe(activityId, detail) {
     const section = document.getElementById("rpeSection");
     if (!section) return;
@@ -681,10 +681,13 @@ function renderActivityRpe(activityId, detail) {
             ? "/api/plan/workout/" + linked.id + "/rpe"
             : "/api/standalone-workout/" + linked.id + "/rpe";
         hint.textContent = "Matched to your planned “" + linked.name +
-            "” — this rating tunes your FTP estimate (10 = too hard).";
+            "” (10 = too hard).";
     } else {
         endpoint = "/api/activity/" + activityId + "/rpe";
         hint.textContent = "Subjective effort rating for this ride.";
+    }
+    if (detail.rating_feeds_ftp) {
+        hint.textContent += " A rating feeds wattracker's suggestion at your next weekly FTP check.";
     }
     let current = matched ? (linked.rpe || null) : (detail.rpe || null);
 

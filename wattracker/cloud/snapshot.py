@@ -1953,7 +1953,7 @@ def _finite_positive(value: object) -> Optional[float]:
 def _current_ftp_watts(conn: sqlite3.Connection, user_id: int) -> Optional[float]:
     """The FTP the desktop would show, read on a read-only connection.
 
-    Precedence mirrors :func:`wattracker.ingest.importer.current_ftp` for its
+    Precedence mirrors :func:`wattracker.ingest.importer.scoring_ftp` for its
     first two steps -- the rider's manual override, then the newest
     ``ftp_history`` row -- and deliberately stops there.  The third step is a
     live detraining-decayed *estimate*, which needs ``init_db()`` and a write

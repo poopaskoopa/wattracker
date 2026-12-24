@@ -53,6 +53,9 @@
         {% if banner.race_note %}
         <span class="status-detail muted">{{ banner.race_note }}</span>
         {% endif %}
+        {% if banner.ftp_note %}
+        <span class="status-detail muted">{{ banner.ftp_note }}</span>
+        {% endif %}
     </span>
 </section>
 
@@ -76,8 +79,13 @@
 </div>
 
 <section class="cards dash-tiles">
-    <div class="card dash-tile-ftp" title="Training FTP — your inactivity-adjusted FTP estimate; it drives workout targets and training zones.">
-        <span class="label">Training FTP</span><span class="value">{{ state.ftp }} W</span>
+    <div class="card dash-tile-ftp" title="Training FTP — the FTP you entered or measured with a ramp test; it drives workout targets and training zones.">
+        <span class="label">Training FTP</span>
+        {% if state.ftp is none %}
+        <span class="value dash-no-ftp" id="dashNoFtp">No FTP yet: <a href="/profile">take a ramp test or enter one</a></span>
+        {% else %}
+        <span class="value">{{ state.ftp }} W</span>
+        {% endif %}
         {% set badge = ftp_check.badge if ftp_check else none %}
         {% if badge %}
         <span class="ftp-check-badge ftp-check-badge-{{ badge.direction }}"

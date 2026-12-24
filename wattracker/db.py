@@ -3908,8 +3908,7 @@ def set_activity_rpe(
     """Set a subjective perceived-exertion rating directly on an activity.
 
     Used only for rides not matched to a verified plan/standalone workout;
-    matched rides route their rating through the workout so it feeds the FTP
-    loop. Scoped to the user; returns True when a row was updated.
+    matched rides route their rating through the workout. Scoped to the user; returns True when a row was updated.
     """
     owned = conn is None
     if owned:

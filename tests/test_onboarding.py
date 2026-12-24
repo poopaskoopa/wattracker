@@ -598,7 +598,7 @@ def test_setup_upload_uses_one_ftp_snapshot_for_batch(client, monkeypatch):
 
     monkeypatch.setattr(
         importer,
-        "current_ftp",
+        "scoring_ftp",
         lambda user_id: ftp_calls.append(user_id) or 245.0,
     )
     monkeypatch.setattr(
@@ -663,7 +663,7 @@ def test_estimated_choice_is_refused_and_keeps_a_previous_manual_override(
     })
     assert response.status_code == 400
     assert db.get_user_settings(uid)["ftp"] == pytest.approx(275)
-    assert importer.current_ftp(uid) == pytest.approx(275)
+    assert importer.scoring_ftp(uid) == pytest.approx(275)
 
 
 def test_confirming_the_prefilled_estimate_stores_it_as_manual(client, monkeypatch):

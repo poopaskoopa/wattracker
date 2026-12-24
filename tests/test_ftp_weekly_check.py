@@ -411,7 +411,7 @@ def test_check_files_a_suggestion_and_never_applies_it(user_id):
     assert pending["suggested_ftp"] == row["proposed_ftp"]
     # Nothing moved: the rider decides.
     assert db.get_user_settings(user_id)["ftp"] == CURRENT
-    assert float(importer.current_ftp(user_id)) == CURRENT
+    assert float(importer.scoring_ftp(user_id)) == CURRENT
 
 
 def test_unchanged_check_files_no_suggestion_but_is_recorded(user_id):
@@ -531,7 +531,7 @@ def test_manual_ftp_overwrites_and_resets_weekly_clock(client):
     _check(client.uid, "up", 247.0, checked=six_days_ago)
     assert ftp_check.weekly_check_due(client.uid, utc_now() + dt.timedelta(days=1))
     client.post("/profile/ftp", data={"ftp": "255"})
-    assert float(importer.current_ftp(client.uid)) == 255.0
+    assert float(importer.scoring_ftp(client.uid)) == 255.0
     latest = db.latest_ftp_check(client.uid)
     assert latest["kind"] == "reset" and latest["current_ftp"] == 255.0
     # The weekly proposal is stale: the rider's number replaced it.
@@ -629,7 +629,7 @@ def test_manual_ftp_during_the_estimate_discards_the_check(
     assert len(rows) == (2 if earlier else 1)
     assert rows[-1]["kind"] == "reset" and rows[-1]["current_ftp"] == 255.0
     assert db.pending_ftp_suggestion(client.uid) is None
-    assert float(importer.current_ftp(client.uid)) == 255.0
+    assert float(importer.scoring_ftp(client.uid)) == 255.0
 
 
 def test_ramp_test_accepted_during_the_estimate_discards_the_check(
@@ -1049,7 +1049,7 @@ def test_profile_reset_restarts_the_clock_and_retires_the_suggestion(client):
     client.post("/ftp-suggestion", data={
         "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
     })
-    assert float(importer.current_ftp(client.uid)) == 230.0
+    assert float(importer.scoring_ftp(client.uid)) == 230.0
 
 
 def test_profile_reset_refuses_to_leave_the_rider_without_an_ftp(client):
@@ -1623,7 +1623,7 @@ def test_auto_estimated_rider_is_left_alone_and_asked_once(estimated_client):
     assert ftp_check.confirm_prompt(uid) == {"ftp": 232}
     html = estimated_client.get("/").text
     assert "Confirm your FTP: 232 W" in html
-    assert importer.current_ftp(uid) == pytest.approx(231.6)   # nothing changed
+    assert importer.scoring_ftp(uid) == pytest.approx(231.6)   # nothing changed
 
 
 def test_confirming_makes_the_ftp_the_riders_own(estimated_client):
@@ -1674,7 +1674,7 @@ def test_the_prompt_stays_and_the_estimate_is_frozen_until_answered(
     assert db.ftp_history_list(uid) == [
         {"date": "2026-12-01", "ftp_watts": 231.6, "source": "estimated"}
     ]
-    assert importer.current_ftp(uid) == pytest.approx(231.6)
+    assert importer.scoring_ftp(uid) == pytest.approx(231.6)
     assert importer.has_ftp_basis(uid)
     with estimated_client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
         assert ws.receive_json()["status"] == "workout"

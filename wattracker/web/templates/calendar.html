@@ -415,7 +415,9 @@
         $("wmTitle").textContent = detail.name;
         $("wmMeta").textContent =
             detail.date + " · " + detail.type + " · " + fmtDur(detail.duration_s) +
-            " · est. TSS " + detail.tss + " · targets at FTP " + detail.ftp + " W" +
+            " · est. TSS " + detail.tss +
+            (detail.ftp == null ? " · no FTP yet, so no watt targets"
+                                : " · targets at FTP " + detail.ftp + " W") +
             (detail.adapted ? " · adapted (" + detail.adapted + ")" : "");
         $("wmDesc").textContent = detail.description || "";
         $("wmError").hidden = true;

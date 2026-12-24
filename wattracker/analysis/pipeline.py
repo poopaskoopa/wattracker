@@ -8,7 +8,7 @@ import bisect
 
 from .. import db
 from ..timeutil import parse_naive, to_user_timezone, utc_now
-from ..ingest.importer import current_ftp
+from ..ingest.importer import training_ftp
 from ..metrics.power import (
     detraining_factor,
     FTP_DECAY_GRACE_DAYS,
@@ -58,7 +58,8 @@ def _safe_cp(mmp: Dict[int, float]) -> Tuple[Optional[float], Optional[float]]:
 def build_state(user_id: int) -> TrainingState:
     """Compute the current TrainingState for a user from the database."""
     db.init_db()
-    ftp = current_ftp(user_id)
+    # None for a rider with no FTP of their own: never the live estimate.
+    ftp = training_ftp(user_id)
 
     # Load / CTL-ATL-TSB
     load = compute_load(daily_tss_series(db.daily_tss(user_id)))

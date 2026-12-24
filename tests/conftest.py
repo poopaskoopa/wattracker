@@ -208,6 +208,33 @@ def isolated_env(tmp_path, monkeypatch):
         )
 
 
+RIDER_FTP = 250.0
+
+
+@pytest.fixture()
+def rider_has_ftp(monkeypatch):
+    """Every rider in the test has a training FTP (``RIDER_FTP``) unless one
+    is stored.
+
+    Plans, adaptation and reflow need a training FTP and refuse without one
+    (#540 revision 8). Tests about plan mechanics, not FTP, opt in with
+    ``pytestmark = pytest.mark.usefixtures("rider_has_ftp")`` instead of each
+    storing an FTP for every rider they create.
+    """
+    from wattracker.analysis import pipeline
+    from wattracker.ingest import importer
+    from wattracker.prescribe import adapt, reflow
+
+    real = importer.training_ftp
+
+    def training_ftp(user_id, path=None):
+        stored = real(user_id, path=path)
+        return RIDER_FTP if stored is None else stored
+
+    for module in (importer, pipeline, adapt, reflow):
+        monkeypatch.setattr(module, "training_ftp", training_ftp)
+
+
 @pytest.fixture()
 def home_dir(tmp_path):
     """The sandboxed HOME (see isolated_env).

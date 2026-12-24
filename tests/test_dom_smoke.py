@@ -177,6 +177,12 @@ def live_server(tmp_path):
         session_cookie = c.cookies["wattracker_session"]
         uid = db.get_user_by_username(USERNAME)["id"]
         _seed_activities(uid, today)
+        # A training FTP to build the plan below against (#540 revision 8:
+        # no FTP, no plan). An old history row rather than the override, so
+        # tests of the setup prefill and the confirm prompt still start from
+        # a rider who never typed one.
+        db.add_ftp_entry(uid, (today - dt.timedelta(days=400)).isoformat(),
+                         250.0, "manual")
         detail_activity_id = db.insert_activity(
             uid,
             {
@@ -1304,7 +1310,7 @@ def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
     # Held in flight: the working state with its animation is on screen.
     page.wait_for_selector("#rideDoneWorking:not([hidden])")
-    assert "recalculating" in page.locator("#rideDoneWorking").inner_text().lower()
+    assert "saving your rating" in page.locator("#rideDoneWorking").inner_text().lower()
     assert page.evaluate(
         "getComputedStyle(document.querySelector('.ride-done-pulse .spinner'))"
         ".animationName") == "ride-spin"
@@ -1548,13 +1554,15 @@ def test_ride_finish_late_failure_from_a_previous_ride_cannot_retry_it(
 
 
 @pytest.mark.parametrize("banked", [False, True])
-def test_ride_finish_says_banked_only_for_eligible_evidence(
+def test_ride_finish_never_says_a_rating_counts_toward_ftp(
     page, live_server, console_errors, banked
 ):
+    """#538 review P3: no rating changes FTP directly, so even a server still
+    sending the old ``ftp_evidence_banked`` flag gets no "counts toward FTP"."""
     _open_ride_for_finish(page, live_server)
     page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
         _FTP_MOVED, ftp_feedback_applied=False, ftp_after=200.0,
-        ftp_changed=False, ftp_evidence_banked=banked))
+        ftp_changed=False, ftp_weekly=False, ftp_evidence_banked=banked))
     _deliver(page, _FINISHED_FRAME)
     page.wait_for_selector("#rideDoneDialog[open]")
     page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
@@ -1564,10 +1572,29 @@ def test_ride_finish_says_banked_only_for_eligible_evidence(
         "() => document.getElementById('rideDoneStatus').textContent"
         ".includes('RPE 6/10 saved.')")
     status = page.locator("#rideDoneStatus").inner_text()
-    assert ("counts toward FTP" in status) is banked
-    assert "banked" not in status
-    assert "unchanged" in status
-    _assert_clean(console_errors, "/ride banked copy")
+    assert "counts toward" not in status
+    assert "tunes" not in status
+    assert "weekly FTP check" not in status
+    assert "FTP is unchanged." in status
+    _assert_clean(console_errors, "/ride no counts-toward copy")
+
+
+@pytest.mark.parametrize("feeds", [False, True])
+def test_ride_finish_hint_claims_the_weekly_check_only_when_it_will(
+    page, live_server, console_errors, feeds
+):
+    """#538 review P3: the hint used to say "A rating on a verified planned
+    workout tunes your FTP." for every saved ride with a workout_id, an
+    endurance ride included. It now follows the server's ``rating_feeds_ftp``.
+    """
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, dict(_FINISHED_FRAME, rating_feeds_ftp=feeds))
+    page.wait_for_selector("#rideDoneDialog[open]")
+    hint = page.locator("#rideDoneRateHint").inner_text()
+    assert "tunes" not in hint
+    assert ("feeds wattracker's suggestion at your next weekly FTP check"
+            in hint) is feeds
+    _assert_clean(console_errors, "/ride rating hint")
 
 
 def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
