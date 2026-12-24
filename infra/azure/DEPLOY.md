@@ -100,7 +100,8 @@ updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
 the parameter file byte-for-byte. These checks and the focused tests are the
-only verification performed when this section was written.
+only verification performed in this environment; no Azure command or live
+subscription deployment has been run here.
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:

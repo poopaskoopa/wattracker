@@ -269,8 +269,7 @@ of the matching `openssl` command in 3B.
 version command failed`, because the running apps still hold the old one.
 Restart the active revision of both container apps in the Azure portal, then
 run `admin version` yourself. Also check that `readImage` and `syncImage` in
-the parameter file still match what is deployed: a failed run puts the old
-values back.
+the parameter file still match what is deployed.
 
 If the container apps **environment** was recreated, the address may have
 changed. Go to [3C](#3c-if-the-cloud-address-changed).
