@@ -1543,7 +1543,7 @@ def test_rides_felt_harder_but_heart_rate_normal_is_no_drop():
     est = _drop_week(hr_off=0, rpe=_expected_rpe() + 3)
     assert _signal(est, "rpe").estimate < CURRENT          # ratings say down
     assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
-    assert est.reasons[0] == "Rides felt harder, but heart rate is normal — no drop."
+    assert est.reasons[0] == "Rides felt harder, but heart rate does not confirm it — no drop."
 
 
 def test_heart_rate_higher_but_rides_felt_normal_is_no_drop():
@@ -1757,7 +1757,7 @@ def test_a_held_back_drop_does_not_also_cite_the_floor():
     ]
     est = fe.blend(250.0, signals, holds=[250.0, 250.0])
     assert est.direction == "unchanged" and est.proposed_ftp == 250.0
-    assert est.reasons[0] == "Rides felt harder, but heart rate is normal — no drop."
+    assert est.reasons[0] == "Rides felt harder, but heart rate does not confirm it — no drop."
     assert not any("for 20 min" in reason for reason in est.reasons)
 
 

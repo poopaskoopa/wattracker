@@ -154,7 +154,7 @@ def test_heart_rate_the_same_cannot_confirm_a_drop(drift):
     hr = next(s for s in est.signals if s.name == "hr_efficiency")
     assert hr.estimate == pytest.approx(240)
     assert "the same" in hr.reason and "%" not in hr.reason
-    assert est.reasons[0] == "Rides felt harder, but heart rate is normal — no drop."
+    assert est.reasons[0] == "Rides felt harder, but heart rate does not confirm it — no drop."
 
 
 @pytest.mark.parametrize("expected", [4.9, 4.95])

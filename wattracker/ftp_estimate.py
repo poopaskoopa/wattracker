@@ -522,6 +522,13 @@ def hr_efficiency_signal(
             shift = 0.0
             detail = ("at matched power your heart rate is the same as 2-7 "
                       "weeks ago")
+        elif -mean_resid * shift <= 0:
+            # The mean bpm offset and the mean per-ride shift in watts can
+            # disagree on the sign: each ride's bpm is turned into a share of
+            # its own power, so rides at different powers weigh differently in
+            # the two. A signal must not say "lower" and point down: hold.
+            shift = 0.0
+            detail = None
         else:
             detail = (f"at matched power your heart rate is "
                       f"{abs(mean_resid):.0f} bpm "
@@ -550,13 +557,20 @@ def hr_efficiency_signal(
         notes += (f"; {excluded} ride{'s' if excluded != 1 else ''} more than "
                   f"{limit} off left out as a sensor fault or illness")
 
+    if detail is None:
+        return Signal("hr_efficiency", float(current), 0.5 * conf,
+                      f"Heart rate: the {len(kept)} recent rides do not agree "
+                      f"on a direction at matched power; holding{notes}.",
+                      rides=total, agreeing=0)
+
     # Only rides with normal heart rate can agree on a direction, and only
     # when their own offset is big enough to point one (it rounds to >= 1 bpm).
     def _points(r) -> bool:
         if r[5] != "clean":
             return False
         if r[3] is not None:
-            return abs(r[3]) >= HR_POINT_MIN_BPM and -r[3] * shift > 0
+            # The ride's own bpm offset, on the same side as the mean's.
+            return abs(r[3]) >= HR_POINT_MIN_BPM and r[3] * mean_resid > 0
         return abs(r[4]) >= HR_POINT_MIN_EF and r[4] * shift > 0
 
     agreeing = sum(1 for r in kept if _points(r))
@@ -877,7 +891,10 @@ def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
             return ("Rides felt harder, but heart rate was set aside this week "
                     "(heat, illness or a sensor fault?), so nothing confirms "
                     "it — no drop.")
-        return "Rides felt harder, but heart rate is normal — no drop."
+        if hr.estimate > current:
+            return ("Rides felt harder, but heart rate is lower at matched "
+                    "power — no drop.")
+        return "Rides felt harder, but heart rate does not confirm it — no drop."
     if hr_down:
         if rpe is None or rpe.estimate is None:
             return ("Heart rate is higher at matched power, but there are not "
