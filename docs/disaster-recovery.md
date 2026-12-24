@@ -5,7 +5,7 @@ WatTracker up for the first time.
 
 | What happened | Do this |
 |---|---|
-| New or wiped computer | [1. Desktop](#1-desktop-app-and-your-data), then [4. Connect](#4-connect-a-desktop-to-the-cloud), then [5. Phone](#5-phone) |
+| New or wiped computer (if lost or stolen, [cut the old one off](#lost-or-stolen-phone) first) | [1. Desktop](#1-desktop-app-and-your-data), then [4. Connect](#4-connect-a-desktop-to-the-cloud), then [5. Phone](#5-phone) |
 | **Phone lost or stolen** | [Cut it off now](#lost-or-stolen-phone), then [5. Phone](#5-phone) for the new one |
 | New or wiped phone, old one accounted for | [5. Phone](#5-phone) only |
 | Cloud apps broken, storage intact | [3A](#3a-redeploy-storage-intact) |
@@ -37,7 +37,12 @@ do not survive losing the computer. Keep copies somewhere else.
 | `WATTRACKER_OPERATOR_TOKEN` (cloud owner) | Password manager | Generate a new one and redeploy |
 | `WATTRACKER_BUDGET_HOOK_TOKEN` (cloud owner) | Password manager | Set a new one on the Function App |
 | Azure subscription ID, resource group, read app address, Function App name, both storage account names (cloud owner) | Password manager, as a note | Look them up in the Azure portal |
+| **Which installation handle is whose** (cloud owner) | Nowhere, until you [write it down](#which-handle-is-whose) | You cannot safely cut off one lost phone or computer |
 | Azure, GitHub, Apple and Google Play sign-ins, with 2FA recovery codes (cloud owner) | Password manager | You cannot redeploy or ship apps |
+
+**Cloud owner: write down whose handle is whose now, before anything is lost.**
+The cloud does not record it, and you cannot reliably work it out later. See
+[Which handle is whose](#which-handle-is-whose).
 
 To copy the data folder, click **Settings > Backups > Back up now**, **quit
 WatTracker** (and run `./stop.sh` if you started it with `./start.sh`), then copy it.
@@ -278,27 +283,108 @@ read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOK
 - If the cloud accepts only Cloudflare, `READ_APP_HOST` is your custom domain
   everywhere in this guide, including the address you give riders. The Azure
   hostname answers `403`; restarting the apps does not fix that.
-- The list shows no names or dates. Run it before and after each enrollment: the
-  handle that appears is the new one. Write down whose it is.
-- <a id="find-the-old-handle"></a>**To find a rider's old handle,** use those
-  notes. **Without notes, be careful: the list cannot tell you whose a handle
-  is, and revoking cannot be undone.** Rule out the handle that appeared at the
-  new enrollment and any you know belong to other riders. If one `active` handle
-  remains, that is the old one.
-  - **Several remain, and a phone was lost or stolen:** revoke them all now. This
-    may also cut off riders who did nothing wrong, so warn everyone.
-  - **Several remain, and no phone is missing:** do not guess. Leave them until
-    you can work out whose they are.
-  - **A rider cut off by mistake** still sees **Enrolled**, but with `cloud sync
-    failed (401)`. They need a new invitation, and must then remove and pair
-    every phone again.
 - Revoking cuts off that desktop and all its phones. It does not delete their
   cloud data, and a revoked desktop can no longer delete it either.
-- **If the operator token leaks,** replace it: someone holding it can enroll
-  themselves and revoke everyone. Follow [3A](#3a-redeploy-storage-intact)
-  with a new token, wait 15 minutes for any stolen invitation to expire, then
-  revoke every handle you do not recognise. The list shows at most 64 rows,
-  revoked ones included.
+- Revoking cannot be undone.
+
+### Which handle is whose
+
+**The list shows at most 64 installations, and revoked ones count.** It has no
+names or dates, gives no warning when it is cut short, and has no second page.
+Count the rows first:
+
+```sh
+.venv/bin/python -m wattracker.cloud.admin list-installations | grep -o operator_handle | wc -l
+```
+
+- **64 rows: treat the list as incomplete.** The installation you want may be
+  hidden, so never pick a handle from this list.
+- **Fewer than 64:** the list is complete, but it still cannot tell you whose a
+  handle is.
+- **0 rows** usually means the command failed. Run it without the `| grep` part.
+
+**Write each handle down when it is created.** Enroll one desktop at a time, and
+let any other unused invitation expire first (15 minutes). List before and after. If both
+lists have fewer than 64 rows and exactly one handle is new, write it down with
+the rider's name and the date. If two are new, revoke those two and enroll both
+riders again, one at a time.
+
+**No notes yet?** If you have only ever invited one rider, the list has fewer than
+64 rows and exactly one handle is `active`, that handle is theirs. Otherwise have
+the riders enroll again one at a time, and note each new handle.
+
+<a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is
+in your notes, or the list has fewer than 64 rows and your notes name the owner of
+every other `active` handle **and** you are certain that only this rider is missing
+from them. One `active` handle being left over is not proof by itself. A handle in
+your notes can be revoked even when the list does not show it.
+
+**Otherwise you do not know which one it is. Do not guess.** If a phone or computer
+is missing, [contain it](#contain-a-missing-device). If not, leave it.
+
+### After revoking, check it was the right one
+
+1. The command must print `"status": "revoked"` with the handle from your notes.
+2. **Every other rider:** with cloud sync on, click **Settings > Cloud sync >
+   Generate pairing code**. They must get a code. If one does not, you revoked the
+   wrong installation: that rider needs a new invitation and must pair every phone
+   again, and the missing device **still works**, so
+   [contain it](#contain-a-missing-device). (Their desktop still says **Enrolled**,
+   and shows `cloud sync failed (401)` only once there is something new to upload.)
+3. **The affected rider:** if their desktop has not enrolled again, **Generate
+   pairing code** must now fail. If they still have another phone paired from the
+   same installation, it must stop updating.
+4. **If step 3 is not possible,** because only the missing device used that
+   installation, nothing can test it directly. Rely on it only if the handle came
+   from your notes and step 2 passed. Otherwise treat it as not cut off.
+
+### Contain a missing device
+
+Use this when a phone or computer is missing and you cannot tell which handle to
+revoke. It stops the cloud for **everyone**: no phone can read, no desktop can
+upload. Desktops keep working on their own data. Anything the missing phone already
+downloaded stays on it.
+
+1. [Turn the public API off](#kill-switch). It stays off until you turn it on;
+   nothing turns it on by itself.
+2. While it is off, `list-installations`, `invite` and `revoke-installation` do not
+   work, and a revoke misleadingly says `no such installation`. So look for your
+   notes and have your commands ready first.
+3. **If you find the handle:** turn the API on, revoke at once, then
+   [check](#after-revoking-check-it-was-the-right-one). The missing device can read
+   from the moment the API is on until the revoke succeeds. If any
+   check fails, turn it off again.
+4. **If you cannot find it,** either stay off, or start everyone again. Both ways
+   below cut off **every** desktop and phone: each rider then needs a new
+   invitation, one at a time, and must pair every phone again. Warn them first.
+   - **Fewer than 64 rows:** turn the API on, list, and revoke every `active`
+     handle. List again: there must be fewer than 64 rows and none `active`.
+     The missing device can read until its own handle is revoked.
+   - **64 rows:** no command can show or revoke a hidden, unrecorded installation.
+     The only way is new, empty storage: with the API still off, put a new unused
+     `storageName` in the parameter file and follow
+     [3B](#3b-rebuild-from-nothing), creating only what is missing. The new storage
+     starts with the API on and knows no old device. Not tested. The old storage
+     account still holds riders' data; delete it once everyone is back.
+
+### If the operator token leaks
+
+Someone holding it can enroll themselves and revoke everyone. They cannot read
+other riders' data with it, or turn the public API back on.
+
+1. [Turn the public API off](#kill-switch), so the token stops working.
+2. Follow [3A](#3a-redeploy-storage-intact) with a new token. `admin version` works
+   while the API is off.
+3. Wait 15 minutes for any stolen invitation to expire, then turn the API on.
+4. Count the rows and list. **The 64-row limit applies here too.** Only if there are
+   fewer than 64, and your notes name the handle of every real rider, is any other
+   `active` handle the intruder's: revoke it, then
+   [check](#after-revoking-check-it-was-the-right-one). A rider the intruder revoked
+   needs a new invitation.
+5. Otherwise you cannot tell the intruder from a rider. Do not guess: turn the API
+   off again and use step 4 of [Contain a missing device](#contain-a-missing-device).
+   Leaving an unknown installation in place does not expose riders' data, but it can
+   use your storage and budget.
 
 ### What invitations do not stop
 
@@ -476,23 +562,47 @@ Otherwise, if the address differs:
 
 ### Kill switch
 
-It does not reset itself, even in a new month. While it is on, `invite`,
+The budget turns the public API off by itself. You can also turn it off to
+[contain a missing device](#contain-a-missing-device). It does not reset itself,
+even in a new month, and redeploying does not clear it. While the API is off, `invite`,
 `list-installations` and `revoke-installation` fail with misleading errors.
-Find out what spent the money first, then clear it:
+
+Set up first, in one terminal:
 
 ```sh
 az login
 az account set --subscription 'YOUR_SUBSCRIPTION_ID'
 export RESOURCE_GROUP='YOUR_RESOURCE_GROUP'
 export FUNCTION_APP_NAME='YOUR_FUNCTION_APP'
+export WATTRACKER_CLOUD_READ_ENDPOINT='https://READ_APP_HOST'
 read -rs WATTRACKER_BUDGET_HOOK_TOKEN
 FUNCTION_HOST="$(az functionapp show --name "$FUNCTION_APP_NAME" \
   --resource-group "$RESOURCE_GROUP" --query properties.defaultHostName --output tsv)"
 FUNCTION_HOST_KEY="$(az functionapp keys list --name "$FUNCTION_APP_NAME" \
   --resource-group "$RESOURCE_GROUP" --query functionKeys.default --output tsv)"
-curl --fail-with-body --request POST "https://$FUNCTION_HOST/budget/clear" \
+```
+
+**Turn the public API off:**
+
+```sh
+curl --fail-with-body --request POST --data '' "https://$FUNCTION_HOST/budget/disable-public-api" \
+  --header "x-functions-key: $FUNCTION_HOST_KEY"
+```
+
+**Turn it back on.** If the budget turned it off, find out what spent the money
+first:
+
+```sh
+curl --fail-with-body --request POST --data '' "https://$FUNCTION_HOST/budget/clear" \
   --header "x-functions-key: $FUNCTION_HOST_KEY" \
   --header "X-Wattracker-Budget-Token: $WATTRACKER_BUDGET_HOOK_TOKEN"
+```
+
+Each must print `{"status":"ok"}` and takes up to 30 seconds to apply. **Check it,**
+repeating until it prints `503` for off or `404` for on:
+
+```sh
+curl --silent --output /dev/null --write-out '%{http_code}\n' "$WATTRACKER_CLOUD_READ_ENDPOINT/api/v1/context"
 ```
 
 The same 503 appears when the apps cannot read their storage. If it continues
@@ -501,26 +611,29 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 
 ## 4. Connect a desktop to the cloud
 
-1. **Owner:** run `admin invite` and send the rider the invitation and the
-   read endpoint privately. The invitation works once, for 15 minutes.
+1. **Owner:** list the installations, then run `admin invite` and send the rider
+   the invitation and the read endpoint privately. The invitation works once, for
+   15 minutes. Enroll one desktop at a time.
 2. **Rider:** in **Settings > Cloud sync**, fill in **Cloud read endpoint** and
    **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
    cloud settings**.
 3. Wait for **Last successful push** to show a time. Sync runs every 15
    minutes.
+4. **Owner:** list again and
+   [write down the new handle](#which-handle-is-whose) and whose it is.
 
 **Enrolling again does not disconnect phones paired before.** They keep reading
 the old cloud copy, which no longer updates, until the owner revokes the old
 installation. This desktop can no longer see or revoke them. So, every time you
 enroll again:
 
-1. **Lost or stolen phone?** Have the owner revoke the old handle
-   [**now**](#lost-or-stolen-phone).
-2. **Owner, required:** revoke the old handle as soon as you are sure which one
-   it is.
-   [Find it](#find-the-old-handle), then run
-   `admin revoke-installation HANDLE`. This cuts off the old phones. It does not
-   delete the old installation's cloud data, and there is no command that does.
+1. **Lost or stolen phone or computer?** Follow
+   [Lost or stolen phone](#lost-or-stolen-phone) **now**.
+2. **Owner, required:** revoke the old handle as soon as you are
+   [sure which one it is](#find-the-old-handle), with
+   `admin revoke-installation HANDLE`, then
+   [check](#after-revoking-check-it-was-the-right-one). This cuts off the old
+   phones. It does not delete the old installation's cloud data, and there is no command that does.
 3. **On each phone you still have:** **Settings > Remove this device**, then pair
    it again ([step 5](#5-phone)).
 
@@ -553,11 +666,17 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
 - **The desktop has not enrolled again since that phone was paired:** on the
   desktop, **Settings > Cloud sync > Refresh paired devices**, then **Revoke**
   beside the phone. This works even with sync turned off.
-- **The desktop is gone too, has enrolled again, or does not list the phone:**
-  only the cloud's owner can cut it off. Ask them to
-  [find the old handle](#find-the-old-handle) and run
-  `admin revoke-installation HANDLE`. If that desktop is still using the handle,
-  it is cut off too: [enroll it again](#4-connect-a-desktop-to-the-cloud).
+- **The computer is missing, or the desktop has enrolled again, or does not list the phone:**
+  only the cloud's owner can cut it off. Call them now. **Owner:**
+  - **You wrote down the handle the phone was paired under:** run
+    `admin revoke-installation HANDLE`, then
+    [check it was the right one](#after-revoking-check-it-was-the-right-one). If the
+    rider's desktop still uses that handle, it is cut off too:
+    [enroll it again](#4-connect-a-desktop-to-the-cloud). If your notes show several
+    old handles for that rider and you are unsure which, revoke all of theirs.
+  - **You did not, or are not sure:** [contain it](#contain-a-missing-device) first,
+    then work out which it is. Do not revoke by guessing: that can cut off other
+    riders and leave the missing phone working.
 
 ### Set up a phone
 
@@ -578,7 +697,7 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
 6. **Replacing a phone?** On the desktop, **Refresh paired devices**, then
    **Revoke** beside the old one. A phone paired before this desktop last
    enrolled is not listed; the owner must
-   [revoke the old handle](#find-the-old-handle).
+   [revoke the old handle](#find-the-old-handle) once sure which it is.
 
 To let the phone set RPE, tick **Allow this device to edit rides** beside it.
 
@@ -601,6 +720,6 @@ Owner only.
 - [ ] The desktop shows your latest ride.
 - [ ] **Last successful push** is recent.
 - [ ] The phone shows the same ride.
-- [ ] `admin list-installations` (owner) shows only handles you recognise as
-      `active`, and every replaced one as `revoked`.
+- [ ] **Owner:** every rider's current handle is written down, and each replaced one
+      has been revoked and [checked](#after-revoking-check-it-was-the-right-one).
 - [ ] A new copy of the data folder is stored off this computer.
