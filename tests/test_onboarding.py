@@ -563,8 +563,8 @@ def test_setup_upload_refreshes_derived_state_once_per_batch(client, monkeypatch
     )
     monkeypatch.setattr(
         importer,
-        "evaluate_ftp",
-        lambda user_id: calls.__setitem__("ftp", calls["ftp"] + 1),
+        "rescore_imported_activities",
+        lambda *a, **k: calls.__setitem__("ftp", calls["ftp"] + 1),
     )
     monkeypatch.setattr(
         importer,
@@ -606,7 +606,6 @@ def test_setup_upload_uses_one_ftp_snapshot_for_batch(client, monkeypatch):
         "ingest_upload",
         lambda *args, **kwargs: ingested.append((args, kwargs)) or 1,
     )
-    monkeypatch.setattr(importer, "evaluate_ftp", lambda user_id: None)
     monkeypatch.setattr(importer, "match_plan_completions", lambda user_id: 0)
     monkeypatch.setattr(importer.profile_store, "refresh", lambda user_id: None)
     monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 245.0)
@@ -620,7 +619,9 @@ def test_setup_upload_uses_one_ftp_snapshot_for_batch(client, monkeypatch):
     )
 
     assert response.status_code == 200
-    assert ftp_calls == [uid]
+    # One snapshot scores the whole batch; the second read, after it lands,
+    # is the rescore's fallback basis for a rider with no FTP history.
+    assert ftp_calls == [uid, uid]
     assert [kwargs["ftp"] for _, kwargs in ingested] == [245.0, 245.0]
 
 

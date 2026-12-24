@@ -1,13 +1,10 @@
 {# One-time prompt for a rider whose FTP is still auto-estimated: setup used
-   to offer the estimate as an FTP of its own (#540 revision 5). Confirming
-   makes it the rider's own FTP; keeping it automatic changes nothing. Either
-   answer retires the prompt. #}
+   to offer the estimate as an FTP of its own (#540 revision 5). Nothing
+   updates that estimate any more (revision 7), so the rider either confirms
+   it as their own or enters a different FTP; the prompt stays until then. #}
 {% if request.query_params.get('ftp_confirm') == 'confirmed' %}
 <p class="ok" role="status">Your FTP is now your own. It changes only when you
 change it or accept wattracker's suggestion.</p>
-{% elif request.query_params.get('ftp_confirm') == 'kept' %}
-<p class="ok" role="status">Your FTP stays automatic. You can set your own on
-the Profile page at any time.</p>
 {% elif request.query_params.get('ftp_confirm') == 'invalid' %}
 <p class="alert" role="status">That FTP could not be saved. Enter it on the
 Profile page instead.</p>
@@ -18,19 +15,15 @@ Profile page instead.</p>
     <span class="status-icon" aria-hidden="true">&#9679;</span>
     <span class="status-body">
         <strong class="status-headline" id="ftpConfirmTitle">Confirm your FTP: {{ ftp_confirm.ftp }} W</strong>
-        <span class="status-detail">This FTP was estimated from your past rides
-            and updates automatically. Confirm it to make it your own; after
-            that it changes only when you change it or accept wattracker's
-            suggestion.</span>
+        <span class="status-detail">This FTP was estimated from your past rides.
+            It no longer updates automatically: your FTP changes only when you
+            change it, accept a ramp test or accept wattracker's suggestion.
+            Confirm it to make it your own, or enter a different one.</span>
         <span class="ftp-suggestion-actions">
             <form method="post" action="/ftp-confirm">
-                <input type="hidden" name="ftp" value="{{ ftp_confirm.ftp }}">
                 <button type="submit" name="answer" value="confirm">Confirm {{ ftp_confirm.ftp }} W</button>
             </form>
             <a class="button button-secondary" href="/profile">Enter a different FTP</a>
-            <form method="post" action="/ftp-confirm">
-                <button class="button-secondary" type="submit" name="answer" value="keep">Keep it automatic</button>
-            </form>
         </span>
     </span>
 </section>

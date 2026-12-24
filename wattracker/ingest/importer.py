@@ -73,8 +73,6 @@ def dedup_hash(start_time: Optional[str], duration_s: int) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
-FTP_UPDATE_DAYS = 21  # re-evaluate at least every 3 weeks
-
 # ------------------------------------------------- cross-source duplicates
 # Riding with Zwift and the app running at the same time records one ride
 # twice: an in-app activity and an imported .fit. Both rows are kept, but the
@@ -202,12 +200,10 @@ def passive_ftp_evidence(user_id: int) -> List[dict]:
 
     A DECLARED ramp test is excluded, and this is what makes the confirmation
     gate real rather than decorative. ``estimate_ftp`` runs
-    ``ramp_test_ftp_candidate`` over every stream it is handed, and
-    ``save_ride_record`` calls ``evaluate_ftp`` the moment a ride is stored -
-    so with the test left in, finishing one wrote its own result into
-    ``ftp_history`` as an 'estimated' row seconds later, and ``current_ftp``
-    moved to it, whether or not the rider ever accepted. Nothing about that
-    row is wrong except that nobody agreed to it.
+    ``ramp_test_ftp_candidate`` over every stream it is handed, so with the
+    test left in, the estimate that pre-fills setup (and that ``current_ftp``
+    falls back to before a rider has any stored FTP) would read the test's
+    result before the rider ever accepted it.
 
     The test still reaches history: through ``add_ftp_entry`` with a
     ``ramp_test`` source, when a human presses accept. That is the only door.
@@ -344,139 +340,6 @@ def _stored_ftp(user_id: int, *, include_override: bool = True):
 # Backwards-compatible alias.
 def resolve_ftp(user_id: int, extra_power: Optional[List[List[float]]] = None) -> float:
     return current_ftp(user_id, extra_power=extra_power)
-
-
-def ftp_update_due(user_id: int, now: Optional[_dt.datetime] = None) -> bool:
-    """True if >= FTP_UPDATE_DAYS since the user's last ftp_history entry.
-
-    With no history at all, an update is due (seeds the first estimate).
-    """
-    db.init_db()
-    now = now or utc_now()
-    latest = db.latest_ftp(user_id)
-    if not latest:
-        return True
-    try:
-        last_date = _dt.date.fromisoformat(latest["date"])
-    except (ValueError, TypeError):
-        return True
-    return (now.date() - last_date).days >= FTP_UPDATE_DAYS
-
-
-def _record_asserted_ftp(
-    user_id: int, watts: float, now: _dt.datetime
-) -> bool:
-    """Make ``ftp_history`` say what the rider asserted, for today.
-
-    Written with source='manual', which is what makes the provenance durable:
-    any reader can then tell this basis from an estimate (see
-    ``wattracker.ftp_provenance``). ``add_ftp_entry`` replaces today's row, so
-    an estimate recorded earlier today stops contradicting the assertion.
-    """
-    today = now.date().isoformat()
-    latest = db.latest_ftp(user_id)
-    if (
-        latest
-        and latest.get("date") == today
-        and is_asserted_source(latest.get("source"))
-        and abs(float(latest.get("ftp_watts") or 0.0) - watts) < 0.05
-    ):
-        return False
-    db.add_ftp_entry(user_id, today, watts, "manual")
-    return True
-
-
-def evaluate_ftp(user_id: int, now: Optional[_dt.datetime] = None) -> bool:
-    """Record/refresh the user's estimated FTP so history tracks evaluations.
-
-    - When an update is due (>= FTP_UPDATE_DAYS since the last row, or no
-      history), a new dated 'estimated' row is appended.
-    - Otherwise, if the LATEST row is 'estimated' but disagrees with the current
-      evaluation (e.g. it was recorded with a mis-anchored window, or new rides
-      changed the picture), its value is refreshed in place - so `current_ftp`
-      always reflects the most recent evaluation. Manual rows are never touched.
-
-    The estimate is the detraining-decayed value anchored at `now`
-    (see _current_estimate). Returns True when a row was appended or refreshed.
-
-    While the rider holds an FTP OVERRIDE, their assertion is recorded instead
-    of the estimate. ``current_ftp`` already ignores the estimate in that case,
-    so writing it to history publishes a second, contradicting record of "this
-    rider's FTP" that every other reader of the database will pick up - and one
-    of them, the offline rescore in #59, re-scores the rider's rides from it.
-    A rider who states 40 W and watches the importer score their rides at IF 5
-    must not have that silently rebased to a 182 W estimate by a background
-    pass. The assertion is what the app is using; the assertion is what history
-    records.
-    """
-    db.init_db()
-    before = _training_ftp_watts(user_id)
-    changed = _evaluate_ftp(user_id, now or utc_now())
-    after = _training_ftp_watts(user_id)
-    if changed and after is not None and (before is None or abs(after - before) >= 1.0):
-        # A whole-watt move of the training FTP restarts the weekly check's
-        # clock like any other FTP change (and retires a suggestion judged
-        # against the old number). Sub-watt refreshes do not, or a rider who
-        # imports every day would never reach a weekly check.
-        try:
-            db.record_ftp_clock_reset(user_id, after, "estimated")
-        except Exception:
-            _log.warning("could not reset the FTP check clock for user %s",
-                         user_id, exc_info=True)
-    return changed
-
-
-def _evaluate_ftp(user_id: int, now: _dt.datetime) -> bool:
-    override = _asserted_override(user_id)
-    if override is not None:
-        return _record_asserted_ftp(user_id, float(override), now)
-    # A MEASURED result standing as the latest row is not something a passive
-    # estimate may walk over when the update clock comes round. ``current_ftp``
-    # reads the latest row regardless of source, so appending here quietly
-    # restored the stale-low estimate a ramp test had just replaced, three
-    # weeks after the rider measured themselves, with nothing to notice.
-    #
-    # Deliberately NOT every asserted source. A ``manual`` row is respected
-    # until the clock fires and then superseded, and that is load-bearing
-    # elsewhere: /profile's "use FTP history or FIT estimate" clears
-    # ``user_settings.ftp`` but leaves the manual row it already wrote, so
-    # freezing manual rows here would turn that button into a permanent no-op
-    # and strand the rider on a number they asked to stop using.
-    #
-    # The value must also be one ``current_ftp`` would actually use. A row
-    # outside the assertable range is ignored there in favour of a fresh
-    # estimate, so blocking on it would leave history and the live basis
-    # disagreeing forever - and ftp_rescore reads its basis out of history.
-    latest = db.latest_ftp(user_id) or {}
-    if (latest.get("source") == RAMP_TEST_SOURCE
-            and asserted_ftp(latest.get("ftp_watts")) is not None):
-        return False
-    est = _current_estimate(passive_ftp_evidence(user_id), now)
-    if est <= 0:
-        return False
-    if not is_plausible_ftp(est):
-        # A failed estimate must never enter FTP history: current_ftp reads the
-        # latest row back as an authoritative basis, so persisting one turns a
-        # single bad evaluation into the scoring basis for every subsequent
-        # import (issue #60 - this is exactly how 0.6-32 W FTPs reached 2,199
-        # activity rows).
-        _log.warning(
-            "refusing to record implausible FTP estimate for user %s: %.3f W "
-            "(floor %.0f W)", user_id, est, FTP_PLAUSIBLE_MIN_WATTS
-        )
-        return False
-    est = round(est, 1)
-    latest = db.latest_ftp(user_id)
-    if latest is None or ftp_update_due(user_id, now):
-        db.add_ftp_entry(user_id, now.date().isoformat(), est, "estimated")
-        return True
-    if latest["source"] == "estimated" and abs(float(latest["ftp_watts"]) - est) >= 0.1:
-        return db.update_estimated_ftp_entry(user_id, latest["date"], est)
-    return False
-
-
-# Backwards-compatible alias (older call sites / tests).
-maybe_update_ftp = evaluate_ftp
 
 
 def _mean(vals) -> float:
@@ -901,14 +764,14 @@ def scan_activities(
     # actually landed - a rescan that imported nothing changes no derived state.
     completed = 0
     if imported > 0:
-        evaluate_ftp(user_id)
         rescore_imported_activities(
-            user_id, imported_activity_ids, path=db_path()
+            user_id, imported_activity_ids, path=db_path(),
+            fallback_ftp=current_ftp(user_id),
         )
         completed = match_plan_completions(user_id)
         # New rides move the rider's measured capacities (a new 5s or 5min
         # peak, a new FTP), and every prescription is built on the STORED
-        # snapshot - so refresh it here, after FTP re-evaluation, rather than
+        # snapshot - so refresh it here, after the rescore, rather than
         # leaving the plan quoting yesterday's rider until the nightly sweep.
         # Deliberately inside the `imported > 0` guard: nothing new landed
         # means nothing derived changed.
@@ -983,10 +846,6 @@ def save_ride_record(
         link_duplicate_activity(user_id, activity_id)
         from ..metrics import curve_store
         curve_store.ensure(user_id)
-    try:
-        maybe_update_ftp(user_id)
-    except Exception:
-        pass
     if activity_id is not None:
         try:
             profile_store.refresh(user_id)
@@ -1037,7 +896,6 @@ def ingest_upload(
             user_id, tmp.name, ftp=ftp, filename=base, ensure_curve=refresh
         )
         if refresh:
-            evaluate_ftp(user_id)
             match_plan_completions(user_id)
             if result is not None:
                 # Same reasoning as scan_activities: a new ride can move every
@@ -1416,12 +1274,12 @@ def has_ftp_basis(user_id: int, *, include_override: bool = True) -> bool:
 def rate_ride(
     user_id: int, activity_id: int, rpe: int, *, path: Optional[str] = None,
 ) -> dict:
-    """Rate a ride via ``set_ride_rpe`` and report what the rating recalculated.
+    """Rate a ride via ``set_ride_rpe`` and report what the rating did.
 
-    The recalculation itself is ``set_ride_rpe``'s (synchronous FTP feedback for
-    a verified workout); this only reads the training FTP and the pending FTP
-    suggestion either side of it, so the caller can tell the rider whether the
-    rating moved their FTP, filed a suggestion, or was banked as evidence.
+    A rating never changes FTP (``apply_rpe_ftp_feedback``). This reads the
+    training FTP and the pending FTP suggestion either side of it all the
+    same, so the reply stays honest if that ever regresses, and says whether
+    the rating feeds the weekly check (``ftp_weekly``).
     """
     ftp_before = _training_ftp_watts(user_id, path)
     suggestion_before = db.pending_ftp_suggestion(user_id, path=path)
@@ -1441,9 +1299,11 @@ def rate_ride(
         # weekly check (wattracker's suggestion) rather than a step now.
         "ftp_weekly": False,
     }
+    # Every rating with an FTP to judge it against feeds the weekly check's
+    # RPE signal, matched to a workout or not (``ftp_check.rides_for_estimate``).
+    outcome["ftp_weekly"] = has_ftp_basis(user_id)
     if not target.tunes_ftp:
         return outcome
-    outcome["ftp_weekly"] = rider_owns_ftp(user_id, path)
     if target.kind == "plan":
         workout = db.get_plan_workout(user_id, target.record_id, path=path)
     else:
@@ -2314,36 +2174,18 @@ def apply_rpe_ftp_feedback(
     user_id: int, now: Optional[_dt.datetime] = None, *,
     path: Optional[str] = None,
 ) -> Optional[float]:
-    """Apply one bounded FTP step from multiple new compliant hard workouts.
+    """The hook every saved rating runs. It changes no FTP, for any rider.
 
-    Only for a rider on an ESTIMATED FTP; the arithmetic is
-    ``rpe_feedback_proposal``'s, and evidence is consumed in reversible
-    batches. A rider whose FTP is their own - typed in or measured by a ramp
-    test, which every rider now starts with - gets nothing from here: their
-    ratings are one input to the weekly check (``ftp_check``), whose result is
-    the single "wattracker's suggestion". This function used to file a second,
-    competing suggestion for them; the ratings now stay unconsumed, and the
-    weekly check logs what this would have proposed beside its own answer so
-    ramp tests can later score the two. Returns the new FTP when one was
-    applied, and None otherwise.
+    FTP changes only when the rider types one, accepts a ramp test or accepts
+    wattracker's weekly suggestion (#540, owner decision A). This used to step
+    an ESTIMATED FTP automatically from batches of ratings
+    (``db.apply_feedback_batch``); that is gone. Ratings stay unconsumed and
+    feed the weekly check's RPE signal, and each check logs what the old
+    arithmetic would have proposed (``rpe_feedback_proposal``) so ramp tests
+    can later score it. Kept as the hook the cloud RPE path clears its
+    ``feedback_pending`` markers after. Always returns None.
     """
-    proposal = rpe_feedback_proposal(user_id, now, path=path)
-    if proposal is None or proposal["rider_owned"]:
-        return None
-    current = proposal["current"]
-    updated = proposal["proposed"]
-    chosen = proposal["chosen"]
-    ftp_date = proposal["ftp_date"]
-    delta = round(updated - current, 1)
-    if abs(updated - current) < 0.1:
-        batch = db.apply_feedback_batch(
-            user_id, ftp_date, current, 0.0, chosen, path=path,
-        )
-        return current if batch is not None else None
-    batch = db.apply_feedback_batch(
-        user_id, ftp_date, updated, delta, chosen, path=path,
-    )
-    return updated if batch is not None else None
+    return None
 
 
 def _evidence_summary(item: dict) -> dict:
@@ -2420,31 +2262,23 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
     """One pass of the daily background job, over every known user.
 
     Imports new .fit files from each user's watch folder (their activities_dir
-    setting, defaulting to the OS Zwift Activities folder), re-evaluates FTP,
-    and matches plan-workout completions. Safe to call repeatedly (idempotent).
+    setting, defaulting to the OS Zwift Activities folder) and matches
+    plan-workout completions. It never changes anyone's FTP. Safe to call
+    repeatedly (idempotent).
     """
     db.init_db()
     totals = {"users": 0, "imported": 0, "completed": 0, "unreachable": 0}
     for uid in db.all_user_ids():
         totals["users"] += 1
         try:
-            # scan_activities gates completion matching (and its own FTP
-            # re-eval) on new imports and reports both back.
+            # scan_activities gates completion matching on new imports and
+            # reports both back.
             result = scan_activities(uid)
             totals["imported"] += int(result.get("imported", 0))
             totals["completed"] += int(result.get("completed", 0))
-            # Re-evaluate FTP for every user even when nothing new imported:
-            # existing DBs may hold a stale collapsed 'estimated' row from the
-            # old hard-window anchoring, and evaluate_ftp self-heals the latest
-            # estimated row in place when it disagrees (no migration needed).
-            evaluate_ftp(uid)
-            # Then let unspent RPE evidence have its say. Ratings already
-            # trigger this, so for most users it is a no-op; it exists for the
-            # backlog - riders whose ratings were silently discarded before
-            # manual FTP produced a suggestion, and anyone who rated while a
-            # completion was still unverified. Runs after evaluate_ftp so the
-            # step lands on the row that re-evaluation just settled.
-            apply_rpe_ftp_feedback(uid, now)
+            # No FTP re-evaluation here: FTP changes only when the rider
+            # types one, accepts a ramp test or accepts wattracker's weekly
+            # suggestion (#540, owner decision A).
         except ConnectorUnavailable:
             # Expected in server mode, and the reason this sweep is a backstop
             # rather than the mechanism: the rider's machine is asleep, or the

@@ -546,10 +546,11 @@ async def _sync_exports_on_attach(session) -> None:
 
 
 def run_daily_maintenance() -> dict:
-    """One synchronous pass of all daily jobs: import scan (FTP re-eval +
-    completion matching inside), then per-user plan adaptation, race-result
-    refresh, active-plan reflow and Zwift export sync. Each stage is
-    fault-isolated per user.
+    """One synchronous pass of all daily jobs: import scan (completion
+    matching inside), then per-user plan adaptation, race-result refresh, the
+    weekly FTP check (a suggestion at most), active-plan reflow and Zwift
+    export sync. Each stage is fault-isolated per user. Nothing here changes
+    anyone's FTP.
     """
     totals = importer.run_auto_scan()
     totals["adapted"] = 0
@@ -659,7 +660,7 @@ def run_daily_maintenance() -> dict:
 
 
 async def auto_scan_loop(stop: "asyncio.Event") -> None:
-    """Daily background sweep: import new .fit files, re-evaluate FTP, match
+    """Daily background sweep: import new .fit files, match
     plan-workout completions, adapt upcoming workouts, refresh race results.
     Runs once immediately, then every SCAN_INTERVAL_S until `stop` is set. The
     sweep runs in a worker thread so FIT parsing never blocks the event loop.
@@ -2314,15 +2315,17 @@ def create_app() -> FastAPI:
                 imported += 1
                 imported_activity_ids.append(activity_id)
         if imported > 0:
-            importer.evaluate_ftp(uid)
             # The batch was scored against the FTP that existed *before* it
-            # landed - on a first run that is the 200 W default. evaluate_ftp
-            # has just computed the real one, so rescore against the FTP in
-            # effect on each activity's own date. scan_activities does the
-            # same; leaving it out here is what made the wizard's two import
-            # routes disagree (100.0 vs 172.9 TSS for the same rides).
+            # landed - on a first run that is the 200 W default. Rescore
+            # against the FTP in effect on each activity's own date, or, with
+            # no FTP history yet, the estimate from the rides just imported
+            # (a scoring basis only; it is never stored as an FTP).
+            # scan_activities does the same; leaving it out here is what made
+            # the wizard's two import routes disagree (100.0 vs 172.9 TSS for
+            # the same rides).
             importer.rescore_imported_activities(
-                uid, imported_activity_ids, path=config.db_path()
+                uid, imported_activity_ids, path=config.db_path(),
+                fallback_ftp=importer.current_ftp(uid),
             )
             importer.match_plan_completions(uid)
             importer.profile_store.refresh(uid)
@@ -2740,6 +2743,7 @@ def create_app() -> FastAPI:
                 request, parsed.error, confirm_required=parsed.needs_confirmation
             )
         db.set_user_ftp_override(uid, parsed.watts)
+        db.add_ftp_entry(uid, utc_today().isoformat(), parsed.watts, "manual")
         ftp_check.note_rider_set_ftp(uid, parsed.watts, "manual")
         try:
             profile_store.refresh(uid)
@@ -2802,6 +2806,9 @@ def create_app() -> FastAPI:
                 if db.resolve_ftp_suggestion(uid, suggestion_id, "accepted") is None:
                     return RedirectResponse(target, status_code=303)
                 db.set_user_ftp_override(uid, parsed.watts)
+                db.add_ftp_entry(
+                    uid, utc_today().isoformat(), parsed.watts, "manual"
+                )
                 ftp_check.note_rider_set_ftp(uid, parsed.watts, "suggestion")
                 outcome = "used"
                 try:
@@ -2825,42 +2832,42 @@ def create_app() -> FastAPI:
         return RedirectResponse(f"/?ftp_check={outcome}", status_code=303)
 
     @app.post("/ftp-confirm")
-    def ftp_confirm_answer(
-        request: Request,
-        answer: str = Form("keep"),
-        ftp: str = Form(""),
-    ):
-        """Answer the one-time prompt to confirm an auto-estimated FTP.
+    def ftp_confirm_answer(request: Request, answer: str = Form("")):
+        """Confirm an auto-estimated FTP as the rider's own (one-time prompt).
 
         The field is ``answer``, not ``action``: a control named "action"
         shadows ``form.action`` in the DOM, which navigation.js reads.
 
-        "confirm" stores the number shown as the rider's own manual FTP - the
-        same thing typing it on the Profile page does - and restarts the
-        weekly clock. Anything else keeps the FTP automatic. Either way the
-        prompt is answered and does not come back.
+        "confirm" is the only answer. It stores the number the prompt shows -
+        read here, never taken from the form - as the rider's own manual FTP,
+        the same thing typing it on the Profile page does, and restarts the
+        weekly clock. The other way out is entering a different FTP on the
+        Profile page. There is no "keep it automatic": nothing updates FTP
+        automatically any more (#540, owner decision A), so the prompt stays
+        until the rider makes the FTP their own.
         """
         if not _same_origin_or_absent(request):
             return PlainTextResponse("Origin not allowed", status_code=403)
+        if answer != "confirm":
+            return PlainTextResponse("Unknown answer", status_code=400)
         uid = _uid(request)
-        if ftp_check.confirm_prompt(uid) is None:
+        prompt = ftp_check.confirm_prompt(uid)
+        if prompt is None:
             return RedirectResponse("/", status_code=303)
-        if answer == "confirm":
-            # Clicking Confirm is the rider's explicit confirmation for the
-            # input policy's low-but-usable band.
-            parsed = parse_ftp_input(ftp, confirmed=True)
-            if parsed.watts is None:
-                return RedirectResponse("/?ftp_confirm=invalid", status_code=303)
-            db.set_user_ftp_override(uid, parsed.watts)
-            ftp_check.note_rider_set_ftp(uid, parsed.watts, "manual")
-            db.answer_ftp_confirm(uid)
-            try:
-                profile_store.refresh(uid)
-            except Exception:
-                _log.warning("profile refresh after FTP confirm failed", exc_info=True)
-            return RedirectResponse("/?ftp_confirm=confirmed", status_code=303)
+        # Clicking Confirm is the rider's explicit confirmation for the
+        # input policy's low-but-usable band.
+        parsed = parse_ftp_input(str(prompt["ftp"]), confirmed=True)
+        if parsed.watts is None:
+            return RedirectResponse("/?ftp_confirm=invalid", status_code=303)
+        db.set_user_ftp_override(uid, parsed.watts)
+        db.add_ftp_entry(uid, utc_today().isoformat(), parsed.watts, "manual")
+        ftp_check.note_rider_set_ftp(uid, parsed.watts, "manual")
         db.answer_ftp_confirm(uid)
-        return RedirectResponse("/?ftp_confirm=kept", status_code=303)
+        try:
+            profile_store.refresh(uid)
+        except Exception:
+            _log.warning("profile refresh after FTP confirm failed", exc_info=True)
+        return RedirectResponse("/?ftp_confirm=confirmed", status_code=303)
 
     @app.post("/profile/hr-max", response_class=HTMLResponse)
     def profile_hr_max_save(

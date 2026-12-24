@@ -2909,23 +2909,6 @@ def add_ftp_entry(
         conn.close()
 
 
-def update_estimated_ftp_entry(
-    user_id: int, date: str, ftp_watts: float, path: Optional[str] = None
-) -> bool:
-    """Refresh the value of an existing *estimated* row (never touches manual)."""
-    conn = connect(path)
-    try:
-        cur = conn.execute(
-            "UPDATE ftp_history SET ftp_watts = ? "
-            "WHERE user_id = ? AND date = ? AND source = 'estimated'",
-            (float(ftp_watts), user_id, date),
-        )
-        conn.commit()
-        return cur.rowcount > 0
-    finally:
-        conn.close()
-
-
 def latest_ftp(user_id: int, path: Optional[str] = None) -> Optional[dict]:
     conn = connect(path)
     try:
@@ -4074,45 +4057,6 @@ def _consume_evidence(
     return True
 
 
-def apply_feedback_batch(
-    user_id: int, ftp_date: str, updated_ftp: float, delta: float,
-    evidence: List[dict],
-    path: Optional[str] = None,
-) -> Optional[int]:
-    """Atomically adjust estimated FTP, record the batch, and consume evidence."""
-    conn = connect(path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if not _feedback_evidence_is_current(conn, user_id, evidence):
-            conn.rollback()
-            return None
-        updated = conn.execute(
-            "UPDATE ftp_history SET ftp_watts=? WHERE user_id=? AND date=? "
-            "AND source='estimated'",
-            (float(updated_ftp), user_id, ftp_date),
-        )
-        if updated.rowcount == 0:
-            conn.rollback()
-            return None
-        cur = conn.execute(
-            "INSERT INTO ftp_feedback_batches(user_id,ftp_date,delta,created) "
-            "VALUES (?,?,?,?)",
-            (user_id, ftp_date, float(delta), utc_now().isoformat()),
-        )
-        batch_id = int(cur.lastrowid)
-        if not _consume_evidence(conn, user_id, batch_id, evidence):
-            conn.rollback()
-            return None
-        if abs(float(delta)) >= 0.1:
-            _record_ftp_change(
-                conn, user_id, updated_ftp, "rpe_feedback", utc_now().isoformat(),
-            )
-        conn.commit()
-        return batch_id
-    finally:
-        conn.close()
-
-
 def record_ftp_suggestion(
     user_id: int, ftp_date: str, current_ftp: float,
     suggested_ftp: Optional[float], evidence: List[dict],
@@ -4121,8 +4065,7 @@ def record_ftp_suggestion(
 ) -> Optional[int]:
     """Consume evidence WITHOUT touching any FTP, recording what it implies.
 
-    The manual-FTP counterpart of ``apply_feedback_batch``. It writes the same
-    reversible batch (delta 0.0 - there is nothing to reverse, because no FTP
+    It writes a reversible batch (delta 0.0 - there is nothing to reverse, because no FTP
     row was changed) so a corrected rating releases this evidence through the
     existing rollback path, and files the implied number as a suggestion the
     rider can accept or dismiss. ``suggested_ftp`` of None (or a value equal to
@@ -4250,7 +4193,18 @@ def rollback_feedback_for_workout(
     user_id: int, kind: str, workout_id: int, path: Optional[str] = None,
     *, conn: Optional[sqlite3.Connection] = None,
 ) -> bool:
-    """Undo the active batch containing a workout and release its evidence."""
+    """Release the evidence of the batch containing a workout.
+
+    Correcting a rating never changes FTP (#540, owner decision A). Batches
+    applied before that stepped an estimated ``ftp_history`` row; undoing one
+    used to step it back, which wrote a stale estimate after a ramp test had
+    replaced it, retired the pending suggestion and restarted the weekly clock
+    with no FTP change at all. Now the batch is only marked unapplied and its
+    ratings are free to feed the weekly check again: no ``ftp_history`` write,
+    no ``ftp_checks`` reset, and no weekly suggestion touched. The one
+    suggestion this does retract is a legacy per-workout RPE suggestion filed
+    FROM this batch's ratings, which the correction has just invalidated.
+    """
     table = "plan_workouts" if kind == "plan" else "standalone_workouts"
     owned = conn is None
     if owned:
@@ -4269,14 +4223,6 @@ def rollback_feedback_for_workout(
         ).fetchone()
         if not batch:
             return False
-        # The batch points at the exact estimated row it changed. Reversing
-        # that row is safe even when a newer manual row/override now exists;
-        # the source predicate guarantees manual FTP is never touched.
-        conn.execute(
-            "UPDATE ftp_history SET ftp_watts=ftp_watts-? "
-            "WHERE user_id=? AND date=? AND source='estimated'",
-            (batch["delta"], user_id, batch["ftp_date"]),
-        )
         conn.execute(
             "UPDATE ftp_feedback_batches SET applied=0 WHERE id=? AND user_id=?",
             (batch_id, user_id),
@@ -4286,32 +4232,11 @@ def rollback_feedback_for_workout(
                 f"UPDATE {evidence_table} SET feedback_applied=0,feedback_batch_id=NULL "
                 "WHERE user_id=? AND feedback_batch_id=?", (user_id, batch_id),
             )
-        # A suggestion is only as good as the ratings behind it; releasing its
-        # evidence retracts it, and the recomputation that follows the
-        # correction files an up-to-date one.
         conn.execute(
             "UPDATE ftp_suggestions SET status='retracted',resolved=? "
-            "WHERE user_id=? AND batch_id=? AND status='pending'",
+            "WHERE user_id=? AND batch_id=? AND source='rpe' AND status='pending'",
             (utc_now().isoformat(), user_id, batch_id),
         )
-        if abs(float(batch["delta"] or 0.0)) >= 0.1:
-            # Undoing a step is an FTP change like making one - unless a
-            # manual override is what the rider trains at, which this row
-            # never touches.
-            override = conn.execute(
-                "SELECT ftp FROM user_settings WHERE user_id=?", (user_id,),
-            ).fetchone()
-            restored = conn.execute(
-                "SELECT ftp_watts FROM ftp_history WHERE user_id=? AND date=? "
-                "AND source='estimated'",
-                (user_id, batch["ftp_date"]),
-            ).fetchone()
-            if (restored is not None and float(restored["ftp_watts"] or 0) > 0
-                    and not (override and override["ftp"])):
-                _record_ftp_change(
-                    conn, user_id, restored["ftp_watts"], "rpe_feedback_undo",
-                    utc_now().isoformat(),
-                )
         if owned:
             conn.commit()
         return True
@@ -4453,9 +4378,9 @@ def record_ftp_clock_reset(
 ) -> int:
     """The training FTP changed: restart the weekly clock.
 
-    Every path that changes FTP comes here (or to ``_record_ftp_change`` in
-    its own transaction): a manual entry or reset, an accepted suggestion, an
-    accepted ramp test, the passive estimate and RPE feedback batches.
+    Every path that changes FTP comes here: a manual entry or reset, setup,
+    the confirm prompt, an accepted suggestion and an accepted ramp test.
+    Nothing changes FTP automatically (#540, owner decision A).
     """
     stamp = (when or utc_now()).isoformat()
     conn = connect(path)

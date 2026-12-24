@@ -129,15 +129,15 @@ def test_stale_backlog_estimate_is_never_written_to_ftp_history(tmp_path, monkey
     )
 
 
-def test_evaluate_ftp_refuses_an_implausible_estimate(tmp_path, monkeypatch):
-    """FAILS without the fix: returned True and appended the failed estimate."""
+def test_an_implausible_estimate_is_never_recorded(tmp_path, monkeypatch):
+    """The passive estimate is never written at all now (#540 revision 7),
+    implausible or not; before #60 a failed one was appended to history."""
     uid = _user()
     act = tmp_path / "Activities"
     act.mkdir()
     _stale_backlog(act, monkeypatch, 20)
     importer.scan_activities(uid, str(act))
 
-    assert importer.evaluate_ftp(uid) is False
     assert db.latest_ftp(uid) is None
 
 
@@ -468,9 +468,14 @@ def test_asserted_sub_floor_ftp_survives_a_database_round_trip(tmp_path, monkeyp
 
     Both halves are checked here: what the database says, and what a scorer that
     reads it computes.
+
+    Since #540 revision 7 the durable record is written when the rider sets
+    the FTP - every route that writes the override also writes this manual
+    row - and no background pass writes ``ftp_history`` at all.
     """
     uid = _user()
     db.save_user_settings(uid, {"ftp": 40.0})
+    db.add_ftp_entry(uid, "2026-06-30", 40.0, "manual")
     act = tmp_path / "Activities"
     act.mkdir()
     (act / "ride.fit").write_bytes(b"fit")

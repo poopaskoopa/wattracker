@@ -268,11 +268,6 @@ def _refresh_user(user_id: int) -> None:
     from .metrics import curve_store
     curve_store.ensure(user_id)
     try:
-        importer.evaluate_ftp(user_id)
-    except Exception:
-        _log.warning("FTP refresh after power correction failed for user %s",
-                     user_id, exc_info=True)
-    try:
         profile_store.refresh(user_id)
     except Exception:
         _log.warning("profile refresh after power correction failed for user %s",

@@ -1451,6 +1451,31 @@ def test_ride_finish_rating_on_rider_owned_ftp_points_to_weekly_check(
     _assert_clean(console_errors, "/ride weekly-check copy")
 
 
+def test_ride_finish_rating_on_an_unmatched_ride_points_to_weekly_check(
+    page, live_server, console_errors
+):
+    """#540 revision 7: a ride not matched to a workout used to say "FTP is
+    unchanged", but its rating still feeds the weekly check's RPE signal."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, rated="activity", tunes_ftp=False, ftp_after=200.0,
+        ftp_changed=False, ftp_feedback_applied=False, ftp_weekly=True))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert ("feeds wattracker's suggestion at your next weekly FTP check"
+            in status)
+    assert "not matched to a planned workout" not in status
+    assert "FTP is unchanged" not in status
+    _assert_clean(console_errors, "/ride unmatched weekly-check copy")
+
+
 def test_ride_finish_login_page_reply_is_not_reported_as_saved(
     page, live_server, console_errors
 ):

@@ -223,10 +223,10 @@ def confirm_prompt(user_id: int) -> Optional[dict]:
     Setup used to offer "use the estimate from past rides" as an FTP of its
     own, which left the training FTP auto-estimated rather than the rider's.
     Setup now pre-fills the estimate and stores what the rider confirms as
-    their own. A rider who chose the old option is left exactly as they are -
-    nothing about their FTP changes behind their back - and is asked once
-    whether to make it their own. Either answer (confirm, or keep it
-    automatic) retires the prompt for good.
+    their own. A rider who chose the old option keeps that estimate for rides,
+    frozen - nothing updates it any more (#540, owner decision A) - and is
+    asked to confirm it or enter a different FTP. The prompt stays until they
+    do one or the other; there is no "keep it automatic".
     """
     if not db.onboarding_complete(user_id) or db.ftp_confirm_answered(user_id):
         return None

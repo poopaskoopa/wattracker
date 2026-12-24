@@ -897,11 +897,14 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
         proposed_w = current_w
     ranked = sorted(usable, key=lambda s: s.weight, reverse=True)
     reasons = [s.reason for s in ranked[:3]]
-    if floored:
-        reasons.insert(0, f"Held {held:.0f} W for 20 min on {on} rides "
-                          f"→ FTP at least {floor:.0f} W.")
+    # Only the reason that decided the result: a held-back drop is computed
+    # after the floor, so when both apply the hold-back is what decided, and
+    # the floor (which still allowed some drop) goes unmentioned.
     if held_back:
         reasons.insert(0, held_back)
+    elif floored:
+        reasons.insert(0, f"Held {held:.0f} W for 20 min on {on} rides "
+                          f"→ FTP at least {floor:.0f} W.")
     if capped:
         reasons.append(f"Change limited to {WEEKLY_CAP * 100:.0f}% per week "
                        f"(the evidence points to about {raw:.0f} W).")

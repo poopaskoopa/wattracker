@@ -15,8 +15,8 @@ The policy these tests pin:
 * one definition, ``wattracker.metrics.power.DEFAULT_FTP``;
 * it is NEVER written to ftp_history - it is resolved at read time by
   ``current_ftp`` when there is genuinely nothing to resolve;
-* so ftp_history contains only measurements and rider assertions, and the
-  first real ride writes the first row.
+* so ftp_history contains only measurements and rider assertions. Since #540
+  revision 7 a real ride writes nothing either: only the rider does.
 """
 import datetime as dt
 
@@ -210,23 +210,35 @@ def test_setup_wizard_prefills_a_manual_ftp_already_entered(client):
 
 # ------------------------------------------- and a real ride is still an estimate
 
-def test_a_later_real_ride_writes_the_first_genuine_history_row(
+def test_new_rider_ramp_choice_does_not_become_estimated(
     client, tmp_path, monkeypatch
 ):
-    """FAILS without the fix: history was already non-empty before the ride,
-    holding an 'estimated' 200 W nothing had estimated.
+    """The verifier's ``test_new_rider_ramp_choice_becomes_estimated``, inverted
+    (#540 revision 7, owner decision A).
 
-    The point of not writing the placeholder is that ftp_history stays a record
-    of real evaluations - so the estimator's first genuine result is also the
-    rider's first row, and current_ftp switches to it without anything having
-    to overwrite an invention.
+    A rider who chose "ramp test first" and then imported past rides used to
+    gain an 'estimated' history row from the import, which unlocked ordinary
+    rides without any ramp test. Now nothing writes the estimate: no row, no
+    FTP basis, and the ride page still offers only the ramp test - after the
+    folder import, the wizard's upload, and the daily sweep alike.
     """
+    from wattracker.server import run_daily_maintenance
+
     uid = _register(client)
+    # The wizard's upload step comes before the FTP choice.
+    earlier = importer.utc_now() - dt.timedelta(days=2)
+    monkeypatch.setattr(
+        importer, "parse_fit",
+        lambda path: _parsed(earlier.replace(microsecond=0).isoformat(), 3600, 260.0),
+    )
+    upload = client.post("/setup/upload", files=[
+        ("files", ("old.fit", b"old", "application/octet-stream")),
+    ])
+    assert upload.status_code == 200 and upload.json()["imported"] == 1
     assert client.post("/setup/complete", data={
         "weight_kg": "72", "ftp_choice": "ramp_test", "zwiftpower": "no",
     }).status_code == 200
     assert db.latest_ftp(uid) is None
-    assert importer.current_ftp(uid) == pytest.approx(importer.DEFAULT_FTP)
 
     activities = tmp_path / "Activities"
     activities.mkdir()
@@ -237,15 +249,22 @@ def test_a_later_real_ride_writes_the_first_genuine_history_row(
         lambda path: _parsed(start.replace(microsecond=0).isoformat(), 3600, 250.0),
     )
     assert importer.scan_activities(uid, str(activities))["imported"] == 1
+    monkeypatch.setattr(importer, "scan_activities", lambda *a, **k: {})
+    run_daily_maintenance()
 
-    rows = db.ftp_history_list(uid)
-    latest = db.latest_ftp(uid)
-    assert latest is not None
-    assert latest["source"] == "estimated"
-    assert latest["date"] == utc_today().isoformat()
-    assert latest["ftp_watts"] > importer.DEFAULT_FTP  # a real 250 W hour
-    assert importer.current_ftp(uid) == pytest.approx(latest["ftp_watts"])
-    assert len(rows) == 1, f"placeholder left behind alongside the estimate: {rows}"
+    assert db.ftp_history_list(uid) == []
+    assert not importer.has_ftp_basis(uid)
+    # The estimate is still there to pre-fill a typed FTP - only read, never stored.
+    assert importer.recent_best_effort_ftp(uid) > importer.DEFAULT_FTP
+    # The imported rides are scored against that estimate, not the 200 W
+    # placeholder they landed with (IF 1.3 / 1.25): a scoring basis only.
+    assert all(row["if_"] < 1.15 for row in db.list_activities(uid)), [
+        row["if_"] for row in db.list_activities(uid)
+    ]
+    with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+        first = ws.receive_json()
+    assert first["status"] == "error"
+    assert "Ramp test" in first["error"]
 
 
 def test_the_wizard_never_deletes_a_same_day_row_it_did_not_create(client):

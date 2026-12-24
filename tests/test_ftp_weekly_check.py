@@ -1022,18 +1022,18 @@ def test_every_check_supersedes_a_pending_suggestion(user_id):
     assert db.pending_ftp_suggestion(user_id) is None
 
 
-def test_evaluate_ftp_moving_the_estimate_restarts_the_clock(user_id, monkeypatch):
+def test_new_rides_and_the_sweep_never_restart_the_clock(user_id, monkeypatch):
+    """#540 revision 7: the passive estimate is never written, so a new ride
+    no longer moves an estimated FTP, restarts the weekly clock or retires the
+    pending suggestion (it used to, on any whole-watt move)."""
+    db.add_ftp_entry(user_id, "2026-12-01", CURRENT, "estimated")
     stale = _check(user_id, "up", 247.0)
-    monkeypatch.setattr(importer, "_current_estimate", lambda *a, **k: 251.0)
-    assert importer.evaluate_ftp(user_id, utc_now())
-    latest = db.latest_ftp_check(user_id)
-    assert latest["kind"] == "reset" and latest["source"] == "estimated"
-    assert latest["current_ftp"] == 251.0
-    assert db.pending_ftp_suggestion_by_id(user_id, stale["suggestion_id"]) is None
-    # A sub-watt refresh is not a change worth restarting a week for.
-    monkeypatch.setattr(importer, "_current_estimate", lambda *a, **k: 251.4)
-    importer.evaluate_ftp(user_id, utc_now())
-    assert db.latest_ftp_check(user_id)["id"] == latest["id"]
+    _insert_ride(user_id, utc_now() - dt.timedelta(days=1), [330.0] * 3600)
+    monkeypatch.setattr(importer, "scan_activities", lambda *a, **k: {})
+    importer.run_auto_scan()
+    assert db.latest_ftp_check(user_id)["id"] == stale["id"]
+    assert db.pending_ftp_suggestion_by_id(user_id, stale["suggestion_id"]) is not None
+    assert db.latest_ftp(user_id)["ftp_watts"] == CURRENT
 
 
 def test_profile_reset_restarts_the_clock_and_retires_the_suggestion(client):
@@ -1627,11 +1627,15 @@ def test_auto_estimated_rider_is_left_alone_and_asked_once(estimated_client):
 
 
 def test_confirming_makes_the_ftp_the_riders_own(estimated_client):
+    """Confirm stores the value the prompt showed, computed server-side: a
+    posted ``ftp`` (here a tampered 300) is ignored (#540 revision 7)."""
     uid = estimated_client.uid
-    r = estimated_client.post("/ftp-confirm", data={"answer": "confirm", "ftp": "232"},
+    r = estimated_client.post("/ftp-confirm", data={"answer": "confirm", "ftp": "300"},
                               follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/?ftp_confirm=confirmed"
     assert db.get_user_settings(uid)["ftp"] == 232.0
+    latest = db.latest_ftp(uid)
+    assert latest["source"] == "manual" and latest["ftp_watts"] == 232.0
     assert importer.rider_owns_ftp(uid)
     reset = db.latest_ftp_check(uid)
     assert reset["kind"] == "reset" and reset["source"] == "manual"
@@ -1639,16 +1643,41 @@ def test_confirming_makes_the_ftp_the_riders_own(estimated_client):
     assert "Confirm your FTP" not in estimated_client.get("/").text
 
 
-def test_keeping_it_automatic_changes_nothing_and_never_asks_again(estimated_client):
+@pytest.mark.parametrize("answer", ["keep", "", "Confirm"])
+def test_keeping_it_automatic_is_refused(estimated_client, answer):
+    """#540 revision 7: nothing updates FTP automatically, so "Keep it
+    automatic" is gone from the prompt and the server refuses it."""
     uid = estimated_client.uid
-    r = estimated_client.post("/ftp-confirm", data={"answer": "keep"},
+    page = estimated_client.get("/").text
+    assert "Keep it automatic" not in page and 'value="keep"' not in page
+    r = estimated_client.post("/ftp-confirm", data={"answer": answer},
                               follow_redirects=False)
-    assert r.headers["location"] == "/?ftp_confirm=kept"
+    assert r.status_code == 400
     assert db.get_user_settings(uid)["ftp"] is None
-    assert not importer.rider_owns_ftp(uid)
+    assert not db.ftp_confirm_answered(uid)
     assert db.latest_ftp_check(uid) is None          # the clock was not touched
-    assert ftp_check.confirm_prompt(uid) is None
-    assert "Confirm your FTP" not in estimated_client.get("/").text
+    assert ftp_check.confirm_prompt(uid) == {"ftp": 232}
+
+
+def test_the_prompt_stays_and_the_estimate_is_frozen_until_answered(
+    estimated_client, monkeypatch,
+):
+    """Until the rider confirms or enters an FTP, the prompt keeps showing and
+    their estimated FTP keeps working for rides, unchanged: a much stronger
+    ride imported and a daily sweep later, it is still 231.6 W."""
+    uid = estimated_client.uid
+    _insert_ride(uid, utc_now() - dt.timedelta(days=1), [320.0] * 3600)
+    monkeypatch.setattr(importer, "scan_activities", lambda *a, **k: {})
+    importer.run_auto_scan()
+    for _ in range(2):
+        assert "Confirm your FTP: 232 W" in estimated_client.get("/").text
+    assert db.ftp_history_list(uid) == [
+        {"date": "2026-12-01", "ftp_watts": 231.6, "source": "estimated"}
+    ]
+    assert importer.current_ftp(uid) == pytest.approx(231.6)
+    assert importer.has_ftp_basis(uid)
+    with estimated_client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+        assert ws.receive_json()["status"] == "workout"
 
 
 def test_setting_ftp_elsewhere_answers_the_prompt_for_good(estimated_client):
@@ -1693,3 +1722,61 @@ def test_v41_database_gains_the_confirm_column(tmp_path):
     assert db.answer_ftp_confirm(uid, path=path) is True
     assert db.answer_ftp_confirm(uid, path=path) is False   # once
     assert db.ftp_confirm_answered(uid, path=path) is True
+
+
+# ============================================================ revision 7
+# Owner decision A on #540: FTP changes only when the rider types one, accepts
+# a ramp test or accepts wattracker's suggestion. Nothing changes it on its own.
+def test_a_held_back_drop_does_not_also_cite_the_floor():
+    """When the floor binds but still allows a drop, and the drop is then held
+    back, the hold-back decided the result: only its reason is shown."""
+    signals = [
+        fe.Signal("rpe", 200.0, 0.8, "rpe reason", agreeing=3),
+        fe.Signal("hr_efficiency", 250.0, 0.6, "hr reason", agreeing=2),
+    ]
+    est = fe.blend(250.0, signals, holds=[250.0, 250.0])
+    assert est.direction == "unchanged" and est.proposed_ftp == 250.0
+    assert est.reasons[0] == "Rides felt harder, but heart rate is normal — no drop."
+    assert not any("for 20 min" in reason for reason in est.reasons)
+
+
+def test_a_floor_that_decides_is_still_cited():
+    """The floor alone pins the result at current: its reason stays."""
+    signals = [
+        fe.Signal("rpe", 200.0, 0.8, "rpe reason", agreeing=3),
+        fe.Signal("hr_efficiency", 200.0, 0.6, "hr reason", agreeing=2),
+    ]
+    est = fe.blend(250.0, signals, holds=[270.0, 266.0])
+    assert est.direction == "unchanged" and est.proposed_ftp == 250.0
+    assert est.reasons[0].startswith("Held 266 W for 20 min on 2 rides")
+
+
+@pytest.mark.parametrize("route", ["profile", "suggestion", "confirm"])
+def test_every_rider_ftp_route_records_a_manual_history_row(fresh_client, route):
+    """Nothing in the background mirrors a typed FTP into history any more
+    (that was ``evaluate_ftp``), so each route that sets the override writes
+    the rider's own row itself - which the FTP chart and the per-date rescore
+    read."""
+    uid = fresh_client.uid
+    db.complete_onboarding(uid)
+    db.add_ftp_entry(uid, "2026-12-01", 231.6, "estimated")
+    if route == "profile":
+        fresh_client.post("/profile/ftp", data={"ftp": "250"})
+        expected = 250.0
+    elif route == "suggestion":
+        row = db.record_ftp_check(
+            uid, expected_latest_id=db.latest_ftp_check_id(uid),
+            current_ftp=231.6, estimate_ftp=238.0, proposed_ftp=238.0,
+            direction="up", confidence=0.7, low_confidence=False, reasons=[],
+            signals=[], rides=3,
+        )
+        fresh_client.post("/ftp-suggestion", data={
+            "suggestion_id": row["suggestion_id"], "action": "use", "next_path": "/",
+        })
+        expected = 238.0
+    else:
+        fresh_client.post("/ftp-confirm", data={"answer": "confirm"})
+        expected = 232.0
+    assert db.get_user_settings(uid)["ftp"] == expected
+    latest = db.latest_ftp(uid)
+    assert latest["source"] == "manual" and latest["ftp_watts"] == expected

@@ -58,15 +58,24 @@ def score_activity(row: dict, path: Optional[str] = None) -> Optional[dict]:
 
 
 def rescore_imported_activities(
-    user_id: int, activity_ids: Sequence[int], path: Optional[str] = None
+    user_id: int, activity_ids: Sequence[int], path: Optional[str] = None,
+    *, fallback_ftp: Optional[float] = None,
 ) -> int:
-    """Refresh IF and TSS without retaining the whole import in memory."""
+    """Refresh IF and TSS without retaining the whole import in memory.
+
+    Each ride is scored against the FTP history in effect on its date.
+    ``fallback_ftp`` scores rides for a rider with no FTP history at all - a
+    new rider importing past rides before entering an FTP or taking a ramp
+    test. It is a scoring basis only: nothing here writes FTP history.
+    """
     path = path or db_path()
     updated = 0
     for rows in db.activities_for_ftp_rescore(user_id, activity_ids, path):
         updates = []
         for row in rows:
             ftp = row.get("ftp_watts")
+            if ftp is None:
+                ftp = fallback_ftp
             np_value = row.get("np")
             duration_s = row.get("duration_s")
             if ftp is None or np_value is None or duration_s is None:

@@ -359,7 +359,10 @@ def test_profile_ftp_save_validation_reset_and_isolation(client):
     reset = client.post("/profile/ftp", data={"action": "reset"}, follow_redirects=False)
     assert reset.status_code == 303
     assert db.get_user_settings(alice)["ftp"] is None
-    assert zones.resolve_current_ftp(alice)["value"] == 240
+    # Reset falls back to history, and since #540 revision 7 every save writes
+    # the typed value there as the rider's own row (nothing mirrors it in the
+    # background any more), so history's latest is the 275 just saved.
+    assert zones.resolve_current_ftp(alice)["value"] == 275
 
 
 def test_profile_and_api_require_authentication(client):
@@ -382,8 +385,9 @@ def test_ftp_override_set_and_clear_refreshes_profile(client):
     db.add_ftp_entry(uid, "2026-01-01", 230.0, "manual")
     client.post("/profile/ftp", data={"ftp": "280", "action": "save"})
     assert profile_store.for_user(uid).ftp == pytest.approx(280)
+    db.add_ftp_entry(uid, "2099-01-01", 245.0, "manual")
     client.post("/profile/ftp", data={"action": "reset"})
-    assert profile_store.for_user(uid).ftp != pytest.approx(280)
+    assert profile_store.for_user(uid).ftp == pytest.approx(245)
 
 
 def test_hr_max_set_and_clear_refreshes_profile_and_source(client):

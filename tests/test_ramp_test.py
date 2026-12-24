@@ -319,12 +319,13 @@ def test_nothing_is_written_before_the_rider_accepts(client):
     """Not just no ramp_test row - no NEW row of any source, and no change in
     what the app is prescribing from.
 
-    ``save_ride_record`` calls ``evaluate_ftp``, and ``estimate_ftp`` runs the
-    ramp detector over every stream it is given, so before the passive
-    estimator learned to skip a declared test, finishing one wrote its own
-    result back as an 'estimated' row seconds later and ``current_ftp`` moved
-    to it - defeating the confirmation gate entirely while a query for
-    ``source='ramp_test'`` still came back empty.
+    ``save_ride_record`` used to call ``evaluate_ftp``, and ``estimate_ftp``
+    runs the ramp detector over every stream it is given, so before the
+    passive estimator learned to skip a declared test, finishing one wrote its
+    own result back as an 'estimated' row seconds later and ``current_ftp``
+    moved to it - defeating the confirmation gate entirely while a query for
+    ``source='ramp_test'`` still came back empty. (Since #540 revision 7
+    nothing writes the passive estimate at all.)
     """
     uid = _register(client, "rider_offer")
     db.save_user_settings(uid, {"ftp": None})
@@ -353,9 +354,10 @@ def test_an_ordinary_ride_still_feeds_the_passive_estimator(client):
         session_name="Endurance",
         ftp=209,
     )
-    rows = _all_ftp_rows(uid)
-    assert [r["source"] for r in rows] == ["estimated"]
-    assert rows[0]["ftp_watts"] == pytest.approx(150.0, abs=1.0)
+    # Read live, never written (#540 revision 7): no FTP is stored for the
+    # rider, but the estimate that pre-fills one has learned from the ride.
+    assert _all_ftp_rows(uid) == []
+    assert importer.current_ftp(uid) == pytest.approx(150.0, abs=1.0)
 
 
 def test_an_undeclared_ramp_in_an_imported_ride_is_still_recognized():
@@ -459,7 +461,13 @@ def test_the_accept_route_knows_a_rider_failed_before_the_last_step(client):
     assert body["completed_ramp"] is False
 
 
-def test_an_accepted_result_survives_the_next_evaluation_window(client):
+def _sweep(monkeypatch, now):
+    """The daily sweep, minus the watch-folder scan (nothing to import)."""
+    monkeypatch.setattr(importer, "scan_activities", lambda uid: {})
+    importer.run_auto_scan(now)
+
+
+def test_an_accepted_result_survives_the_next_evaluation_window(client, monkeypatch):
     """21 days later the update clock fires; the measurement must still stand.
 
     `current_ftp` reads the LATEST row whatever its source, so an appended
@@ -489,24 +497,23 @@ def test_an_accepted_result_survives_the_next_evaluation_window(client):
     measured = body["ftp"]
 
     later = utc_now() + dt.timedelta(days=22)
-    importer.evaluate_ftp(uid, now=later)
+    _sweep(monkeypatch, later)
 
     assert db.latest_ftp(uid)["source"] == "ramp_test"
     assert importer.current_ftp(uid, now=later) == pytest.approx(measured, abs=0.5)
 
 
-def test_a_manual_row_is_still_superseded_when_the_clock_fires(client):
-    """Protecting a MEASURED result must not freeze a typed one.
+def test_a_reset_manual_ftp_is_not_superseded_by_an_estimate(client, monkeypatch):
+    """Nothing re-estimates FTP any more (#540 revision 7, owner decision A).
 
-    /profile's "use FTP history or FIT estimate" clears user_settings.ftp but
-    leaves behind the manual ftp_history row an earlier sweep wrote. Guarding
-    every asserted source here turned that button into a permanent no-op: the
-    rider asked to go back to automatic and trained on their old typed number
-    forever, with nothing to notice.
+    /profile's reset clears user_settings.ftp and falls back to history. That
+    used to let the next 21-day evaluation replace the rider's typed row with
+    an estimate from their rides; now the typed row stands until the rider
+    changes it, takes a ramp test or accepts wattracker's suggestion.
     """
     import datetime as dt
 
-    uid = _register(client, "rider_manual_thaws")
+    uid = _register(client, "rider_manual_stays")
     importer.save_ride_record(
         user_id=uid,
         started_at=dt.datetime.combine(_test_day(), dt.time(7, 0, 0)),
@@ -516,19 +523,19 @@ def test_a_manual_row_is_still_superseded_when_the_clock_fires(client):
         ftp=209,
     )
     db.save_user_settings(uid, {"ftp": 150.0})
-    importer.evaluate_ftp(uid)                      # writes the manual row
-    assert db.latest_ftp(uid)["source"] == "manual"
+    db.add_ftp_entry(uid, _test_day().isoformat(), 150.0, "manual")
 
     db.set_user_ftp_override(uid, None)             # the reset button
-    importer.evaluate_ftp(uid, now=utc_now() + dt.timedelta(days=30))
+    _sweep(monkeypatch, utc_now() + dt.timedelta(days=30))
 
-    assert db.latest_ftp(uid)["source"] == "estimated"
+    assert db.latest_ftp(uid)["source"] == "manual"
+    assert importer.current_ftp(uid) == pytest.approx(150.0)
 
 
-def test_an_unusable_asserted_row_does_not_freeze_history(client):
-    """current_ftp ignores a row outside the assertable range and estimates
-    instead; blocking on one would leave history and the live basis disagreeing
-    forever - and ftp_rescore reads its basis out of history."""
+def test_an_unusable_asserted_row_is_not_replaced_by_an_estimate(client, monkeypatch):
+    """current_ftp ignores a row outside the assertable range and falls back to
+    the live estimate; nothing writes that estimate over it (#540 revision 7),
+    so the rider has no FTP basis until they enter one or take a ramp test."""
     import datetime as dt
 
     uid = _register(client, "rider_bad_row")
@@ -544,8 +551,9 @@ def test_an_unusable_asserted_row_does_not_freeze_history(client):
     db.add_ftp_entry(uid, _test_day().isoformat(), 3.0, ramp_test.SOURCE,
                      replace_existing=True)
 
-    importer.evaluate_ftp(uid, now=utc_now() + dt.timedelta(days=30))
-    assert db.latest_ftp(uid)["source"] == "estimated"
+    _sweep(monkeypatch, utc_now() + dt.timedelta(days=30))
+    assert db.latest_ftp(uid)["source"] == ramp_test.SOURCE
+    assert not importer.has_ftp_basis(uid)
 
 
 def test_a_measured_rider_still_gets_told_their_ftp_looks_stale(client):

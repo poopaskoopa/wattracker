@@ -616,7 +616,6 @@ def test_import_refreshes_the_snapshot(user_id, monkeypatch):
     from wattracker.ingest import importer
 
     _measures_as(monkeypatch, RiderMetrics(vo2_ratio=1.25, sprint_ratio=4.35))
-    monkeypatch.setattr(importer, "evaluate_ftp", lambda *a, **k: False)
     monkeypatch.setattr(importer, "match_plan_completions", lambda *a, **k: 0)
     monkeypatch.setattr(importer, "ingest_file", lambda *a, **k: 1)
     monkeypatch.setattr(importer.db, "record_scanned_file", lambda *a, **k: None)

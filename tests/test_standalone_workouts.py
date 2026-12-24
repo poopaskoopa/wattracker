@@ -99,6 +99,35 @@ def _complete_plan(user_id, key, rpe, kind="threshold", effective=220.0):
     return workout_id
 
 
+def _legacy_batch(user_id, items, delta, ftp_date=DATE):
+    """A batch applied before #540 revision 7: the estimated row was stepped
+    by ``delta`` and the ratings consumed. (``db.apply_feedback_batch``, which
+    wrote these, is gone; live databases still hold its batches.)"""
+    tables = {"standalone": "standalone_workouts", "plan": "plan_workouts"}
+    conn = db.connect()
+    try:
+        conn.execute(
+            "UPDATE ftp_history SET ftp_watts=ftp_watts+? "
+            "WHERE user_id=? AND date=? AND source='estimated'",
+            (delta, user_id, ftp_date),
+        )
+        batch_id = conn.execute(
+            "INSERT INTO ftp_feedback_batches(user_id,ftp_date,delta,created) "
+            "VALUES (?,?,?,'2026-07-19T20:00:00')",
+            (user_id, ftp_date, delta),
+        ).lastrowid
+        for kind, workout_id in items:
+            conn.execute(
+                f"UPDATE {tables[kind]} SET feedback_applied=1,feedback_batch_id=? "
+                "WHERE user_id=? AND id=?",
+                (batch_id, user_id, workout_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return batch_id
+
+
 def test_v14_migration_preserves_data_and_adds_standalone_table(tmp_path):
     path = str(tmp_path / "migration.db")
     db.init_db(path)
@@ -412,18 +441,22 @@ def test_rating_api_validates_boundary_and_queue_is_on_dashboard_and_calendar(us
         assert "Rate completed workouts" not in client.get("/").text
 
 
-def test_feedback_raises_and_caps_then_is_idempotent(user_id):
+def test_feedback_proposes_a_capped_raise_but_never_applies_it(user_id):
+    """#540 revision 7 (owner decision A): no automatic RPE steps for any
+    rider. The old arithmetic (a 5% capped raise to 210 W) is still what the
+    weekly check logs as RPE feedback's proposal; FTP stays at 200 W and the
+    ratings stay unconsumed for the weekly blend."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     ids = [_complete(user_id, f"up-{n}", 6, effective=230) for n in range(2)]
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
 
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) == 210.0
-    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) is None
-    assert all(db.get_standalone_workout(user_id, item)["feedback_applied"] for item in ids)
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 210.0
+    assert not any(
+        db.get_standalone_workout(user_id, item)["feedback_applied"] for item in ids
+    )
 
 
 def test_cloud_rating_uses_the_desktop_ftp_feedback_path(user_id, monkeypatch):
@@ -445,6 +478,8 @@ def test_cloud_rating_uses_the_desktop_ftp_feedback_path(user_id, monkeypatch):
 
 
 def test_cloud_and_desktop_rerates_produce_equal_ftp_and_suggestion_state(user_id):
+    # Neither path changes FTP or files a suggestion any more (#540 rev 7);
+    # the parity still holds, trivially.
     desktop_user = db.create_user("desktop-parity", "unused-password")
     for rider in (user_id, desktop_user):
         db.add_ftp_entry(rider, DATE, 200, "estimated")
@@ -478,13 +513,18 @@ def test_cloud_and_desktop_rerates_produce_equal_ftp_and_suggestion_state(user_i
     )
 
 
-def test_cloud_edit_reverses_and_reapplies_existing_feedback(user_id, monkeypatch):
+def test_cloud_edit_releases_a_legacy_batch_without_changing_ftp(user_id, monkeypatch):
+    """A cloud correction of a rating inside a pre-revision-7 batch releases
+    the batch's evidence through the same rollback as the desktop, runs the
+    (now FTP-neutral) feedback hook once, and leaves FTP where it is."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     cloud_workout, cloud_activity = _cloud_target(
         user_id, "cloud-in-batch", rpe=6,
     )
     other_workout, _ = _cloud_target(user_id, "other-in-batch", rpe=6)
-    assert importer.apply_rpe_ftp_feedback(user_id, _cloud_now()) == 210.0
+    _legacy_batch(
+        user_id, [("standalone", cloud_workout), ("standalone", other_workout)], 10.0,
+    )
     before = db.get_standalone_workout(user_id, cloud_workout)
     assert before["feedback_applied"]
     assert before["feedback_batch_id"] is not None
@@ -509,25 +549,27 @@ def test_cloud_edit_reverses_and_reapplies_existing_feedback(user_id, monkeypatc
     ) == "applied"
     after = db.get_standalone_workout(user_id, cloud_workout)
     assert after["rpe"] == 9
-    assert after["feedback_batch_id"] != before["feedback_batch_id"]
+    assert after["feedback_batch_id"] is None
+    assert not after["feedback_applied"]
     assert len(rollback_calls) == 1
     assert len(feedback_calls) == 1
+    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0     # frozen, not undone
 
 
-def test_desktop_same_value_rerate_after_cloud_edit_feeds_ftp(user_id):
+def test_desktop_same_value_rerate_after_cloud_edit_changes_no_ftp(user_id):
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     cloud_workout, cloud_activity = _cloud_target(user_id, "desktop-rerate")
     _cloud_target(user_id, "desktop-rerate-peer", rpe=6)
     assert importer.apply_cloud_rpe_edit(
         user_id, cloud_activity, 6, None, edit_id="c" * 32, now=_cloud_now(),
     ) == "applied"
-    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
 
     assert importer.save_workout_rpe(
         user_id, "standalone", cloud_workout, 6, _cloud_now(),
     )
-    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
-    assert db.get_standalone_workout(user_id, cloud_workout)["feedback_applied"]
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
+    assert not db.get_standalone_workout(user_id, cloud_workout)["feedback_applied"]
 
 
 def test_activity_rpe_feedback_keeps_explicit_database_path(tmp_path, monkeypatch):
@@ -550,21 +592,24 @@ def test_activity_rpe_feedback_keeps_explicit_database_path(tmp_path, monkeypatc
     assert importer.set_ride_rpe(
         user_id, second_activity, 6, path=path,
     ).current == 6
-    assert db.latest_ftp(user_id, path=path)["ftp_watts"] == 210.0
+    assert db.latest_ftp(user_id, path=path)["ftp_watts"] == 200.0
+    assert importer.rpe_feedback_proposal(user_id, path=path)["proposed"] == 210.0
 
 
 def test_feedback_lowers_caps_and_ignores_insufficient_or_bad_evidence(user_id):
+    """The proposal arithmetic (still logged by every weekly check) needs two
+    agreeing, compliant, hard ratings; even then FTP does not change."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
     _complete(user_id, "only", 9)
     _complete(user_id, "easy", 9, kind="endurance")
     _complete(user_id, "bad", 9, compliance=.5)
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) is None
+    assert importer.rpe_feedback_proposal(user_id, now) is None
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
     _complete(user_id, "second", 10)
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) == 192.5
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 192.5
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
 
 
 def test_feedback_never_changes_manual_ftp(user_id):
@@ -594,48 +639,81 @@ def test_feedback_expected_rpe_bands_are_type_aware(user_id, kind, rpe, expected
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     _complete(user_id, f"{kind}-1", rpe, kind=kind, effective=230)
     _complete(user_id, f"{kind}-2", rpe, kind=kind, effective=230)
-    result = importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    )
-    assert result == expected
-    assert db.latest_ftp(user_id)["ftp_watts"] == (expected or 200)
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    proposal = importer.rpe_feedback_proposal(user_id, now)
+    assert (proposal or {}).get("proposed") == expected
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
-def test_rating_correction_rolls_back_batch_and_is_idempotent(user_id):
+def test_rating_correction_releases_a_legacy_batch_and_changes_no_ftp(user_id):
+    """#540 revision 7, item 4. Correcting a rating inside a batch applied
+    before automatic steps were removed used to step the estimated row back -
+    writing a stale estimate over the rider's FTP - and restart the weekly
+    clock, retiring the pending suggestion with no FTP change at all. Now it
+    only releases the ratings: no ftp_history write, no reset row, and the
+    pending weekly suggestion stays pending."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     first = _complete(user_id, "correct-1", 6, effective=230)
-    _complete(user_id, "correct-2", 6, effective=230)
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) == 210.0
+    second = _complete(user_id, "correct-2", 6, effective=230)
+    _legacy_batch(user_id, [("standalone", first), ("standalone", second)], 10.0)
+    history = db.ftp_history_list(user_id)
+    assert history[-1]["ftp_watts"] == 210.0
+    check = db.record_ftp_check(
+        user_id, expected_latest_id=db.latest_ftp_check_id(user_id),
+        current_ftp=210.0, estimate_ftp=216.0, proposed_ftp=216.0,
+        direction="up", confidence=0.7, low_confidence=False, reasons=[],
+        signals=[], rides=3,
+    )
 
     now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
     assert importer.save_workout_rpe(user_id, "standalone", first, 9, now)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
     assert importer.save_workout_rpe(user_id, "standalone", first, 9, now)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
+
+    assert db.ftp_history_list(user_id) == history
+    assert db.latest_ftp_check(user_id)["id"] == check["id"]
+    assert db.pending_ftp_suggestion(user_id)["id"] == check["suggestion_id"]
+    assert not db.get_standalone_workout(user_id, second)["feedback_applied"]
 
 
-def test_plan_ratings_share_feedback_policy(user_id):
+def test_a_ramp_test_after_a_legacy_batch_survives_a_correction(user_id):
+    """The rollback stepped the batch's own estimated row back, which after a
+    ramp test re-wrote a stale estimate under it; correcting a rating now
+    leaves every history row alone."""
+    db.add_ftp_entry(user_id, DATE, 200, "estimated")
+    first = _complete(user_id, "ramp-1", 6, effective=230)
+    second = _complete(user_id, "ramp-2", 6, effective=230)
+    _legacy_batch(user_id, [("standalone", first), ("standalone", second)], 10.0)
+    db.add_ftp_entry(user_id, "2026-07-20", 251.0, "ramp_test")
+    history = db.ftp_history_list(user_id)
+
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    assert importer.save_workout_rpe(user_id, "standalone", first, 9, now)
+
+    assert db.ftp_history_list(user_id) == history
+    assert db.latest_ftp_check(user_id) is None
+    assert importer.current_ftp(user_id) == pytest.approx(251.0)
+
+
+def test_plan_ratings_never_change_ftp(user_id):
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     first = _complete_plan(user_id, "plan-feedback-1", 6, effective=230)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 200
     second = _complete_plan(user_id, "plan-feedback-2", 6, effective=230)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
-    assert db.get_plan_workout(user_id, first)["feedback_applied"]
-    assert db.get_plan_workout(user_id, second)["feedback_applied"]
-
-
-def test_valid_plan_rpe_ten_participates_in_ftp_feedback(user_id):
-    db.add_ftp_entry(user_id, DATE, 200, "estimated")
-    first = _complete_plan(user_id, "plan-too-hard-1", 10)
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
-    second = _complete_plan(user_id, "plan-too-hard-2", 10)
+    assert not db.get_plan_workout(user_id, first)["feedback_applied"]
+    assert not db.get_plan_workout(user_id, second)["feedback_applied"]
 
-    # threshold RPE 10 -> 2 points over neutral (8) -> 2 * 0.025 = 5% drop.
-    assert db.latest_ftp(user_id)["ftp_watts"] == 190.0
-    assert db.get_plan_workout(user_id, first)["feedback_applied"]
-    assert db.get_plan_workout(user_id, second)["feedback_applied"]
+
+def test_valid_plan_rpe_ten_participates_in_the_feedback_proposal(user_id):
+    db.add_ftp_entry(user_id, DATE, 200, "estimated")
+    _complete_plan(user_id, "plan-too-hard-1", 10)
+    _complete_plan(user_id, "plan-too-hard-2", 10)
+
+    # threshold RPE 10 -> 2 points over neutral (8) -> 2 * 0.025 = 5% drop,
+    # proposed and logged, never applied.
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 190.0
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
 def test_invalid_plan_evidence_cannot_change_estimated_ftp(user_id):
@@ -674,15 +752,15 @@ def test_invalid_plan_evidence_cannot_change_estimated_ftp(user_id):
     assert not db.get_plan_workout(user_id, missing_activity)["feedback_applied"]
 
 
-def test_mixed_plan_standalone_batch_rolls_back_across_kinds(user_id):
+def test_mixed_plan_standalone_batch_releases_across_kinds(user_id):
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     standalone = _complete(user_id, "mixed-standalone", 6, effective=230)
     plan = _complete_plan(user_id, "mixed-plan", 6, effective=230)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
+    _legacy_batch(user_id, [("standalone", standalone), ("plan", plan)], 10.0)
 
     now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
     assert importer.save_workout_rpe(user_id, "plan", plan, 9, now)
-    assert db.latest_ftp(user_id)["ftp_watts"] == 200.0
+    assert db.latest_ftp(user_id)["ftp_watts"] == 210.0
     assert not db.get_standalone_workout(user_id, standalone)["feedback_applied"]
 
 
@@ -894,21 +972,23 @@ def test_truncated_session_honest_low_rating_no_longer_inflates_ftp(user_id):
     for n in range(2):
         _complete(user_id, f"short-{n}", 6, effective=230, minutes=45)
 
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) is None
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    assert importer.rpe_feedback_proposal(user_id, now) is None
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
     assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
-def test_full_volume_session_low_rating_still_raises_ftp(user_id):
-    """The full-dose path is untouched: 36 min in zone at 6/10 still moves."""
+def test_full_volume_session_low_rating_still_proposes_a_raise(user_id):
+    """The full-dose path is untouched: 36 min in zone at 6/10 still proposes
+    a raise (logged by the weekly check, never applied)."""
     db.add_ftp_entry(user_id, DATE, 200, "estimated")
     for n in range(2):
         _complete(user_id, f"full-{n}", 6, effective=230, minutes=60)
 
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) == 210.0
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 210.0
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
 def test_truncated_session_can_still_move_ftp_when_the_rating_is_low_enough(user_id):
@@ -918,10 +998,11 @@ def test_truncated_session_can_still_move_ftp_when_the_rating_is_low_enough(user
         _complete(user_id, f"very-easy-{n}", 4, effective=230, minutes=45)
 
     # Neutral 6, rated 4 -> 2 points under -> the same 5% step a full session
-    # rated 6 would have produced.
-    assert importer.apply_rpe_ftp_feedback(
-        user_id, dt.datetime.fromisoformat(f"{DATE}T20:00:00")
-    ) == 210.0
+    # rated 6 would have proposed. Proposed only: FTP does not move.
+    now = dt.datetime.fromisoformat(f"{DATE}T20:00:00")
+    assert importer.rpe_feedback_proposal(user_id, now)["proposed"] == 210.0
+    assert importer.apply_rpe_ftp_feedback(user_id, now) is None
+    assert db.latest_ftp(user_id)["ftp_watts"] == 200
 
 
 # ----------------------------------------------- suggestions under manual FTP
@@ -1007,8 +1088,13 @@ def test_accepting_a_suggestion_writes_it_as_the_manual_value(user_id):
     assert db.get_user_settings(user_id)["ftp"] == 247
     assert importer.current_ftp(user_id) == 247.0
     assert db.pending_ftp_suggestion(user_id) is None
-    # Still nothing automatic: the estimated history row was never touched.
-    assert db.latest_ftp(user_id)["ftp_watts"] == 200
+    # Still nothing automatic: the estimated history row was never touched,
+    # and the accepted value is recorded as the rider's own (#540 rev 7).
+    rows = db.ftp_history_list(user_id)
+    assert {"date": DATE, "ftp_watts": 200.0, "source": "estimated"} in rows
+    assert rows[-1] == {
+        "date": utc_today().isoformat(), "ftp_watts": 247.0, "source": "manual",
+    }
 
 
 def test_dismissing_a_suggestion_changes_nothing_and_it_does_not_return(user_id):
