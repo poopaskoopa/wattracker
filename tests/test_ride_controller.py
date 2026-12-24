@@ -563,6 +563,47 @@ def test_finished_ride_saves_activity(user_id):
     assert acts[0]["tss"] >= 0
 
 
+def test_finished_state_carries_saved_activity_for_post_ride_rating(user_id):
+    # The ride page rates the ride it just finished from this frame alone.
+    c = RideController(
+        _two_block_session(), 200, user_id=user_id, start_grace_s=0,
+        autosave=True,
+    )
+    for _ in range(20):
+        c.tick(power=180, dt=1)
+    final = c.stop()
+    assert final["status"] == "finished"
+    assert final["started"] is True
+    assert final["activity_id"] == c.activity_id
+    assert db.get_activity(user_id, final["activity_id"]) is not None
+
+
+def test_finished_state_without_save_says_ride_started(user_id):
+    # Autosave off (e.g. a connector holds the record): finished, started,
+    # but nothing to rate yet.
+    c = RideController(
+        _two_block_session(), 200, user_id=user_id, start_grace_s=0,
+        autosave=False,
+    )
+    for _ in range(5):
+        c.tick(power=180, dt=1)
+    final = c.stop()
+    assert final["status"] == "finished"
+    assert final["started"] is True
+    assert final["activity_id"] is None
+
+
+def test_finished_state_before_first_pedal_stroke_is_not_started(user_id):
+    c = RideController(
+        _two_block_session(), 200, user_id=user_id, autosave=True,
+    )
+    final = c.stop()
+    assert final["status"] == "finished"
+    assert final["started"] is False
+    assert final["activity_id"] is None
+    assert c.state()["started"] is False
+
+
 def test_finished_selected_ride_links_saved_activity_to_plan_workout(user_id):
     started = dt.datetime(2026, 7, 10, 9, 0, 0)
     plan_id = db.create_plan(user_id, "Selected ride", "2026-07-10", 1)
