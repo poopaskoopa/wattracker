@@ -6,7 +6,8 @@ WatTracker up for the first time.
 | What happened | Do this |
 |---|---|
 | New or wiped computer | [1. Desktop](#1-desktop-app-and-your-data), then [4. Connect](#4-connect-a-desktop-to-the-cloud), then [5. Phone](#5-phone) |
-| Lost, new or wiped phone | [5. Phone](#5-phone) only |
+| **Phone lost or stolen** | [Cut it off now](#lost-or-stolen-phone), then [5. Phone](#5-phone) for the new one |
+| New or wiped phone, old one accounted for | [5. Phone](#5-phone) only |
 | Cloud apps broken, storage intact | [3A](#3a-redeploy-storage-intact) |
 | Cloud deleted, or its storage lost | [3B](#3b-rebuild-from-nothing), then 4, then 5 |
 | Cloud answers 503 `public API unavailable` | [The kill switch](#kill-switch) |
@@ -46,6 +47,8 @@ On macOS, with your own encrypted drive as the destination:
 ditto ~/.wattracker "/Volumes/BACKUP/wattracker-$(date +%Y%m%d)"
 ```
 
+On Windows, see [the PowerShell commands](#windows-commands).
+
 **Time Machine also covers this**, as long as it backs up to another disk and
 does not exclude the folder. `tmutil isexcluded ~/.wattracker` should answer
 `[Included]`. It does not replace the password manager for cloud secrets.
@@ -69,12 +72,23 @@ password and the cloud credential. Both are replaced during recovery.
 
 > **Restoring data? Check the build first.** You need one that includes
 > [#541](https://github.com/poopaskoopa/wattracker/pull/541) and
-> [#542](https://github.com/poopaskoopa/wattracker/pull/542). The
-> `preview-latest` of 2026-10-24 has neither. Once both are merged, use a
-> newer preview or build from `main`.
+> [#542](https://github.com/poopaskoopa/wattracker/pull/542); each page must
+> say **Merged**. Ignore the date on the release page: it does not change when
+> the files do. Copy the commit after "built from main commit" there, open
+> `https://github.com/poopaskoopa/wattracker/commits/COMMIT`, and look for
+> `#541` and `#542` in the list. If either is missing or you are unsure, build
+> from `main` as below.
 
-The published builds are unsigned. On macOS, check the file against the
-release's `SHA256SUMS.txt`, drag the app to Applications, then run
+The published builds are unsigned. On macOS, download both
+`desktop-preview-…-macos.dmg` and `desktop-preview-…-SHA256SUMS.txt`, then check
+the download. It must say `OK`:
+
+```sh
+cd ~/Downloads
+shasum -a 256 --ignore-missing -c desktop-preview-*-SHA256SUMS.txt
+```
+
+Open the `.dmg`, drag the app to Applications, then run
 `xattr -dr com.apple.quarantine /Applications/wattracker.app`. The file ending
 `-connector.exe` is not the desktop app.
 
@@ -104,8 +118,23 @@ the app. If you already opened it, quit it (and run `./stop.sh` if you used
 ditto "/Volumes/BACKUP/wattracker-YYYYMMDD" ~/.wattracker
 ```
 
-**Restore from Time Machine.** The folder is hidden, so Finder does not show it
-by default:
+**Restore from Time Machine onto a new or wiped Mac.** Not tested. Connect the
+backup disk first.
+
+- **Simplest:** open **Migration Assistant** (in Applications > Utilities, or
+  offered when you first set up the Mac), choose **From a Mac, Time Machine
+  backup or Startup disk**, and transfer your old user account. Log in to that
+  account and check that `~/.wattracker` is there. See
+  [Apple's steps](https://support.apple.com/en-us/102551).
+- **Only this folder:** follow the steps below, but in step 3 hold **Option**
+  while the Time Machine menu is open, choose **Browse Other Backup Disks**, and
+  pick the old Mac. If you are asked where to restore, choose your home folder.
+
+If macOS says `.wattracker` already exists, cancel, move the existing one aside
+with the first command above, and restore again.
+
+**Restore from Time Machine on the same Mac.** The folder is hidden, so Finder
+does not show it by default:
 
 1. Quit the app (and run `./stop.sh` if you used `./start.sh`).
 2. In Finder, press **Command-Shift-G**, enter `~/.wattracker`, and press
@@ -114,7 +143,7 @@ by default:
 3. Click the Time Machine icon in the menu bar and choose **Browse Time
    Machine Backups**. If the icon is missing, open Time Machine from
    Applications.
-4. Go back to the date you want. For a new or wiped computer, select the whole
+4. Go back to the date you want. To get everything back, select the whole
    `.wattracker` folder. For an earlier day, select one file in `backups/`.
 5. Click **Restore**. If you restored one backup file, continue below from
    "List the backups".
@@ -147,9 +176,7 @@ Then restore one, replacing `1` with the number shown:
 From a source checkout, use `.venv/bin/python -m wattracker.restore_backup`
 in place of `/Applications/.../wattracker restore`.
 
-On Windows, run `wattracker-restore.exe` and then
-`wattracker-restore.exe --restore N` from the install folder. The tool first
-saves any database it is about to replace.
+The tool first saves any database it is about to replace.
 
 If it refuses because the `pre-restore backup failed`, the current database is
 probably damaged. Move it aside, list the backups again because the numbers
@@ -162,13 +189,49 @@ mkdir "$d" && mv ~/.wattracker/wattracker.db* "$d"/
 
 Ignore any new `pre-restore` entry of 0 B.
 
+#### Windows commands
+
+**Not tested on Windows.** Use PowerShell, with WatTracker quit and `E:` as your
+backup drive.
+
+Copy the data folder out:
+
+```powershell
+Copy-Item "$HOME\.wattracker" "E:\wattracker-$(Get-Date -Format yyyyMMdd)" -Recurse
+```
+
+Restore the whole folder, moving any new one aside first:
+
+```powershell
+if (Test-Path "$HOME\.wattracker") { Rename-Item "$HOME\.wattracker" ".wattracker.before-restore-$(Get-Date -Format yyyyMMddHHmmss)" }
+Copy-Item "E:\wattracker-YYYYMMDD" "$HOME\.wattracker" -Recurse
+```
+
+Or copy in one backup file, list the backups, and restore one by its number:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.wattracker\backups"
+Copy-Item "E:\wattracker-YYYYMMDD-HHMMSS-daily.db" "$HOME\.wattracker\backups"
+& "$env:LOCALAPPDATA\Programs\wattracker\wattracker-restore.exe"
+& "$env:LOCALAPPDATA\Programs\wattracker\wattracker-restore.exe" --restore 1
+```
+
+Move a damaged database aside:
+
+```powershell
+$d = "$HOME\.wattracker\damaged-$(Get-Date -Format yyyyMMddHHmmss)"
+New-Item -ItemType Directory $d
+Move-Item "$HOME\.wattracker\wattracker.db*" $d
+```
+
 ### Check
 
 - [ ] Your old username and password sign in.
 - [ ] Activities shows your latest ride.
 - [ ] Settings: re-enter the Zwift password, and check the Activities folder.
 - [ ] Settings > Cloud sync says **Not enrolled** on a new computer. That is
-      expected. Continue with [step 4](#4-connect-a-desktop-to-the-cloud).
+      expected. (After Migration Assistant it may say **Enrolled**; enroll again
+      anyway.) Continue with [step 4](#4-connect-a-desktop-to-the-cloud).
 
 ## 2. Who can use the cloud
 
@@ -211,8 +274,13 @@ read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOK
   commands read `WATTRACKER_CLOUD_OPERATOR_TOKEN`.
 - The first call after a quiet period can time out while the app starts. Try
   again once.
-- The list shows no names. Run it before and after each enrollment, and write
-  down whose handle is whose.
+- The list shows no names or dates. Run it before and after each enrollment: the
+  handle that appears is the new one. Write down whose it is.
+- <a id="find-the-old-handle"></a>**To find a rider's old handle,** use those
+  notes. Without notes, rule out the handle that appeared at the new enrollment
+  and any you know belong to other riders; the old one is among the other
+  `active` handles. If several remain and a phone was stolen, revoke them all.
+  Anyone cut off by mistake enrolls again with a new invitation.
 - Revoking cuts off that desktop and all its phones. It does not delete their
   cloud data, and a revoked desktop can no longer delete it either.
 - **If the operator token leaks,** replace it: someone holding it can enroll
@@ -262,14 +330,31 @@ export WATTRACKER_CLOUD_OPERATOR_TOKEN="$WATTRACKER_OPERATOR_TOKEN"
   --resource-group "$RESOURCE_GROUP" --always-deploy
 ```
 
-Paste each saved secret at its silent prompt. To replace one, paste the output
-of the matching `openssl` command in 3B.
+Paste each saved secret at its silent prompt. To replace one, run the matching
+`openssl` command in 3B, **save the output in the password manager first**, then
+paste it.
 
-**When you replace the operator token,** the script can end with `cloud admin
-version command failed`, because the running apps still hold the old one.
-Restart the active revision of both container apps in the Azure portal, then
-run `admin version` yourself. Also check that `readImage` and `syncImage` in
-the parameter file still match what is deployed.
+**If the script ends with `cloud admin version command failed`,** the deployment
+itself has finished; only the final check failed. The app may have been slow to
+start, or, if you replaced the operator token, may still hold the old one.
+
+1. Run `admin version`. If it fails twice, restart the active revision of both
+   container apps in the Azure portal and try again.
+2. Run the same `deploy_cloud.py` command again until it ends with `cloud
+   deployment completed`. That also makes `readImage` and `syncImage` match what
+   is deployed: the script may have put the old values back. Do not deploy that
+   file with `az` before then, or you could bring back the old image.
+
+**If the script stops with `GitHub CLI failed`** but `gh auth status` is fine,
+the image in the parameter file may be older than GitHub's 90 days of logs. Get
+the current digest as in [3B step 4](#3b-rebuild-from-nothing), set both
+`readImage` and `syncImage` to it, and run the script again. If the newest
+publishing run is that old too, first run the command below and wait for the
+**Publish cloud image** run to finish on GitHub's Actions page:
+
+```sh
+gh workflow run cloud-publish.yml --ref main
+```
 
 If the container apps **environment** was recreated, the address may have
 changed. Go to [3C](#3c-if-the-cloud-address-changed).
@@ -307,6 +392,7 @@ each phone a new pairing.
    `budgetHookPrincipalId`, `budgetStartDate` and `budgetEndDate`.
 4. **Image.** Get the current digest and verify it, using
    [Immutable cloud image handoff](../infra/azure/DEPLOY.md#immutable-cloud-image-handoff).
+   For `COMMIT`, use the output of `git rev-parse HEAD` on current `main`.
    Put the same reference in `readImage` and `syncImage`.
 5. **Deploy.** Use `az` directly this time. `deploy_cloud.py` expects a cloud
    that already answers. Read the `what-if` output before running `create`.
@@ -396,8 +482,19 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 3. Wait for **Last successful push** to show a time. Sync runs every 15
    minutes.
 
-**Enrolling again disconnects every phone paired before.** Pair each one again
-([step 5](#5-phone)).
+**Enrolling again does not disconnect phones paired before.** They keep reading
+the old cloud copy, which no longer updates, until the owner revokes the old
+installation. This desktop can no longer see or revoke them. So, every time you
+enroll again:
+
+1. **Lost or stolen phone?** Have the owner revoke the old handle
+   [**now**](#lost-or-stolen-phone).
+2. **Owner, required:** revoke the old handle in every case.
+   [Find it](#find-the-old-handle), then run
+   `admin revoke-installation HANDLE`. This cuts off the old phones. It does not
+   delete the old installation's cloud data, and there is no command that does.
+3. **On each phone you still have:** **Settings > Remove this device**, then pair
+   it again ([step 5](#5-phone)).
 
 If you run from source, install with `pip install -e '.[desktop,ble]'` as in the
 quickstart. `./start.sh` alone does not install what enrolling needs.
@@ -406,8 +503,8 @@ Each WatTracker account on the computer needs its own invitation. The
 computer's clock must be correct to within five minutes.
 
 **After restoring an older database, always enroll again,** even if Settings
-says **Enrolled**. Otherwise the cloud can reject every upload with
-`stale revision`.
+says **Enrolled**. Otherwise the cloud can reject every upload, and Settings
+shows `cloud sync failed (409)`.
 
 **Restored database?** Use a build that includes
 [#541](https://github.com/poopaskoopa/wattracker/pull/541). Without it,
@@ -416,14 +513,25 @@ enrolling again reports success but uploads almost nothing.
 If the app quits while enrolling, or Settings then says `Cloud sync endpoint is
 not configured`, enroll again with a new invitation.
 
-**Owner, afterwards:** enrolling again creates a new installation and does not
-remove the old one. Revoke the old handle. That does not delete
-the old installation's cloud data, and there is no command that does.
-
 ## 5. Phone
 
 Nothing on the phone needs backing up. Pairing connects it to whichever
 rider's desktop made the code, so there is no user ID to re-enter.
+
+### Lost or stolen phone
+
+Do this first. Until it is cut off, the phone can keep reading that rider's data.
+
+- **The desktop has not enrolled again since that phone was paired:** on the
+  desktop, **Settings > Cloud sync > Refresh paired devices**, then **Revoke**
+  beside the phone. This works even with sync turned off.
+- **The desktop is gone too, has enrolled again, or does not list the phone:**
+  only the cloud's owner can cut it off. Ask them to
+  [find the old handle](#find-the-old-handle) and run
+  `admin revoke-installation HANDLE`. If that desktop is still using the handle,
+  it is cut off too: [enroll it again](#4-connect-a-desktop-to-the-cloud).
+
+### Set up a phone
 
 1. **Install.**
    - **iOS:** install TestFlight, sign in with the invited Apple account, and
@@ -433,13 +541,16 @@ rider's desktop made the code, so there is no user ID to re-enter.
      internal testing; the owner adds testers in Play Console. As of
      2026-12-23 no release has been published this way (#199), so the owner
      must first cut one, below.
-2. **On the desktop:** **Settings > Cloud sync > Generate pairing code**.
-3. **On the phone:** choose the cloud data source, then scan the QR code or
-   type the code. It works once, for 10 minutes.
-4. **Check** that the phone shows your latest ride.
-5. **Remove the old phone:** on the desktop, **Refresh paired devices**, then
-   **Revoke**. Do this straight away for a lost or stolen phone; it works even
-   with sync turned off.
+2. **Already paired before?** On the phone, **Settings > Remove this device**.
+3. **On the desktop:** **Settings > Cloud sync > Generate pairing code**.
+4. **On the phone:** choose the cloud data source. On iPhone or iPad, scan the QR
+   code or type the code. On Android, type the code. It works once, for 10
+   minutes.
+5. **Check** that the phone shows your latest ride.
+6. **Replacing a phone?** On the desktop, **Refresh paired devices**, then
+   **Revoke** beside the old one. A phone paired before this desktop last
+   enrolled is not listed; the owner must
+   [revoke the old handle](#find-the-old-handle).
 
 To let the phone set RPE, tick **Allow this device to edit rides** beside it.
 
@@ -462,5 +573,6 @@ Owner only.
 - [ ] The desktop shows your latest ride.
 - [ ] **Last successful push** is recent.
 - [ ] The phone shows the same ride.
-- [ ] `admin list-installations` shows only handles you recognise as active.
+- [ ] `admin list-installations` (owner) shows only handles you recognise as
+      `active`, and every replaced one as `revoked`.
 - [ ] A new copy of the data folder is stored off this computer.
