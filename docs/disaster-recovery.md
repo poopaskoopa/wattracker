@@ -335,21 +335,29 @@ is missing, [contain it](#contain-a-missing-device). If not, leave it.
 sync on and click **Generate pairing code**. They must get a code. If they do not,
 the test in step 3 proves nothing.
 
+In steps 2 and 3, ignore an older code still on the page and read the message:
+
+- `A pairing code could not be generated right now`: the only one that counts as a
+  failure.
+- `Another cloud operation is still running`: the test did not run. Wait a minute
+  and click again.
+- `Cloud enrollment is not complete`: this desktop has no finished enrollment it can
+  use, so the test proves nothing about the revoked handle.
+
 1. The command must print `"status": "revoked"` with the handle from your notes.
 2. **Every other rider:** first check that the API is on (the
    [kill switch check](#kill-switch) prints `404`). With **Enable cloud sync**
    ticked and saved, each clicks **Generate pairing code**. A new code with no
-   error message means they are fine. Ignore an older code still on the page: if it
-   says `A pairing code could not be generated right now`, that is a failure. On a
-   failure, check their internet connection and try again. If it still fails, treat
-   them as wrongly revoked: they need a new invitation and must pair every phone
-   again, and the missing device **may still work**, so
-   [contain it](#contain-a-missing-device). (Their desktop still says **Enrolled**,
-   and shows `cloud sync failed (401)` only once there is something new to upload.)
+   error message means they are fine. On a failure, check their internet connection
+   and try again. If it still fails, treat them as wrongly revoked: they need a new
+   invitation and must pair every phone again, and the missing device **may still
+   work**, so [contain it](#contain-a-missing-device). (Their desktop still says
+   **Enrolled**. Its status may show `Cloud RPE edit pull failed.`, or
+   `cloud sync failed (401)` once there is something new to upload.)
 3. **The affected rider,** only if their desktop has not enrolled again and they got
-   a code just before you revoked: with sync still on, the same click must now show
-   that error. A greyed-out button proves nothing. If they still have another phone
-   paired from the same installation, it must stop updating.
+   a code just before you revoked: with sync still on, the same click must now
+   show the failure message. A greyed-out button proves nothing. If they still have
+   another phone paired from the same installation, it must stop updating.
 4. **If step 3 is not possible,** nothing can test it directly. Rely on it only if
    the handle came from your notes and step 2 passed. Otherwise treat it as not cut
    off.
@@ -715,7 +723,8 @@ enroll again:
    phones. It does not delete the old installation's cloud data, and there is no
    command that does.
 3. **On each phone you still have:** **Settings > Remove this device**, then pair
-   it again ([step 5](#5-phone)).
+   it again ([step 5](#5-phone)). Click **Generate pairing code** for a fresh code;
+   do not use one already on the page.
 
 If you run from source, install with `pip install -e '.[desktop,ble]'` as in the
 quickstart. `./start.sh` alone does not install what enrolling needs.
