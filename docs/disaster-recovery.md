@@ -184,8 +184,12 @@ in place of `/Applications/.../wattracker restore`.
 
 The tool first saves any database it is about to replace.
 
-If it refuses because the `pre-restore backup failed`, the current database is
-probably damaged. Move it aside, list the backups again because the numbers
+**If it says `the database is in use by another program`,** nothing is damaged: do
+not move any files. Quit WatTracker, run `./stop.sh` if you used `./start.sh`,
+close anything else that has the database open, and try again.
+
+**Only if it says `pre-restore backup failed`,** the current database is probably
+damaged. With WatTracker quit, move it aside, list the backups again because the numbers
 can change, then restore:
 
 ```sh
@@ -222,7 +226,7 @@ Copy-Item "E:\wattracker-YYYYMMDD-HHMMSS-daily.db" "$HOME\.wattracker\backups"
 & "$env:LOCALAPPDATA\Programs\wattracker\wattracker-restore.exe" --restore 1
 ```
 
-Move a damaged database aside:
+Move a damaged database aside, only after `pre-restore backup failed`:
 
 ```powershell
 $d = "$HOME\.wattracker\damaged-$(Get-Date -Format yyyyMMddHHmmss)"
@@ -304,14 +308,17 @@ Count the rows first:
 - **0 rows** usually means the command failed. Run it without the `| grep` part.
 
 **Write each handle down when it is created.** Enroll one desktop at a time, and
-let any other unused invitation expire first (15 minutes). List before and after. If both
-lists have fewer than 64 rows and exactly one handle is new, write it down with
-the rider's name and the date. If two are new, revoke those two and enroll both
+let any other unused invitation expire first (15 minutes). List before and after.
+If both lists have fewer than 64 rows and exactly one handle is new, write it down
+with the rider's name and the date. If two are new, revoke those two and enroll both
 riders again, one at a time.
 
 **No notes yet?** If you have only ever invited one rider, the list has fewer than
 64 rows and exactly one handle is `active`, that handle is theirs. Otherwise have
-the riders enroll again one at a time, and note each new handle.
+the riders [enroll again](#enrolling-again) one at a time, and note each new
+handle. They must also pair every phone again. Once **every** rider has enrolled
+again and is in your notes, and the list has fewer than 64 rows, every `active`
+handle that is not in your notes is an old one: revoke it.
 
 <a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is
 in your notes, or the list has fewer than 64 rows and your notes name the owner of
@@ -324,19 +331,28 @@ is missing, [contain it](#contain-a-missing-device). If not, leave it.
 
 ### After revoking, check it was the right one
 
+**Before you revoke,** if you can reach the affected rider, have them turn cloud
+sync on and click **Generate pairing code**. They must get a code. If they do not,
+the test in step 3 proves nothing.
+
 1. The command must print `"status": "revoked"` with the handle from your notes.
-2. **Every other rider:** with cloud sync on, click **Settings > Cloud sync >
-   Generate pairing code**. They must get a code. If one does not, you revoked the
-   wrong installation: that rider needs a new invitation and must pair every phone
-   again, and the missing device **still works**, so
+2. **Every other rider:** first check that the API is on (the
+   [kill switch check](#kill-switch) prints `404`). With **Enable cloud sync**
+   ticked and saved, each clicks **Generate pairing code**. A new code with no
+   error message means they are fine. Ignore an older code still on the page: if it
+   says `A pairing code could not be generated right now`, that is a failure. On a
+   failure, check their internet connection and try again. If it still fails, treat
+   them as wrongly revoked: they need a new invitation and must pair every phone
+   again, and the missing device **may still work**, so
    [contain it](#contain-a-missing-device). (Their desktop still says **Enrolled**,
    and shows `cloud sync failed (401)` only once there is something new to upload.)
-3. **The affected rider:** if their desktop has not enrolled again, **Generate
-   pairing code** must now fail. If they still have another phone paired from the
-   same installation, it must stop updating.
-4. **If step 3 is not possible,** because only the missing device used that
-   installation, nothing can test it directly. Rely on it only if the handle came
-   from your notes and step 2 passed. Otherwise treat it as not cut off.
+3. **The affected rider,** only if their desktop has not enrolled again and they got
+   a code just before you revoked: with sync still on, the same click must now show
+   that error. A greyed-out button proves nothing. If they still have another phone
+   paired from the same installation, it must stop updating.
+4. **If step 3 is not possible,** nothing can test it directly. Rely on it only if
+   the handle came from your notes and step 2 passed. Otherwise treat it as not cut
+   off.
 
 ### Contain a missing device
 
@@ -350,22 +366,56 @@ downloaded stays on it.
 2. While it is off, `list-installations`, `invite` and `revoke-installation` do not
    work, and a revoke misleadingly says `no such installation`. So look for your
    notes and have your commands ready first.
-3. **If you find the handle:** turn the API on, revoke at once, then
-   [check](#after-revoking-check-it-was-the-right-one). The missing device can read
-   from the moment the API is on until the revoke succeeds. If any
-   check fails, turn it off again.
+3. **If you find the handle:** turn the API on, wait until the check prints `404`,
+   then revoke immediately. `no such installation` before then only means the API
+   is still off. Then [check](#after-revoking-check-it-was-the-right-one). The
+   missing device can read from the moment the API is on until the revoke
+   succeeds. If any check fails, turn it off again.
 4. **If you cannot find it,** either stay off, or start everyone again. Both ways
-   below cut off **every** desktop and phone: each rider then needs a new
-   invitation, one at a time, and must pair every phone again. Warn them first.
+   below cut off **every** desktop and phone: each rider must then
+   [enroll again](#enrolling-again), one at a time, and pair every phone again.
+   Warn them first.
    - **Fewer than 64 rows:** turn the API on, list, and revoke every `active`
      handle. List again: there must be fewer than 64 rows and none `active`.
      The missing device can read until its own handle is revoked.
    - **64 rows:** no command can show or revoke a hidden, unrecorded installation.
-     The only way is new, empty storage: with the API still off, put a new unused
-     `storageName` in the parameter file and follow
-     [3B](#3b-rebuild-from-nothing), creating only what is missing. The new storage
-     starts with the API on and knows no old device. Not tested. The old storage
-     account still holds riders' data; delete it once everyone is back.
+     Keep the API off and [reset every enrollment](#reset-every-enrollment).
+
+#### Reset every enrollment
+
+**Not tested on Azure.** This deletes the one table that holds every enrollment,
+pairing and invitation, then lets a normal redeploy create it again, empty.
+
+> **This cannot be undone.** Every desktop and phone is cut off for good, and RPE
+> changes made on phones that no desktop has picked up yet are lost. Rides on the
+> desktops are safe. The old cloud copies stay in storage, where no device can reach
+> them.
+
+1. Turn the public API off first and check that it prints `503`. Then, in the same
+   terminal, with `STORAGE_NAME` set to the `storageName` in your parameter file, not
+   the Function's own storage account:
+
+   ```sh
+   export STORAGE_NAME='YOUR_STORAGE_NAME'
+   TABLES="https://management.azure.com$(az storage account show --name "$STORAGE_NAME" \
+     --resource-group "$RESOURCE_GROUP" --query id --output tsv)/tableServices/default/tables"
+   az rest --method get --url "$TABLES?api-version=2023-05-01" --query "value[].name" --output tsv
+   ```
+
+   It must list `CloudAuth`, `CloudControl`, `CloudObjects` and `CloudReplay`. If
+   not, stop. Delete only `CloudAuth`: `CloudControl` keeps the API off.
+2. **The point of no return:**
+
+   ```sh
+   az rest --method delete --url "$TABLES/CloudAuth?api-version=2023-05-01"
+   ```
+
+3. Wait five minutes, then redeploy with [3A](#3a-redeploy-storage-intact) and your
+   saved secrets. Azure can take 10 minutes to apply the permissions, so
+   `admin version` may fail at first. The API stays off.
+4. Turn the API on. `admin list-installations` must print `{"installations": []}`.
+   That proves the missing device is cut off. If it does not, turn the API off again.
+5. Enroll the riders one at a time, and write down each handle.
 
 ### If the operator token leaks
 
@@ -459,10 +509,22 @@ changed. Go to [3C](#3c-if-the-cloud-address-changed).
 ### 3B. Rebuild from nothing
 
 If only the storage account was lost, do the same steps but create only what is
-missing. **If `wattracker-vnet` still exists, do not run `az network vnet
+missing. First look in the Azure portal under **Storage accounts > Restore**: a
+deleted account can sometimes be recovered within 14 days, which keeps every
+enrollment. **If `wattracker-vnet` still exists, do not run `az network vnet
 create`:** it can remove the live network's subnets. Still run the `export`,
 `az login` and `az account set` lines from DEPLOY.md section 1, with your
 existing names, because later steps use them.
+
+**Keep the same subscription, resource group name and `storageName` as before.**
+The template's custom roles have fixed names, which Azure allows only once, but
+their IDs come from those three. The old roles can outlive what you deleted, so a
+different name will probably stop the deployment with
+`RoleDefinitionWithSameNameExists`. A deleted storage name can also stay reserved,
+reportedly for about 14 days. `az storage account check-name --name 'YOUR_STORAGE_NAME'`
+shows whether it is free. If you cannot reuse the names, the old roles, all named
+`Wattracker …`, must be deleted first or the template changed. None of this has been
+tested.
 
 Every enrollment and pairing is gone. Each desktop needs a new invitation and
 each phone a new pairing.
@@ -622,6 +684,12 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 4. **Owner:** list again and
    [write down the new handle](#which-handle-is-whose) and whose it is.
 
+### Enrolling again
+
+**For any reason,** that desktop needs a build that includes
+[#541](https://github.com/poopaskoopa/wattracker/pull/541). Without it, enrolling
+again reports success but uploads almost nothing.
+
 **Enrolling again does not disconnect phones paired before.** They keep reading
 the old cloud copy, which no longer updates, until the owner revokes the old
 installation. This desktop can no longer see or revoke them. So, every time you
@@ -633,7 +701,8 @@ enroll again:
    [sure which one it is](#find-the-old-handle), with
    `admin revoke-installation HANDLE`, then
    [check](#after-revoking-check-it-was-the-right-one). This cuts off the old
-   phones. It does not delete the old installation's cloud data, and there is no command that does.
+   phones. It does not delete the old installation's cloud data, and there is no
+   command that does.
 3. **On each phone you still have:** **Settings > Remove this device**, then pair
    it again ([step 5](#5-phone)).
 
@@ -646,10 +715,6 @@ computer's clock must be correct to within five minutes.
 **After restoring an older database, always enroll again,** even if Settings
 says **Enrolled**. Otherwise the cloud can reject every upload, and Settings
 shows `cloud sync failed (409)`.
-
-**Restored database?** Use a build that includes
-[#541](https://github.com/poopaskoopa/wattracker/pull/541). Without it,
-enrolling again reports success but uploads almost nothing.
 
 If the app quits while enrolling, or Settings then says `Cloud sync endpoint is
 not configured`, enroll again with a new invitation.
@@ -672,7 +737,7 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
     `admin revoke-installation HANDLE`, then
     [check it was the right one](#after-revoking-check-it-was-the-right-one). If the
     rider's desktop still uses that handle, it is cut off too:
-    [enroll it again](#4-connect-a-desktop-to-the-cloud). If your notes show several
+    [enroll it again](#enrolling-again). If your notes show several
     old handles for that rider and you are unsure which, revoke all of theirs.
   - **You did not, or are not sure:** [contain it](#contain-a-missing-device) first,
     then work out which it is. Do not revoke by guessing: that can cut off other
