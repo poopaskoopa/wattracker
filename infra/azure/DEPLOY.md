@@ -88,26 +88,28 @@ the desktop.
   --resource-group "$RESOURCE_GROUP"
 ```
 
-To put Cloudflare in front of the apps, so strangers cannot wake them, follow
+To put Cloudflare in front of the apps, so ordinary scanners stop there, follow
 [`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md) after a
 normal deployment works. Once `restrictIngressToCloudflare` is on, the generated
 Azure hostnames answer `403`, so use the custom domain wherever this runbook
 uses the read app's `fqdn`. `deploy_cloud.py` does that for its version check by
 itself.
 
+When the script updates the image pins in the parameter file, a failure up to
+and including `create` puts the old ones back, so running it again deploys the
+new image again. If `create` itself failed or was interrupted, Azure may hold
+part of the deployment, and the script prints how to check. Once `create` has
+succeeded, a failed version check leaves the new pins in place, says that the
+deployment succeeded, and exits nonzero.
+
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
 digest only from a successful `cloud-publish.yml` run for current `main`,
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
-checkout or a checkout other than `main`. A failure up to and including `create`
-restores the parameter file byte-for-byte, so running it again deploys the new
-image again; if `create` itself failed or was interrupted, Azure may hold part
-of the deployment, and the script prints how to check. Once `create` has
-succeeded, a failed version check leaves the new pins in place, says that the
-deployment succeeded, and exits nonzero. These checks and the focused tests are the
-only verification performed in this environment; no Azure command or live
-subscription deployment has been run here.
+checkout or a checkout other than `main`; a failed post-update step restores
+the parameter file byte-for-byte. The script ran against the live
+subscription on 2026-09-26, as step 2 of the #339 migration below.
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:
