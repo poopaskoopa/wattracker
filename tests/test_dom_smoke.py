@@ -400,8 +400,9 @@ def test_plan_workout_preview_hides_just_ride_controls(page, live_server,
     _assert_clean(console_errors, "/ride Plan workout preview")
 
 
+@pytest.mark.parametrize("kind", WORKOUT_TYPE_KEYS)
 def test_just_ride_variant_cards_render_and_select(page, live_server,
-                                                   console_errors):
+                                                   console_errors, kind):
     """Every Just Ride focus renders all of its accessible, drawn variants."""
     page.goto(f"{live_server.base}/ride")
     page.get_by_role("button", name="Just ride", exact=True).click()
@@ -410,74 +411,73 @@ def test_just_ride_variant_cards_render_and_select(page, live_server,
     # The reported failure was a 60-minute preview, so exercise that exact
     # duration across every focus rather than only the long-ride boundary.
     page.select_option("#rideDurationSelect", "60")
-    for kind in WORKOUT_TYPE_KEYS:
-        expected = VARIANTS[kind]
-        page.select_option("#rideTypeSelect", kind)
-        page.wait_for_function(
-            """(expected) => {
-                const grid = document.querySelector('#rideVariantGrid');
-                if (!grid || grid.closest('[hidden]')) return false;
-                const actual = Array.from(grid.querySelectorAll(
-                    '.ride-variant-card')).map(card => card.dataset.variant);
-                return JSON.stringify(actual) === JSON.stringify(expected);
-            }""",
-            arg=expected, timeout=10_000,
-        )
+    expected = VARIANTS[kind]
+    page.select_option("#rideTypeSelect", kind)
+    page.wait_for_function(
+        """(expected) => {
+            const grid = document.querySelector('#rideVariantGrid');
+            if (!grid || grid.closest('[hidden]')) return false;
+            const actual = Array.from(grid.querySelectorAll(
+                '.ride-variant-card')).map(card => card.dataset.variant);
+            return JSON.stringify(actual) === JSON.stringify(expected);
+        }""",
+        arg=expected, timeout=10_000,
+    )
 
-        cards = page.locator("#rideVariantGrid .ride-variant-card")
-        variants = [cards.nth(i).get_attribute("data-variant")
-                    for i in range(cards.count())]
-        assert variants == expected, f"{kind}: unexpected variant cards {variants}"
-        assert len(set(variants)) == len(expected), f"{kind}: duplicate variants"
-        assert page.locator("#rideVariantPicker").is_visible()
-        assert page.locator("#rideVariantGrid").is_visible()
+    cards = page.locator("#rideVariantGrid .ride-variant-card")
+    variants = [cards.nth(i).get_attribute("data-variant")
+                for i in range(cards.count())]
+    assert variants == expected, f"{kind}: unexpected variant cards {variants}"
+    assert len(set(variants)) == len(expected), f"{kind}: duplicate variants"
+    assert page.locator("#rideVariantPicker").is_visible()
+    assert page.locator("#rideVariantGrid").is_visible()
 
-        states = page.evaluate(
-            """() => Array.from(document.querySelectorAll(
-                '#rideVariantGrid .ride-variant-card')).map(card => {
-                const svg = card.querySelector('svg.profile-svg');
-                const paths = svg ? svg.querySelectorAll('path') : [];
-                const lines = svg ? svg.querySelectorAll('line') : [];
-                let dLen = 0;
-                paths.forEach(path => {
-                    dLen = Math.max(dLen, (path.getAttribute('d') || '').length);
-                });
-                const box = svg ? svg.getBoundingClientRect() : {width: 0, height: 0};
-                return {
-                    visible: !!(svg && card.getBoundingClientRect().width > 0 &&
-                        svg.getBoundingClientRect().width > 0),
-                    label: card.getAttribute('aria-label') || '',
-                    content: (card.innerText || '').trim(),
-                    geometry: !!(svg && paths.length && dLen > 20 && lines.length &&
-                        box.width > 10 && box.height > 10),
-                };
-            })"""
-        )
-        assert all(state["visible"] for state in states), f"{kind}: hidden card"
-        assert all(state["label"].strip() and state["content"]
-                   for state in states), f"{kind}: unreadable card"
-        assert all(state["geometry"] for state in states), f"{kind}: undrawn card"
-        selected_cards = page.locator(
-            '#rideVariantGrid .ride-variant-card[aria-selected="true"]'
-        )
-        assert selected_cards.count() == 1
+    states = page.evaluate(
+        """() => Array.from(document.querySelectorAll(
+            '#rideVariantGrid .ride-variant-card')).map(card => {
+            const svg = card.querySelector('svg.profile-svg');
+            const paths = svg ? svg.querySelectorAll('path') : [];
+            const lines = svg ? svg.querySelectorAll('line') : [];
+            let dLen = 0;
+            paths.forEach(path => {
+                dLen = Math.max(dLen, (path.getAttribute('d') || '').length);
+            });
+            const box = svg ? svg.getBoundingClientRect() : {width: 0, height: 0};
+            return {
+                visible: !!(svg && card.getBoundingClientRect().width > 0 &&
+                    svg.getBoundingClientRect().width > 0),
+                label: card.getAttribute('aria-label') || '',
+                content: (card.innerText || '').trim(),
+                geometry: !!(svg && paths.length && dLen > 20 && lines.length &&
+                    box.width > 10 && box.height > 10),
+            };
+        })"""
+    )
+    assert all(state["visible"] for state in states), f"{kind}: hidden card"
+    assert all(state["label"].strip() and state["content"]
+               for state in states), f"{kind}: unreadable card"
+    assert all(state["geometry"] for state in states), f"{kind}: undrawn card"
+    selected_cards = page.locator(
+        '#rideVariantGrid .ride-variant-card[aria-selected="true"]'
+    )
+    assert selected_cards.count() == 1
 
-        for index, variant in enumerate(variants):
-            card = page.locator(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
-            )
-            card.click()
-            page.wait_for_selector(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
-                '[aria-selected="true"]', timeout=10_000,
-            )
-            next_variant = variants[(index + 1) % len(variants)]
-            card.press("ArrowRight")
-            page.wait_for_selector(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{next_variant}"]'
-                '[aria-selected="true"]', timeout=10_000,
-            )
-    _assert_clean(console_errors, "/ride Just Ride variants")
+    for index, variant in enumerate(variants):
+        card = page.locator(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
+        )
+        card.click()
+        page.wait_for_selector(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
+            '[aria-selected="true"]', timeout=10_000,
+        )
+        next_variant = variants[(index + 1) % len(variants)]
+        card.press("ArrowRight")
+        page.wait_for_selector(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{next_variant}"]'
+            '[aria-selected="true"]', timeout=10_000,
+        )
+    _assert_clean(console_errors, f"/ride Just Ride variants ({kind})")
 
 
 def test_just_ride_incomplete_variant_payload_does_not_make_a_card(
