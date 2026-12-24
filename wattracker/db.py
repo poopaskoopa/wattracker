@@ -1341,6 +1341,30 @@ def save_cloud_sync_state(
     return current
 
 
+def restore_cloud_endpoints(
+    user_id: int, read_endpoint: Optional[str], sync_endpoint: Optional[str],
+    path: Optional[str] = None,
+) -> bool:
+    """Put back the endpoints an unfinished enrollment cleared, if still absent.
+
+    One conditional statement, so endpoints that a completed enrollment stored
+    in the meantime are never replaced by older ones.
+    """
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
+        raise ValueError("user_id must be positive")
+    conn = connect(path)
+    try:
+        updated = conn.execute(
+            "UPDATE cloud_sync_state SET read_endpoint = ?, sync_endpoint = ? "
+            "WHERE user_id = ? AND read_endpoint IS NULL AND sync_endpoint IS NULL",
+            (read_endpoint, sync_endpoint, user_id),
+        ).rowcount
+        conn.commit()
+        return updated == 1
+    finally:
+        conn.close()
+
+
 def enabled_cloud_sync_users(path: Optional[str] = None) -> list[dict]:
     """Return enabled users and their durable retry deadlines."""
     conn = connect(path)

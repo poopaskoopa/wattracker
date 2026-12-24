@@ -11,8 +11,12 @@ from wattracker.cloud import client as cloud_client
 from wattracker.cloud.api import CloudConfig, CloudState, create_cloud_app
 from wattracker.cloud.client import CloudEnrollmentError
 from wattracker.cloud.credentials import CloudCredentialStore, CloudCredentialUnavailable
-from wattracker.cloud.desktop_sync import DesktopCloudSync
-from wattracker.cloud.security import MemorySecurityStateBackend
+from wattracker.cloud.desktop_sync import (
+    CloudInstallationBusy,
+    CloudInstallationIncomplete,
+    DesktopCloudSync,
+)
+from wattracker.cloud.security import MemorySecurityStateBackend, generate_signing_keypair
 from wattracker.cloud.snapshot import snapshot_batch, snapshot_objects
 
 READ_ENDPOINT = "https://read.example"
@@ -39,14 +43,18 @@ class MemorySecrets:
 class Cloud:
     """The real cloud app, split into planes, behind an in-process transport."""
 
-    def __init__(self, secret=b"reenroll-test-server-secret-32-bytes"):
+    def __init__(
+        self, secret=b"reenroll-test-server-secret-32-bytes",
+        read_endpoint=READ_ENDPOINT, sync_endpoint=SYNC_ENDPOINT,
+    ):
+        self.read_endpoint, self.sync_endpoint = read_endpoint, sync_endpoint
         common = dict(
             server_secret=secret, operator_token="operator-token",
             require_gateway_proof=False, require_verified_subject=False,
-            clock=lambda: 1_000,
+            clock=lambda: 1_000, allow_account_wipe=True,
         )
         backend = MemorySecurityStateBackend()
-        read = CloudConfig(plane="read", sync_endpoint=SYNC_ENDPOINT, **common)
+        read = CloudConfig(plane="read", sync_endpoint=sync_endpoint, **common)
         sync = CloudConfig(plane="sync", **common)
         self.state = CloudState.create(sync, security_backend=backend)
         self.read = TestClient(create_cloud_app(
@@ -54,15 +62,19 @@ class Cloud:
         ))
         self.sync = TestClient(create_cloud_app(sync, state=self.state))
         self.pushed_by = []
+        self.issued = set()
 
     def transport(self, url, headers, body, method="POST"):
         plane, path = (
-            (self.read, url[len(READ_ENDPOINT):]) if url.startswith(READ_ENDPOINT)
-            else (self.sync, url[len(SYNC_ENDPOINT):])
+            (self.read, url[len(self.read_endpoint):])
+            if url.startswith(self.read_endpoint)
+            else (self.sync, url[len(self.sync_endpoint):])
         )
         if path == SYNC_ROUTE:
             self.pushed_by.append(headers["X-Writer-Credential"])
         response = plane.request(method, path, headers=headers, content=body)
+        if path == "/api/v1/enrollment/complete" and response.status_code == 200:
+            self.issued.add(response.json()["credential"])
         return response.status_code, response.content
 
     transport.supports_method = True
@@ -81,6 +93,94 @@ class Cloud:
         return {obj.object_id for obj in self.state.store.list_objects(
             writer.namespace, writer.local_user_scope, limit=101,
         )}
+
+
+class TwoClouds:
+    """An old and a new deployment, recording which writer reaches which."""
+
+    def __init__(self):
+        self.old = Cloud()
+        self.new = Cloud(
+            b"another-deployment-server-secret-32b",
+            "https://read.new.example", "https://sync.new.example",
+        )
+        self.sent, self.misdirected = [], []
+
+    def transport(self, url, headers, body, method="POST"):
+        cloud = self.new if ".new.example" in url else self.old
+        response = cloud.transport(url, headers, body, method)
+        writer = headers.get("X-Writer-Credential")
+        if writer is not None:
+            self.sent.append((url, writer))
+            # Recorded, because the client would swallow an assertion here.
+            if writer not in cloud.issued:
+                self.misdirected.append(url)
+        return response
+
+    transport.supports_method = True
+
+
+class Held:
+    """Lets one request reach the cloud, then delays its response."""
+
+    def __init__(self, cloud, suffix, method="POST"):
+        self.cloud, self.suffix, self.method = cloud, suffix, method
+        self.reached, self.release = threading.Event(), threading.Event()
+
+    def transport(self, url, headers, body, method="POST"):
+        response = self.cloud.transport(url, headers, body, method)
+        if (
+            url.endswith(self.suffix) and method == self.method
+            and not self.reached.is_set()
+        ):
+            self.reached.set()
+            assert self.release.wait(20)
+        return response
+
+    transport.supports_method = True
+
+
+def _in_thread(target, *args):
+    """Run ``target`` and return its thread and a list for its outcome."""
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(target(*args))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def _wait_for(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def _pair_phone(cloud, desktop, user_id):
+    code = desktop.mint_pairing_code(user_id)["pairing_code"]
+    response = cloud.read.post("/api/v1/devices/pair", json={
+        "code": code, "label": "phone",
+        "public_key": generate_signing_keypair()[1].hex(),
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["device_credential"]
+
+
+def _every_cloud_operation(desktop, user_id):
+    device = "d" * 64
+    return [
+        lambda: desktop.list_devices(user_id),
+        lambda: desktop.mint_pairing_code(user_id),
+        lambda: desktop.revoke_device(user_id, device),
+        lambda: desktop.set_device_capabilities(user_id, device, True),
+        lambda: desktop.wipe_cloud_data(user_id),
+    ]
 
 
 def _add_ride(path, user_id, number):
@@ -286,8 +386,8 @@ def test_credential_store_failure_never_pairs_new_writer_with_old_ledger(tmp_pat
         assert cloud.object_ids(writer) == _local_ids(path, user_id)
         return
     # The new writer is live, so its empty scope must not look up to date.
-    assert [r.ok for r in desktop.sync_once(user_id)] == [False]
-    assert desktop.status(user_id).last_error == "Cloud sync endpoint is not configured."
+    assert desktop.sync_once(user_id) == []
+    assert desktop.status(user_id).last_error == str(CloudInstallationIncomplete())
     writer = _enroll_and_sync(desktop, cloud, user_id)
     assert cloud.object_ids(writer) == _local_ids(path, user_id)
 
@@ -418,9 +518,10 @@ def test_crash_after_storing_the_credential_is_visible_and_recoverable(
 
     restarted = _desktop(path, cloud, secrets)
     assert restarted.credential_store.load_writer(user_id=user_id) != old_writer
-    assert [r.ok for r in restarted.sync_once(user_id)] == [False]
+    assert restarted.sync_once(user_id) == []
     status = restarted.status(user_id)
-    assert status.last_error == "Cloud sync endpoint is not configured."
+    assert status.last_error == str(CloudInstallationIncomplete())
+    assert not status.enrolled
 
     writer = _enroll_and_sync(restarted, cloud, user_id)
     assert cloud.object_ids(writer) == _local_ids(path, user_id)
@@ -445,10 +546,7 @@ def test_sync_in_flight_cannot_refill_the_ledger_for_the_old_installation(
         builds.append(None)
         if len(builds) == 2:
             enrolling.start()
-            deadline = time.monotonic() + 10
-            while enrolling.is_alive() and user_id not in desktop._replacing:
-                assert time.monotonic() < deadline
-                time.sleep(0.005)
+            _wait_for(lambda: desktop._installation_waiters[user_id])
         return build(*args, **kwargs)
 
     monkeypatch.setattr(cloud_client, "build_snapshot_batch", build_while_enrolling)
@@ -458,7 +556,243 @@ def test_sync_in_flight_cannot_refill_the_ledger_for_the_old_installation(
 
     # The old upload stopped at the page boundary instead of running to the end.
     assert cloud.pushed_by == [old_writer.credential_id]
+    assert user_id in desktop._scheduled
     writer = desktop.credential_store.load_writer(user_id=user_id)
     assert writer != old_writer
     assert all(result.ok for result in desktop.sync_once(user_id))
     assert cloud.object_ids(writer) == _local_ids(path, user_id)
+
+
+@pytest.mark.parametrize("interruption", ["stored-then-raised", "process-died"])
+def test_unfinished_swap_sends_the_new_credential_nowhere(
+    tmp_path, monkeypatch, interruption,
+):
+    clouds, secrets = TwoClouds(), MemorySecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, clouds, secrets)
+    old_writer = _enroll_and_sync(desktop, clouds.old, user_id)
+    failure = {
+        "stored-then-raised": CloudCredentialUnavailable, "process-died": KeyboardInterrupt,
+    }[interruption]
+    save_writer = desktop.credential_store.save_writer
+
+    def save_then_fail(credentials, user_id=None):
+        save_writer(credentials, user_id=user_id)
+        raise failure("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop.credential_store, "save_writer", save_then_fail)
+        with pytest.raises(failure):
+            desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    if interruption == "process-died":
+        desktop = _desktop(path, clouds, secrets)
+    assert desktop.credential_store.load_writer(user_id=user_id) != old_writer
+    state = db.get_cloud_sync_state(user_id, path=path)
+    assert (state["read_endpoint"], state["sync_endpoint"]) == (None, None)
+
+    clouds.sent.clear()
+    assert desktop.sync_once(user_id) == []
+    for operation in _every_cloud_operation(desktop, user_id):
+        with pytest.raises(CloudInstallationIncomplete):
+            operation()
+    assert clouds.sent == []
+    # Refusing the wipe must also keep the credential.
+    assert desktop.status(user_id).last_error == str(CloudInstallationIncomplete())
+    assert desktop.credential_store.load_writer(user_id=user_id) is not None
+
+    desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    assert all(result.ok for result in desktop.sync_once(user_id))
+    writer = desktop.credential_store.load_writer(user_id=user_id)
+    assert clouds.new.object_ids(writer) == _local_ids(path, user_id)
+    assert desktop.list_devices(user_id) == []
+    assert clouds.misdirected == []
+
+
+def test_refused_swap_between_deployments_restores_both_old_endpoints(tmp_path):
+    clouds, secrets = TwoClouds(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, clouds, secrets)
+    _enroll_and_sync(desktop, clouds.old, user_id)
+    phone = _pair_phone(clouds.old, desktop, user_id)
+
+    secrets.mode = "refuse"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    clouds.sent.clear()
+    with pytest.raises(CloudInstallationIncomplete):
+        desktop.list_devices(user_id)
+    assert clouds.sent == []
+
+    # Device management alone recovers the installation, also with sync off.
+    secrets.mode = None
+    desktop.set_enabled(user_id, False)
+    assert desktop.revoke_device(user_id, phone) is True
+    state = db.get_cloud_sync_state(user_id, path=path)
+    assert (state["read_endpoint"], state["sync_endpoint"]) == (
+        READ_ENDPOINT, SYNC_ENDPOINT,
+    )
+    assert clouds.misdirected == []
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_late_restore_never_replaces_endpoints_stored_meanwhile(tmp_path, retried):
+    clouds, secrets = TwoClouds(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, clouds, secrets)
+    _enroll_and_sync(desktop, clouds.old, user_id)
+    secrets.mode = "refuse"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    secrets.mode = None
+
+    # A second desktop process on the same database finishes an enrollment.
+    other = _desktop(path, clouds, secrets)
+    other.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    if retried:
+        # A further refused swap must fall back to those newer endpoints.
+        secrets.mode = "refuse"
+        with pytest.raises(CloudCredentialUnavailable):
+            desktop.enroll(user_id, clouds.old.read_endpoint, clouds.old.invite())
+        secrets.mode = None
+
+    assert all(result.ok for result in desktop.sync_once(user_id))
+    state = db.get_cloud_sync_state(user_id, path=path)
+    assert (state["read_endpoint"], state["sync_endpoint"]) == (
+        clouds.new.read_endpoint, clouds.new.sync_endpoint,
+    )
+    assert clouds.misdirected == []
+
+
+def test_delayed_wipe_cannot_remove_the_replacement_writer(tmp_path):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    old_writer = _enroll_and_sync(desktop, cloud, user_id)
+    invitation = cloud.invite()
+    held = Held(cloud, "/api/v1/account/wipe")
+    desktop.transport = held.transport
+    wiping, wiped = _in_thread(desktop.wipe_cloud_data, user_id)
+    assert held.reached.wait(10)
+
+    # A bounded wait refuses without spending the invitation.
+    desktop.lock_wait_seconds = 0.05
+    with pytest.raises(CloudInstallationBusy):
+        desktop.enroll(user_id, READ_ENDPOINT, invitation)
+    assert desktop.credential_store.load_writer(user_id=user_id) == old_writer
+
+    desktop.lock_wait_seconds = 10
+    enrolling, enrolled = _in_thread(desktop.enroll, user_id, READ_ENDPOINT, invitation)
+    _wait_for(lambda: enrolled or desktop._installation_waiters[user_id])
+    held.release.set()
+    wiping.join(10)
+    enrolling.join(10)
+
+    assert wiped == [True]
+    assert enrolled[0].enrolled
+    desktop.set_enabled(user_id, True)
+    assert all(result.ok for result in desktop.sync_once(user_id))
+    writer = desktop.credential_store.load_writer(user_id=user_id)
+    assert writer not in (None, old_writer)
+    assert cloud.object_ids(writer) == _local_ids(path, user_id)
+
+
+def test_delayed_device_list_cannot_describe_the_replacement_installation(tmp_path):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    _enroll_and_sync(desktop, cloud, user_id)
+    phone = _pair_phone(cloud, desktop, user_id)
+    invitation = cloud.invite()
+    held = Held(cloud, "/api/v1/devices", method="GET")
+    desktop.transport = held.transport
+    listing, listed = _in_thread(desktop.list_devices, user_id)
+    assert held.reached.wait(10)
+    enrolling, enrolled = _in_thread(desktop.enroll, user_id, READ_ENDPOINT, invitation)
+    _wait_for(lambda: enrolled or desktop._installation_waiters[user_id])
+    held.release.set()
+    listing.join(10)
+    enrolling.join(10)
+
+    assert [device["credential_id"] for device in listed[0]] == [phone]
+    assert enrolled[0].enrolled
+    assert desktop.status(user_id).devices == []
+
+
+@pytest.mark.parametrize("operation", range(5), ids=[
+    "list", "pair", "revoke", "capabilities", "wipe",
+])
+def test_no_replacement_while_a_cloud_operation_is_in_flight(tmp_path, operation):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    invitation = cloud.invite()
+    held = Held(cloud, "", method="GET" if operation == 0 else "POST")
+    desktop.transport = held.transport
+    running, _ = _in_thread(_every_cloud_operation(desktop, user_id)[operation])
+    assert held.reached.wait(10)
+    desktop.lock_wait_seconds = 0.05
+    try:
+        with pytest.raises(CloudInstallationBusy):
+            desktop.enroll(user_id, READ_ENDPOINT, invitation)
+        assert desktop.credential_store.load_writer(user_id=user_id) == writer
+    finally:
+        held.release.set()
+        running.join(10)
+    # Refused before it was spent.
+    assert desktop.enroll(user_id, READ_ENDPOINT, invitation).enrolled
+
+
+def test_one_riders_slow_operation_does_not_hold_up_another_rider(tmp_path):
+    cloud = Cloud()
+    path, first = _database(tmp_path)
+    second = db.create_user("second", "not-a-password", path=path)
+    _add_ride(path, second, 1)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    _enroll_and_sync(desktop, cloud, first)
+    _enroll_and_sync(desktop, cloud, second)
+    _add_ride(path, second, 2)
+    held = Held(cloud, "/api/v1/account/wipe")
+    desktop.transport = held.transport
+    wiping, wiped = _in_thread(desktop.wipe_cloud_data, first)
+    assert held.reached.wait(10)
+    desktop._scheduled.clear()
+
+    # The only worker must get past the busy rider and serve the other one.
+    results = []
+    working, _ = _in_thread(
+        lambda: results.extend((desktop.sync_once(first), desktop.sync_once(second))),
+    )
+    working.join(10)
+    assert results[0] == [] and [r.ok for r in results[1]] == [True]
+    assert first not in desktop._scheduled
+    phone = _pair_phone(cloud, desktop, second)
+    assert [d["credential_id"] for d in desktop.list_devices(second)] == [phone]
+    writer = desktop.credential_store.load_writer(user_id=second)
+
+    held.release.set()
+    wiping.join(10)
+    assert wiped == [True]
+    assert first in desktop._scheduled  # the skipped cycle was requeued
+    assert desktop.credential_store.load_writer(user_id=first) is None
+    assert desktop.credential_store.load_writer(user_id=second) == writer
+    assert desktop.status(second).devices[0]["credential_id"] == phone
+    assert cloud.object_ids(writer) == _local_ids(path, second)
+
+
+@pytest.mark.parametrize("sync_endpoint", [SYNC_ENDPOINT, None], ids=["current", "migrated"])
+def test_devices_stay_manageable_while_sync_is_off(tmp_path, sync_endpoint):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    _enroll_and_sync(desktop, cloud, user_id)
+    phone = _pair_phone(cloud, desktop, user_id)
+    desktop.set_enabled(user_id, False)
+    db.save_cloud_sync_state(user_id, {"sync_endpoint": sync_endpoint}, path=path)
+
+    assert [d["credential_id"] for d in desktop.list_devices(user_id)] == [phone]
+    assert desktop.set_device_capabilities(user_id, phone, True) is True
+    assert desktop.revoke_device(user_id, phone) is True
+    assert desktop.status(user_id).devices[0]["revoked"] is True
+    assert desktop.mint_pairing_code(user_id) is None
+    assert desktop.wipe_cloud_data(user_id) is True

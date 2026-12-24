@@ -204,7 +204,11 @@ class _DesktopCloudSyncUnavailable:
 
 try:
     from .cloud.credentials import CloudCredentialUnavailable
-    from .cloud.desktop_sync import CloudDependencyUnavailable, DesktopCloudSync
+    from .cloud.desktop_sync import (
+        CloudDependencyUnavailable,
+        CloudInstallationUnavailable,
+        DesktopCloudSync,
+    )
 except ImportError:
     # The adapter is supplied by the cloud integration branch when available;
     # keeping this fallback makes the local app byte-compatible and offline.
@@ -212,6 +216,9 @@ except ImportError:
         pass
 
     class CloudDependencyUnavailable(RuntimeError):
+        pass
+
+    class CloudInstallationUnavailable(RuntimeError):
         pass
 
     DesktopCloudSync = _DesktopCloudSyncUnavailable
@@ -4943,6 +4950,14 @@ def create_app() -> FastAPI:
             request.session["cloud_message"] = message
         return RedirectResponse("/settings", status_code=303)
 
+    def _refresh_cloud_devices(sync, uid: int) -> None:
+        # Its failure must not change what the page says about the operation
+        # that has already completed.
+        try:
+            sync.list_devices(uid)
+        except Exception:
+            _log.debug("cloud device list refresh failed")
+
     @app.post("/settings/cloud")
     def settings_cloud(request: Request, enabled: str = Form(""),
                        read_endpoint: str = Form(""),
@@ -4981,6 +4996,8 @@ def create_app() -> FastAPI:
             )
         except CloudCredentialUnavailable:
             message = "OS secure credential storage is unavailable."
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except ValueError:
             message = "Enter a valid HTTPS cloud endpoint and invitation."
         except Exception:
@@ -5025,6 +5042,8 @@ def create_app() -> FastAPI:
                 "code": code,
                 "expires_at": float(expires_at),
             }
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except Exception:
             message = "A pairing code could not be generated right now."
         return _cloud_settings_redirect(request, message)
@@ -5039,6 +5058,8 @@ def create_app() -> FastAPI:
         message = None
         try:
             getattr(app.state, "cloud_sync").list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except Exception:
             message = "Paired devices could not be loaded right now."
         return _cloud_settings_redirect(request, message)
@@ -5053,9 +5074,11 @@ def create_app() -> FastAPI:
         sync = getattr(app.state, "cloud_sync")
         try:
             revoked = sync.revoke_device(uid, credential_id)
-            sync.list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             revoked = False
+        _refresh_cloud_devices(sync, uid)
         message = (
             "Paired device revoked."
             if revoked else "Paired device could not be revoked. Try again."
@@ -5076,9 +5099,11 @@ def create_app() -> FastAPI:
         sync = getattr(app.state, "cloud_sync")
         try:
             changed = sync.set_device_capabilities(uid, credential_id, annotate == "true")
-            sync.list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             changed = False
+        _refresh_cloud_devices(sync, uid)
         message = (
             "Paired device permissions updated." if changed
             else "Paired device permissions could not be updated. Try again."
@@ -5106,6 +5131,8 @@ def create_app() -> FastAPI:
         sync = getattr(app.state, "cloud_sync", None)
         try:
             result = sync.wipe_cloud_data(uid)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             result = None
         if result is True:

@@ -13,7 +13,11 @@ from fastapi.testclient import TestClient
 from wattracker import db
 from wattracker.cloud.client import SyncCredentials
 from wattracker.cloud.credentials import CloudCredentialStore
-from wattracker.cloud.desktop_sync import DesktopCloudSync
+from wattracker.cloud.desktop_sync import (
+    CloudInstallationBusy,
+    CloudInstallationIncomplete,
+    DesktopCloudSync,
+)
 import wattracker.server as server
 
 
@@ -292,6 +296,49 @@ def test_cloud_action_errors_survive_redirect_once(client, monkeypatch, path, me
     assert message in page.text
     assert "private credential" not in page.text
     assert message not in web.get("/settings").text
+
+
+@pytest.mark.parametrize("error", [CloudInstallationBusy, CloudInstallationIncomplete])
+@pytest.mark.parametrize("path,method,data", [
+    ("/settings/cloud", "enroll",
+     {"read_endpoint": "https://cloud.example", "invitation": "I" * 32}),
+    ("/settings/cloud/pairing", "mint_pairing_code", {}),
+    ("/settings/cloud/devices", "list_devices", {}),
+    ("/settings/cloud/devices/device-1/revoke", "revoke_device", {}),
+    ("/settings/cloud/devices/device-1/capabilities", "set_device_capabilities",
+     {"annotate": "true"}),
+    ("/settings/cloud/wipe", "wipe_cloud_data", {"confirmation": "DELETE ALL CLOUD DATA"}),
+])
+def test_cloud_action_says_why_it_was_not_attempted(
+    client, monkeypatch, path, method, data, error,
+):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+
+    def refuse(*_args):
+        raise error()
+
+    monkeypatch.setattr(sync, method, refuse)
+    assert web.post(path, data=data, follow_redirects=False).status_code == 303
+    assert str(error()) in web.get("/settings").text
+
+
+@pytest.mark.parametrize("path,data,message", [
+    ("/settings/cloud/devices/device-1/revoke", {}, "Paired device revoked."),
+    ("/settings/cloud/devices/device-1/capabilities", {"annotate": "true"},
+     "Paired device permissions updated."),
+])
+def test_failed_device_refresh_does_not_misreport_a_completed_change(
+    client, monkeypatch, path, data, message,
+):
+    web, sync = client
+
+    def busy(_uid):
+        raise CloudInstallationBusy()
+
+    monkeypatch.setattr(sync, "list_devices", busy)
+    web.post(path, data=data, follow_redirects=False)
+    assert message in web.get("/settings").text
 
 
 def test_sync_route_only_queues(client):
