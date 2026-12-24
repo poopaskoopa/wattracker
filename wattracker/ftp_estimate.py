@@ -693,6 +693,14 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
                       f"Effort ratings: {len(r)} rated rides felt about as "
                       f"hard as their intensity and duration predict.",
                       rides=len(r), agreeing=0)
+    if (gap > 0) != (mean > 1.0) or mean == 1.0:
+        # The effect size and the clamped per-ride ratios disagree on the
+        # direction (a few far-off rides can outweigh the rest in one and not
+        # the other). A signal must not say "easier" and point down: hold.
+        return Signal("rpe", float(current), 0.5 * conf,
+                      f"Effort ratings: {len(r)} rated rides do not agree on a "
+                      f"direction; holding.",
+                      rides=len(r), agreeing=0)
     if mean != 1.0 and agreeing < MIN_AGREEING_RIDES:
         return Signal("rpe", float(current), 0.5 * conf,
                       f"Effort ratings: only {agreeing} of {len(r)} rated rides "

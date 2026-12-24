@@ -364,8 +364,15 @@ def test_accepting_an_older_ramp_test_makes_it_the_current_ftp(client, route):
         client.post("/ftp-suggestion", data={
             "suggestion_id": row["suggestion_id"], "decision": "use"})
     assert importer.training_ftp(uid) == 245
+    # Revision 11: the FTP was set after the test, so accepting the older
+    # result needs the rider's confirmation (nothing changes without it).
+    refused = client.post("/api/ftp/ramp-test/accept",
+                          json={"activity_id": ride_id})
+    assert refused.status_code == 409 and refused.json()["needs_confirmation"]
+    assert importer.training_ftp(uid) == 245
     reply = client.post("/api/ftp/ramp-test/accept",
-                        json={"activity_id": ride_id}).json()
+                        json={"activity_id": ride_id,
+                              "confirm_older": True}).json()
     assert reply["effective_ftp"] == reply["ftp"] != 245
     assert importer.training_ftp(uid) == reply["ftp"]
     assert reply["date"] == _day() and reply["ride_date"] == _day(-2)

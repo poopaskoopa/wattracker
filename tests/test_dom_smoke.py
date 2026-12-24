@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import re
 import socket
+import sqlite3
 import threading
 import time
 
@@ -29,6 +30,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 import httpx  # noqa: E402
 import uvicorn  # noqa: E402
 
+from wattracker import config as wt_config  # noqa: E402
 from wattracker import db  # noqa: E402
 from wattracker.prescribe.planner import VARIANTS, WORKOUT_TYPE_KEYS  # noqa: E402
 from wattracker.server import DEFAULT_AUDIO_CUE_VOLUME, create_app  # noqa: E402
@@ -405,6 +407,25 @@ def test_plan_workout_preview_hides_just_ride_controls(page, live_server,
     assert page.locator("#rideDurationSelect").is_visible()
     assert page.locator("#planPreview").is_hidden()
     _assert_clean(console_errors, "/ride Plan workout preview")
+
+
+def test_plan_workout_preview_for_a_rider_with_no_ftp_says_so(
+        page, live_server, console_errors):
+    """It printed "FTP \u2014 W"."""
+    conn = sqlite3.connect(wt_config.db_path())
+    conn.execute("DELETE FROM ftp_history WHERE user_id=?", (live_server.uid,))
+    conn.commit()
+    conn.close()
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    options = page.locator('#workoutSelect option[value]:not([value=""])')
+    assert options.count() > 0
+    page.select_option("#workoutSelect", options.first.get_attribute("value"))
+    page.wait_for_selector("#planPreview:not([hidden])", timeout=10_000)
+    meta = page.locator("#planPreview .ride-preview-meta").inner_text()
+    assert "no FTP yet, so no watt targets" in meta
+    assert "FTP \u2014" not in meta and " W" not in meta
+    _assert_clean(console_errors, "/ride Plan preview with no FTP")
 
 
 @pytest.mark.parametrize("kind", WORKOUT_TYPE_KEYS)
@@ -1211,7 +1232,121 @@ def test_ride_ramp_test_accept_dismisses_the_result_dialog(
     assert page.evaluate("window.__rampAcceptRequests") == [{"activity_id": 42}]
     assert page.locator("#rampTestStatus").inner_text() == "FTP set to 212 W on 2026-08-29."
     assert page.locator("#rampTestAcceptBtn").is_hidden()
+    # The dialog is gone, so the outcome stays on the page.
+    notice = page.locator("#rampTestNotice")
+    assert notice.is_visible()
+    assert notice.inner_text() == "FTP set to 212 W on 2026-08-29."
     _assert_clean(console_errors, "/ride ramp test accept")
+
+
+_RAMP_REPLIES_INIT = """
+(() => {
+    const NativeWebSocket = window.WebSocket;
+    function Tracked(url, protocols) {
+        const socket = protocols === undefined
+            ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+        let handler = null;
+        Object.defineProperty(socket, 'onmessage', {
+            configurable: true,
+            get() { return handler; },
+            set(fn) { handler = fn; },
+        });
+        socket.__deliver = (frame) => {
+            if (handler) handler({data: JSON.stringify(frame)});
+        };
+        window.__rampSocket = socket;
+        return socket;
+    }
+    Tracked.prototype = NativeWebSocket.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (key) => { Tracked[key] = NativeWebSocket[key]; });
+    window.WebSocket = Tracked;
+
+    const nativeFetch = window.fetch;
+    window.__rampAcceptRequests = [];
+    window.__rampReplies = [];
+    window.fetch = (input, init) => {
+        if (input === '/api/ftp/ramp-test/accept') {
+            window.__rampAcceptRequests.push(JSON.parse(init.body));
+            const reply = window.__rampReplies.shift();
+            return Promise.resolve(new Response(JSON.stringify(reply.body), {
+                status: reply.status,
+                headers: {'Content-Type': 'application/json'}}));
+        }
+        return nativeFetch(input, init);
+    };
+})();
+"""
+
+
+def _finish_ramp(page, live_server, replies):
+    page.add_init_script(_RAMP_REPLIES_INIT)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.evaluate("(r) => { window.__rampReplies = r; }", replies)
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rampSocket && window.__rampSocket.__deliver")
+    page.evaluate(
+        """() => window.__rampSocket.__deliver({
+            status: 'finished', elapsed: 120, power: 0, target_watts: 0,
+            cadence: null, hr: null, progress: 1, segment_index: 0,
+            segment_count: 1,
+            ramp_test: {offer: true, ftp: 211.5, activity_id: 42,
+                        completed_ramp: true, disagreement: false,
+                        message: 'Ramp test complete.'}
+        })"""
+    )
+    page.wait_for_selector("#rampTestDialog[open]")
+
+
+def test_ride_ramp_test_accept_disclosure_stays_after_the_dialog_closes(
+    page, live_server, console_errors
+):
+    """The "dated today" and "cleared" disclosures used to be written into the
+    dialog that closed the same moment."""
+    _finish_ramp(page, live_server, [{"status": 200, "body": {
+        "ftp": 211.5, "date": "2026-08-29", "ride_date": "2026-08-27",
+        "cleared_override": 245, "replaced": None}}])
+    page.click("#rampTestAcceptBtn")
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    notice = page.locator("#rampTestNotice")
+    assert notice.is_visible()
+    text = notice.inner_text()
+    assert text.startswith("FTP set to 212 W on 2026-08-29.")
+    assert "dated today, not the test's 2026-08-27" in text
+    assert "typed Settings FTP of 245 W was cleared" in text
+    _assert_clean(console_errors, "/ride ramp test disclosure")
+
+
+def test_ride_ramp_test_older_than_the_current_ftp_asks_before_using_it(
+    page, live_server, console_errors
+):
+    _finish_ramp(page, live_server, [
+        {"status": 409, "body": {
+            "error": "x", "needs_confirmation": True,
+            "ride_date": "2026-07-01", "current_ftp": 280,
+            "current_date": "2026-08-29"}},
+        {"status": 200, "body": {
+            "ftp": 211.5, "date": "2026-08-29", "ride_date": "2026-07-01"}},
+    ])
+    page.click("#rampTestAcceptBtn")
+    status = page.locator("#rampTestStatus")
+    status.filter(has_text="Use the older result anyway?").wait_for()
+    assert status.inner_text() == (
+        "This test is from 2026-07-01; your FTP was set to 280 W since. "
+        "Use the older result anyway?")
+    # Nothing saved yet: the dialog stays, and the page says nothing.
+    assert page.locator("#rampTestDialog[open]").count() == 1
+    assert page.locator("#rampTestNotice").is_hidden()
+    accept = page.locator("#rampTestAcceptBtn")
+    assert accept.inner_text() == "Use the older result"
+    accept.click()
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    assert page.evaluate("window.__rampAcceptRequests") == [
+        {"activity_id": 42}, {"activity_id": 42, "confirm_older": True}]
+    assert page.locator("#rampTestNotice").inner_text().startswith(
+        "FTP set to 212 W on 2026-08-29.")
+    _assert_clean(console_errors, "/ride ramp test older confirm")
 
 
 # The post-ride prompt. The socket is wrapped as in the ramp test so a real

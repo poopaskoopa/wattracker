@@ -2808,12 +2808,14 @@ def create_app() -> FastAPI:
                 )
                 outcome = "rejected"
             else:
-                if db.resolve_ftp_suggestion(uid, suggestion_id, "accepted") is None:
-                    return RedirectResponse(target, status_code=303)
-                db.set_rider_ftp(
+                # The suggestion is marked accepted in the same transaction
+                # as the FTP write: a failure leaves it pending and the FTP
+                # unchanged, never "accepted" with nothing applied.
+                if db.set_rider_ftp(
                     uid, parsed.watts, date_iso=utc_today().isoformat(),
-                    reset_source="suggestion",
-                )
+                    reset_source="suggestion", accept_suggestion_id=suggestion_id,
+                ) is None:
+                    return RedirectResponse(target, status_code=303)
                 outcome = "used"
                 try:
                     profile_store.refresh(uid)
@@ -3167,7 +3169,8 @@ def create_app() -> FastAPI:
 
     @app.post("/api/ftp/ramp-test/accept")
     def api_ramp_test_accept(
-        request: Request, activity_id: int = Body(..., embed=True)
+        request: Request, activity_id: int = Body(..., embed=True),
+        confirm_older: bool = Body(False, embed=True),
     ):
         """Make an accepted ramp-test result the rider's FTP.
 
@@ -3222,15 +3225,33 @@ def create_app() -> FastAPI:
         started = parse_naive(act.get("start_time"))
         ride_date = (started or utc_now()).date().isoformat()
         # Accepting makes the result the rider's FTP now: that is what they
-        # asked for. If an FTP dated after the test has been set since (typed,
+        # asked for (confirmed, below, when the test is older than the
+        # current FTP). If an FTP dated after the test has been set since (typed,
         # accepted from a suggestion, confirmed), a row on the test's own date
         # would sit behind it and the accept would report success while
         # changing nothing. So the result is then dated today instead.
         newest = db.latest_ftp(uid, path=config.db_path())
+        set_since = newest is not None and str(newest["date"]) > ride_date
+        # Re-posting an old test must not silently undo a newer FTP (a later
+        # ramp test, a typed value). Accepting it anyway is the rider's call,
+        # so it needs ``confirm_older``. The newest row being this very
+        # result (a repeated accept) is not "an FTP set since".
+        if set_since and not confirm_older and not (
+            newest["source"] == ramp_test_mod.SOURCE
+            and abs(float(newest["ftp_watts"]) - float(result["ftp"])) < 0.05
+        ):
+            return JSONResponse({
+                "error": (
+                    f"This test is from {ride_date}; your FTP was set to "
+                    f"{float(newest['ftp_watts']):.0f} W since."
+                ),
+                "needs_confirmation": True,
+                "ride_date": ride_date,
+                "current_ftp": round(float(newest["ftp_watts"]), 1),
+                "current_date": str(newest["date"]),
+            }, status_code=409)
         date_iso = (
-            utc_today().isoformat()
-            if newest is not None and str(newest["date"]) > ride_date
-            else ride_date
+            utc_today().isoformat() if set_since else ride_date
         )
         # A confirmed test outranks whatever is already sitting on that date -
         # including a manual entry, which is why the row being replaced is

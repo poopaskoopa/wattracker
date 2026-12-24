@@ -8,6 +8,9 @@
    targets are built from it. Make this ride a <strong>Ramp test</strong> (under
    Just ride) to measure it, or <a href="/profile">enter your FTP</a> first.</p>
 {% endif %}
+<!-- What accepting a ramp test did. The result dialog closes on success, so
+     the outcome (and any "dated today" or "cleared" disclosure) stays here. -->
+<p class="ok flash" id="rampTestNotice" role="status" hidden></p>
 
 {% if ble_available %}
 <p class="ok">Bluetooth available. Scan for your power meter, trainer, HR strap, and cadence sensor.</p>
@@ -1401,9 +1404,10 @@
             ? String(data.type).replace(/[_-]+/g, " ")
             : "planned workout";
         var tss = data.tss == null ? "—" : data.tss;
-        var ftp = data.ftp == null ? "—" : data.ftp;
+        var ftp = data.ftp == null ? "no FTP yet, so no watt targets"
+            : "FTP " + data.ftp + " W";
         meta.textContent = "Duration " + fmtClock(data.duration_s) + " · Intensity " +
-            intensity + " · " + tss + " TSS · FTP " + ftp + " W";
+            intensity + " · " + tss + " TSS · " + ftp;
         box.appendChild(meta);
 
         var graph = profileSvgNode(data.profile, data.duration_s, data.ftp);
@@ -2523,7 +2527,9 @@
         var status = document.getElementById("rampTestStatus");
         status.hidden = true;
         status.textContent = "";
+        rampTestConfirmOlder = false;
         var accept = document.getElementById("rampTestAcceptBtn");
+        accept.textContent = "Use this FTP";
         // Nothing to accept when the measurement failed or the activity was
         // never saved.
         accept.hidden = !result.offer || rampTestActivityId == null;
@@ -2537,6 +2543,9 @@
             rampTestDialog.setAttribute("open", "");
         }
     }
+    // Set once the server has said this test is older than the current FTP
+    // and the rider has been asked; the next click sends the confirmation.
+    var rampTestConfirmOlder = false;
     async function acceptRampTestFtp() {
         var accept = document.getElementById("rampTestAcceptBtn");
         var status = document.getElementById("rampTestStatus");
@@ -2548,9 +2557,21 @@
             var resp = await fetch("/api/ftp/ramp-test/accept", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({activity_id: rampTestActivityId})
+                body: JSON.stringify(rampTestConfirmOlder
+                    ? {activity_id: rampTestActivityId, confirm_older: true}
+                    : {activity_id: rampTestActivityId})
             });
             var data = await resp.json();
+            if (resp.status === 409 && data.needs_confirmation && !rampTestConfirmOlder) {
+                // Nothing was saved. Ask before replacing a newer FTP.
+                setLive(status, "This test is from " + data.ride_date
+                    + "; your FTP was set to " + Math.round(data.current_ftp)
+                    + " W since. Use the older result anyway?", "working");
+                rampTestConfirmOlder = true;
+                accept.textContent = "Use the older result";
+                accept.disabled = false;
+                return;
+            }
             if (!resp.ok) {
                 setLive(status, data.error || "Could not save the new FTP.", "failure");
                 accept.disabled = false;
@@ -2573,7 +2594,14 @@
                     + Math.round(data.replaced.ftp_watts) + " W on that date.";
             }
             setLive(status, saved, "success");
+            // The dialog closes next; the page keeps the outcome.
+            var notice = document.getElementById("rampTestNotice");
+            notice.textContent = saved;
+            notice.hidden = false;
+            var needsFtp = document.getElementById("rideNeedsFtp");
+            if (needsFtp) needsFtp.hidden = true;
             rampTestActivityId = null;
+            rampTestConfirmOlder = false;
             accept.hidden = true;
             if (rampTestDialog) {
                 if (typeof rampTestDialog.close === "function") rampTestDialog.close();

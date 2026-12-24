@@ -559,7 +559,8 @@ def _backfill_override_rows(conn: sqlite3.Connection) -> None:
     not the override's value. Only an override inside the human range is
     backfilled - one outside it is not a training FTP (``_asserted_override``).
     Dated today (UTC): when the override was set was never recorded, and rides
-    before today keep the history they were scored against.
+    before today keep the history they were scored against. A row already on
+    today's date is left alone, not replaced.
     """
     from .metrics.power import FTP_ASSERTION_MAX_WATTS, FTP_ASSERTION_MIN_WATTS
 
@@ -583,8 +584,11 @@ def _backfill_override_rows(conn: sqlite3.Connection) -> None:
                 continue
         except (TypeError, ValueError):
             pass
+        # Never replace a row: one already dated today (a ramp test accepted
+        # on migration day, say) is a real record, and the override still
+        # outranks it in ``training_ftp``, so the training FTP is unchanged.
         conn.execute(
-            "INSERT OR REPLACE INTO ftp_history (user_id, date, ftp_watts, source) "
+            "INSERT OR IGNORE INTO ftp_history (user_id, date, ftp_watts, source) "
             "VALUES (?, ?, ?, 'manual')",
             (user_id, today, value),
         )
@@ -3004,6 +3008,7 @@ def set_rider_ftp(
     override: bool = True,
     reset_source: str = "manual",
     expected_latest_check_id: object = _ANY_CHECK,
+    accept_suggestion_id: Optional[int] = None,
     when: Optional[_dt.datetime] = None,
     path: Optional[str] = None,
 ) -> Optional[int]:
@@ -3023,6 +3028,10 @@ def set_rider_ftp(
     written, and None is returned, unless the newest ``ftp_checks`` row id is
     still that (None: no row yet). Every FTP change writes one. Returns the
     reset row's id otherwise.
+
+    Given ``accept_suggestion_id``, that pending suggestion is marked accepted
+    in the same transaction; if it is no longer pending (not this rider's, or
+    resolved meanwhile) nothing is written and None is returned.
     """
     value = float(watts)
     if not math.isfinite(value) or value <= 0:
@@ -3034,6 +3043,13 @@ def set_rider_ftp(
         if expected_latest_check_id is not _ANY_CHECK and (
             _latest_ftp_check_id(conn, user_id) != expected_latest_check_id
         ):
+            conn.rollback()
+            return None
+        if accept_suggestion_id is not None and conn.execute(
+            "UPDATE ftp_suggestions SET status='accepted',resolved=? "
+            "WHERE id=? AND user_id=? AND status='pending'",
+            (stamp, accept_suggestion_id, user_id),
+        ).rowcount != 1:
             conn.rollback()
             return None
         conn.execute(
