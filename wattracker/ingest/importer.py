@@ -2392,3 +2392,5 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
                 "the daily sweep failed for user %s", uid, exc_info=True
             )
     return totals
+
+# Throwaway line for a live run of the PR impact check; never merge.
