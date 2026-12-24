@@ -9,7 +9,8 @@ evaluated offline; everything marked **unverified** below is confirmed only when
 you run it.
 
 **The one rule: do Part F last.** Until then the old Azure hostname keeps
-working, so you can stop after any step and nothing breaks. Part F turns the
+working, so you can stop after any step and existing desktops and phones carry on. The one
+exception: do not enroll a desktop between Part B step 5 and the end of Part D. Part F turns the
 Azure hostname off for everyone.
 
 | | Before | After |
@@ -50,7 +51,9 @@ export RESOURCE_GROUP='TODO_RESOURCE_GROUP'
 ```
 
 The parameter file reads two secrets from the environment. **Use the values the
-cloud already has.** A new server secret would lock out every desktop and phone.
+cloud already has,** so this deployment changes nothing else. A new server
+secret would not unpair anything, but the operator token must match the one you
+use for the operator commands.
 These commands copy the live values from Azure without printing them; your
 password manager should hold the same ones.
 
@@ -126,15 +129,18 @@ must be able to reach the app, which Part F prevents
      `cloud.wattracker.com` and `sync.wattracker.com`.
    - Keep the longest validity and write the expiry date in your calendar.
      Cloudflare sends no reminder, and an expired certificate is an outage.
-   - Select **Create**, keep the **PEM** format, and copy the certificate.
+   - Select **Create** and keep the **PEM** format. Leave the page open.
 
-5. Save what you copied.
+5. Paste this command into the terminal **without pressing Return**. Then copy
+   the certificate from Cloudflare, come back, and press Return. (Copying the
+   command after the certificate would save the command instead.)
 
    ```sh
    pbpaste > "$CERT_DIR/origin.crt"
    ```
 
-6. Check that it belongs to your key. This must print `match`.
+6. Check that it belongs to your key. This must print `match`
+   with no error above it.
 
    ```sh
    diff <(openssl x509 -in "$CERT_DIR/origin.crt" -pubkey -noout) <(openssl pkey -in "$CERT_DIR/origin.key" -pubout) && echo match
@@ -239,7 +245,8 @@ must be able to reach the app, which Part F prevents
    ```
 
 Phones and desktops still use the Azure hostname and notice nothing. New
-desktop enrollments now receive `https://sync.wattracker.com`.
+desktop enrollments now receive `https://sync.wattracker.com`, which does not work
+until Part D, so do not enroll a desktop before then.
 
 ## Part C. Cloudflare rules, before any traffic arrives
 
@@ -569,10 +576,11 @@ the same minutes. If the 20 requests appear there, assume they count toward the
   Azure hostname. The custom names keep working.
 - **A Cloudflare rule.** Turn that rule off in the dashboard. It takes effect in
   seconds. If the custom rule blocks something real, turning it off is safe.
-- **Cloudflare itself is down.** For a short outage, wait: the desktop is the
-  source of truth and catches up by itself. Undoing Part F opens the Azure
-  hostname again, but only the operator CLI can use it at once. Desktops need a
-  new enrollment against it, and phones need a build with the old host.
+- **Cloudflare itself is down.** Wait. Desktops keep their data and catch up by
+  themselves when it returns, and phones keep showing saved data. **Do not
+  enroll desktops again:** they would be given `sync.wattracker.com` again and
+  still could not upload. Undoing Part F during an outage helps only the
+  operator CLI. To leave Cloudflare for good, use **Everything** below.
 
   If you do undo it, point this terminal at the Azure hostname **first**. The
   deployment script and the operator CLI both use this address, and
@@ -590,9 +598,19 @@ the same minutes. If the 20 requests appear there, assume they count toward the
   ```
 
   When Cloudflare is back, repeat Part D step 8 and Part F.
-- **Everything.** Undo Part F first, move the clients back, and only then remove
-  the three custom-domain lines and the DNS records. Never remove them while
-  phones still use the names.
+- **Everything.** Do this in order. Phones must stop using the names before the
+  names are removed.
+  1. Point this terminal at the Azure hostname with the `export` command above,
+     then undo Part F.
+  2. Set the iOS and Android release host secrets back to the Azure hostname,
+     ship new builds, and install them on every phone.
+  3. Set `readCustomDomain`, `syncCustomDomain` and
+     `customDomainCertificateName` to `''`, and deploy with the same command as
+     Part F. Desktop uploads now wait in the queue.
+  4. Enroll each desktop again with a new invitation and the Azure read address.
+     Then remove and pair each phone again, as in Part E.
+  5. Revoke the old installation, and delete the DNS records and the Cloudflare
+     rules.
 
 ## What an error means
 
