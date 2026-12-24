@@ -99,7 +99,7 @@ digest only from a successful `cloud-publish.yml` run for current `main`,
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
-the parameter file byte-for-byte. The script was first run against the live
+the parameter file byte-for-byte. The script ran against the live
 subscription on 2026-09-26, as step 2 of the #339 migration below.
 
 Before `az deployment group create`, run the read-only drift check against the
