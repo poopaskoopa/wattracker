@@ -323,6 +323,63 @@ def test_a_summary_does_not_answer_for_a_block_in_a_doubtful_place(before):
     assert answered(SUMMARY + "\n" + before + EMPTY) == []
 
 
+TEMPLATE = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+
+
+def exit_code(body):
+    return parity.main(env={"PR_BODY": body}, paths=[SERVER], exists=known(198, 502))
+
+
+# As above, but behind something indented too far to open a block, or in raw HTML.
+@pytest.mark.parametrize("example", [
+    "Example:\n    <!--\n{}-->\n",
+    "- Example:\n      <!--\n{}-->\n",
+    "Example:\n\t<!--\n{}-->\n",
+    "<details>\n    <!--\n{}-->\n</details>\n",
+    "Example:\n    <!-- never closed\n{}",
+    # A list ends the paragraph, or is only text to an HTML block.
+    "Example:\n    <!--\n- x\n{}-->\n",
+    "<details>\n    <!--\n- x\n{}-->\n</details>\n",
+    "<details>\n`<!--`\n{}-->\n</details>\n",
+    # Runs of backticks that are no fence can still make a code span.
+    "Example:\n    ```\n{}    ```\n",
+    "Example:\n\n    ```\n{}    ```\n",
+    "``` a`b\n{}```\n",
+    "    ```\nx <!--\n- ``` a`b\n{}-->\n",
+])
+def test_an_example_behind_a_misplaced_opener_does_not_answer(example):
+    assert exit_code(f"{TEMPLATE}\n{example.replace('{}', block())}") == 1
+
+
+@pytest.mark.parametrize("before", [
+    "Example:\n    <!--\niOS: #502\n-->\n",
+    "- Example:\n      <!--\n  iOS: #502\n  -->\n",
+    "Example:\n    <!-- a -->\n",
+    # After a blank line it is indented code, and `<!--` is only text.
+    "Example:\n\n    <!--\n\n",
+    "Example:\n\n\t<!--\n",
+    "Example:\n    ```\n    code\n    ```\n",
+    "Example:\n    ```\n\n",
+    "Example:\n    ```x```\n\n```\ncode\n```\n",
+    "<br>\n\nStrip `<!--` first\n\n",
+    "Strip <!-- first\n<!-- a -->\n",
+])
+def test_the_block_below_a_misplaced_opener_still_decides(before):
+    assert exit_code(before + block()) == 0
+    assert exit_code(SUMMARY + "\n" + before + EMPTY) == 1
+
+
+def test_a_block_between_inline_code_and_a_fence_counts():
+    assert exit_code("```x```\n" + block() + "\n```\ncode\n```\n") == 0
+
+
+@pytest.mark.parametrize("opening", ["~~~", "```", "<pre>", "<!--", "Example:\n    <!--"])
+def test_an_empty_block_swallowed_by_an_unclosed_opener_is_still_empty(opening):
+    assert exit_code(f"{SUMMARY}\n{opening}\ncode\n{EMPTY}") == 1
+    # A block above it stands.
+    assert exit_code(f"{block()}\n{opening}\ncode\n") == 0
+
+
 @pytest.mark.parametrize("hidden", [
     "~~~\ncode\n~~~\n", "```\ncode\n```\n", "<!--\n-->", "<!-- a\nb\n-->", "<pre>\n</pre>\n",
 ])
@@ -720,8 +777,6 @@ def test_kotlin_vector_loader_still_reads_from_tests_vectors():
 
 
 def test_unfilled_pr_template_does_not_pass_but_a_filled_one_does():
-    template = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
-    assert len(problems(template)) == 4
-    empty = "Desktop:\nCloud:\niOS:\nAndroid:\n"
-    assert empty in template
-    assert problems(template.replace(empty, block())) == []
+    assert len(problems(TEMPLATE)) == 4
+    assert EMPTY in TEMPLATE
+    assert problems(TEMPLATE.replace(EMPTY, block())) == []

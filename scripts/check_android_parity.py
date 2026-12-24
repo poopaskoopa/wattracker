@@ -98,6 +98,9 @@ _PRE = re.compile(r"<pre(?=[ >]|$)", re.IGNORECASE)
 _LIST_MARKER = re.compile(r"([-+*]|[0-9]{1,9}[.)])( +|$)")
 _RULE = re.compile(r"([-*_])(?: *\1){2,} *$")
 _HEADING = re.compile(r"#{1,6}(?: |$)")
+_FENCE_RUN = re.compile(r"`{3,}|~{3,}")
+_TAG = re.compile(r"</?[a-z]", re.IGNORECASE)
+_COMMENT = re.compile(r"<!--")
 # An escaped character or a code span, both stepped over, or a comment's start.
 _INLINE = re.compile(r"\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--")
 
@@ -162,8 +165,12 @@ def product_files(paths):
     ]
 
 
-def _without_comments(line, inside):
-    """`line` minus HTML comments, and whether one is still open at its end."""
+def _without_comments(line, inside, raw=False):
+    """`line` minus HTML comments, and whether one is still open at its end.
+
+    In `raw` HTML backticks and backslashes do not protect a `<!--`.
+    """
+    starts = _COMMENT if raw else _INLINE
     kept, pos = [], 0
     while True:
         if inside:
@@ -171,9 +178,9 @@ def _without_comments(line, inside):
             if end < 0:
                 return "".join(kept), True
             pos = end + 3
-        found = _INLINE.search(line, pos)
+        found = starts.search(line, pos)
         while found and found.group() != "<!--":
-            found = _INLINE.search(line, found.end())
+            found = starts.search(line, found.end())
         if not found:
             return "".join(kept) + line[pos:], False
         kept.append(line[pos:found.start()])
@@ -196,16 +203,22 @@ def visible_text(body):
     summary bullet above it would answer. So this starts and ends each construct
     where GitHub does. In particular a fence indented four columns past its list
     item is not a fence, and one inside a list item ends with the item. What is
-    never closed runs to the end of the body.
+    never closed runs to the end of the body, but an empty impact line in there
+    is kept: it is the block, swallowed by a slip further up.
 
-    Some lines are neither clearly hidden nor clearly statements: those inside a
-    comment that starts mid-line (GitHub shows it as text if its paragraph ends
-    first), those carrying on a quoted paragraph without a `>`, and those that
-    carry on a paragraph but are indented like code. There an impact line keeps
-    its name and loses its value: it does not answer, and no earlier line does.
+    Some lines are neither clearly hidden nor clearly statements. There an impact
+    line keeps its name and loses its value, so it does not answer and no earlier
+    line does. These are the lines
+    - between a `<!--` that carries on a paragraph and the next `-->`: GitHub
+      shows them if the paragraph ends first;
+    - between two runs of "```" or "~~~" of which the first does not open a fence,
+      for its indentation or a backtick after it: they may be a code span;
+    - that carry on a quoted paragraph without a `>`;
+    - that carry on a paragraph but are indented like code.
     """
     lines = [line.expandtabs(4) for line in re.sub(r"\r\n?", "\n", body or "").split("\n")]
-    last_close = max((i for i, line in enumerate(lines) if "-->" in line), default=-1)
+    last = {mark: max((i for i, line in enumerate(lines) if mark in line), default=-1)
+            for mark in ("-->", "```", "~~~")}
     shown = []
     items = []         # content column of each open list item, outermost first
     empty_item = False  # whether the line above was a bare list marker
@@ -214,8 +227,15 @@ def visible_text(body):
     fence = None       # (character, length) of the open fence; ("pre", 0) for <pre>
     comment = None     # "block"; or, begun mid-line, "inline" (its paragraph also
                        # ends it) or "stray" (only `-->` does)
+    opened = 0         # the line the latest fence or comment began on
+    raw = False        # whether this may be an HTML block, which a blank line ends
+    doubtful = ""      # what ends the current run of doubtful lines, if in one
+    ending = False     # whether the line above had it
     for number, line in enumerate(lines):
         shown.append("")
+        doubtful = "" if ending else doubtful
+        ending = bool(doubtful) and doubtful in line
+        begun = "inline" if number < last["-->"] else "stray"
         col = len(line) - len(line.lstrip(" "))
         blank = col == len(line)
         depth = len(items) if blank else bisect.bisect_right(items, col)
@@ -242,7 +262,7 @@ def visible_text(body):
             or _PRE.match(line, col) or _HEADING.match(line, col) or _RULE.match(line, col))
 
         if comment == "inline" and (blank or starts_block):
-            comment = None
+            comment, ending, doubtful = None, False, "" if "-->" in line else "-->"
         if comment:
             rest, still_open = _without_comments(line, True)
             if not still_open:
@@ -253,14 +273,22 @@ def visible_text(body):
         if blank:
             if empty_item:
                 items.pop()  # nothing after the blank line belongs to it
-            paragraph = empty_item = False
+            paragraph = empty_item = raw = False
             continue
         empty_item = False
+        raw = raw or bool(_TAG.match(line, col))
+        run = _FENCE_RUN.match(line, col)
+        if (run and not doubtful and (code or not _FENCE.match(line, col))
+                and number < last[run.group()[:3]] and line.find(run.group(), run.end()) < 0):
+            doubtful = run.group()
         if starts_block or not paragraph:
             paragraph = quoted = False
             del items[depth:]  # else the line carries on a paragraph, however indented
         if code:
-            shown[-1] = _name_only(line) if paragraph else ""
+            if paragraph:
+                shown[-1] = _name_only(line)
+                if _without_comments(line, False, raw)[1]:
+                    comment, opened = begun, number
             continue
 
         # Step over list markers to the content, which may itself start a block.
@@ -280,26 +308,29 @@ def visible_text(body):
         opening = _FENCE.match(line, col)
         if opening:
             run = opening.group(1) or opening.group(2)
-            fence = (run[0], len(run))
+            fence, opened = (run[0], len(run)), number
             continue
         if _PRE.match(line, col):
-            fence = None if "</pre>" in line.lower() else ("pre", 0)
+            fence, opened = None if "</pre>" in line.lower() else ("pre", 0), number
             continue
         quote = line.startswith(">", col)
         if quote:
             quoted = True
             col = len(line) - len(line[col:].lstrip("> "))
         block = line.startswith("<!--", col)
-        rest, still_open = _without_comments(line, False)
+        rest, still_open = _without_comments(line, False, raw)
         if still_open:
-            if block and not quote:
-                comment = "block"
-            else:
-                comment = "stray" if block or number >= last_close else "inline"
+            opened = number
+            comment = begun if not block else "stray" if quote else "block"
         if not quote:
-            shown[-1] = _name_only(rest) if quoted else rest
+            shown[-1] = _name_only(rest) if quoted or doubtful else rest
         paragraph = not (block or col == len(line) or _FENCE.match(line, col)
                          or _HEADING.match(line, col))
+    if fence or comment:
+        for number in range(opened + 1, len(lines)):
+            impact = _LINE.match(lines[number])
+            if impact and not impact.group(2).strip():
+                shown[number] = lines[number]
     return "\n".join(shown)
 
 
