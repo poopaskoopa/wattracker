@@ -32,6 +32,10 @@ FORK_GATE = (
     "github.event_name == 'push' "
     "|| github.event.pull_request.head.repo.full_name == github.repository"
 )
+IOS_TESTS_GATE = (
+    f"${{{{ !cancelled() && ({FORK_GATE}) "
+    "&& needs.changes.outputs.ios != 'false' }}"
+)
 
 
 def _jobs(text):
@@ -70,7 +74,7 @@ def test_every_self_hosted_job_excludes_fork_pull_requests():
             gates = re.findall(r"(?m)^    if: (.+)$", body)
             expected_gates = {
                 FORK_GATE,
-                f"({FORK_GATE}) && needs.changes.outputs.ios == 'true'",
+                IOS_TESTS_GATE,
             }
             assert any(g in expected_gates for g in gates) or "${{ false }}" in " ".join(gates), (
                 f"{path.name}:{name} is reachable from a fork pull request. "
@@ -91,7 +95,7 @@ def test_cloud_runner_allocation_avoids_unnecessary_macos_load():
     cloud_text = (WORKFLOW_DIR / "cloud.yml").read_text(encoding="utf-8")
     assert re.search(
         r"(?m)^concurrency:\n"
-        r"  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n"
+        r"  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n"
         r"  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$",
         cloud_text,
     )
@@ -146,7 +150,7 @@ def test_cloud_ios_tests_job_has_required_security_and_test_configuration():
 
     assert re.search(r"(?m)^  pull_request:$", text)
     assert re.search(r"(?m)^    needs: changes$", ios_job)
-    assert f"if: ({FORK_GATE}) && needs.changes.outputs.ios == 'true'" in ios_job
+    assert f"if: {IOS_TESTS_GATE}" in ios_job
     assert re.search(r"(?m)^    runs-on: macos-26-intel$", ios_job)
     assert not re.search(r"(?m)^\s*continue-on-error:\s*true\s*$", ios_job)
     assert not re.search(r"\|\|\s*true\b", ios_job)

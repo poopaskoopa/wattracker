@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -122,13 +122,13 @@ jobs:
         run: python -m pytest -q -n auto --dist worksteal
 
   # Runs on a GitHub-hosted macOS 26 Intel runner with Xcode 26 and iOS
-  # Simulator preinstalled, only when iOS or cloud-contract files change.
-  # Using the Intel pool avoids the macOS arm64 runner capacity crunch while
-  # job-level skipping reports a `skipped` check run (satisfying required
-  # status checks) on unrelated PRs.
+  # Simulator preinstalled, when iOS or cloud-contract files change (and fails
+  # closed if the `changes` job itself fails). Using the Intel pool avoids the
+  # macOS arm64 runner capacity crunch while job-level skipping reports a
+  # `skipped` check run on unrelated PRs.
   ios-tests:
     needs: changes
-    if: (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.ios == 'true'
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.ios != 'false' }}
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
