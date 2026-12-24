@@ -89,12 +89,22 @@ that the sync endpoint is not configured until it is enrolled again. Every
 invitation creates a new, empty installation, so enrolling again (after restoring
 a database on a new machine, or to leave a persistent `409` stale revision)
 republishes that rider's whole snapshot. Phones paired with the old installation
-must be paired again. The old installation is not deleted: once its writer
-credential has been replaced, the desktop can no longer wipe it, so wipe first if
-its data should go. If enrollment is interrupted part-way, sync reports the same
-missing sync endpoint; enroll again with a new invitation. From there, phones are
-paired by the desktop with the normal pairing flow. Operators can audit the enrolled writer
-installations with `list-installations` and revoke one with
+must be paired again. The old installation is not deleted, and its phones keep
+read access to it. Once its writer credential has been replaced, the desktop can
+no longer list or revoke those phones or wipe that data; only the operator can
+revoke the old installation. So before enrolling again, first revoke any phone
+that should lose access, then wipe if the data should go. Wiping comes last
+because it removes the credential that revoking needs.
+
+If the desktop app stops part-way through enrollment, sync reports the same
+missing sync endpoint; enroll again with a new invitation. A power loss or an
+operating system crash at that moment may not be reported: the database can lose
+its last write while the keychain keeps the new credential, and sync then looks
+up to date while the new installation is empty. If phones show no rides after
+such an interruption, enroll again.
+
+After enrolling, phones are paired by the desktop with the normal pairing flow.
+Operators can audit the enrolled writer installations with `list-installations` and revoke one with
 `revoke-installation <operator_handle-or-credential-id>`. The list's
 `operator_handle` is an opaque durable row-key handle, not the writer
 credential id shown by the rider's desktop. Revoke accepts either that handle
