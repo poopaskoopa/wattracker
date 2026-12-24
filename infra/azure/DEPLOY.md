@@ -100,8 +100,12 @@ published-to-main gap is docs/tests/infra-only. For image drift it resolves a
 digest only from a successful `cloud-publish.yml` run for current `main`,
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
-checkout or a checkout other than `main`; a failed post-update step restores
-the parameter file byte-for-byte. These checks and the focused tests are the
+checkout or a checkout other than `main`. A failure up to and including `create`
+restores the parameter file byte-for-byte, so running it again deploys the new
+image again; if `create` itself failed or was interrupted, Azure may hold part
+of the deployment, and the script prints how to check. Once `create` has
+succeeded, a failed version check leaves the new pins in place, says that the
+deployment succeeded, and exits nonzero. These checks and the focused tests are the
 only verification performed in this environment; no Azure command or live
 subscription deployment has been run here.
 

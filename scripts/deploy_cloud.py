@@ -262,12 +262,25 @@ def _literal_parameter(text: str, name: str, value_re: str) -> str | None:
     return match.group(1)
 
 
+def _custom_domain(text: str, name: str) -> str | None:
+    """A custom domain parameter as a lower-case hostname, or None when unset."""
+
+    host = (_literal_parameter(text, name, "'[^']*'") or "").strip("'").lower()
+    if host and not _HOST_RE.fullmatch(host):
+        raise DeployError(
+            f"{name} must be a bare hostname such as cloud.example.com, "
+            "without a scheme, port, path or spaces"
+        )
+    return host or None
+
+
 def _restricted_read_endpoint(parameter_file: Path) -> str | None:
     """The only read endpoint that answers when the file restricts ingress.
 
     ``None`` when the restriction is off.  With it on, Azure refuses the
     generated hostname from anywhere but Cloudflare, so the custom domain is
-    the one address the version check below can reach.
+    the one address the version check below can reach.  Malformed custom
+    domains are refused either way, before Azure sees them.
     """
 
     try:
@@ -276,22 +289,20 @@ def _restricted_read_endpoint(parameter_file: Path) -> str | None:
         return None  # `az` reports a missing file itself.
     except (OSError, UnicodeDecodeError) as exc:
         raise DeployError("could not read the deployment parameter file") from exc
+    read_host = _custom_domain(text, "readCustomDomain")
+    _custom_domain(text, "syncCustomDomain")
     if _literal_parameter(text, "restrictIngressToCloudflare", "true|false") != "true":
         return None
-    host = (_literal_parameter(text, "readCustomDomain", "'[^']*'") or "").strip("'").lower()
-    if not _HOST_RE.fullmatch(host):
-        raise DeployError(
-            "restrictIngressToCloudflare needs readCustomDomain to be a bare hostname"
-        )
-    return f"https://{host}"
+    if read_host is None:
+        raise DeployError("restrictIngressToCloudflare needs readCustomDomain")
+    return f"https://{read_host}"
 
 
 def _run_azure_deployment(parameter_file: Path, resource_group: str, deployment_name: str) -> None:
     endpoint = _restricted_read_endpoint(parameter_file)
     if endpoint is not None:
         # Inherited by the `admin version` child in _running_commit. An Azure
-        # hostname left in the shell would get 403 there, and a finished
-        # deployment would be reported as failed and its new pins rolled back.
+        # hostname left in the shell would get 403 there.
         os.environ["WATTRACKER_CLOUD_READ_ENDPOINT"] = endpoint
         print(f"ingress is restricted to Cloudflare; checking the version through {endpoint}")
     common = [
@@ -304,18 +315,36 @@ def _run_azure_deployment(parameter_file: Path, resource_group: str, deployment_
         ["az", "deployment", "group", "validate", *common],
         label="Azure deployment validation",
     )
-    _run_process(
-        [
-            "az",
-            "deployment",
-            "group",
-            "create",
-            "--name",
-            deployment_name,
-            *common,
-        ],
-        label="Azure deployment",
-    )
+    try:
+        _run_process(
+            [
+                "az",
+                "deployment",
+                "group",
+                "create",
+                "--name",
+                deployment_name,
+                *common,
+            ],
+            label="Azure deployment",
+        )
+    except BaseException:
+        # Azure's state is unknown here: ARM applies resources one by one, and a
+        # deployment outlives an interrupted CLI. The caller puts the old image
+        # pins back on purpose. They make the next run see drift and deploy the
+        # new image again; the new pins would make it report "current" and stop.
+        state = shlex.join([
+            "az", "deployment", "group", "show", "--name", deployment_name,
+            "--resource-group", resource_group,
+            "--query", "properties.provisioningState", "--output", "tsv",
+        ])
+        print(
+            "warning: Azure may have applied part of this deployment, or may still be "
+            f"running it. Check with:\n  {state}\n"
+            "Once that no longer says Running, run the same deploy command again.",
+            file=sys.stderr,
+        )
+        raise
 
 
 def _format_azure_commands(
@@ -364,6 +393,24 @@ def _running_commit() -> str:
     return commit
 
 
+def _confirm_running(parameter_file: Path) -> str:
+    """The running commit, or an error saying that the deployment itself worked."""
+
+    try:
+        return _running_commit()
+    except DeployError as exc:
+        command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
+        endpoint = _restricted_read_endpoint(parameter_file)
+        if endpoint is not None:
+            command += ["--endpoint", endpoint]
+        raise DeployError(
+            "the Azure deployment SUCCEEDED, but the running version could not be "
+            f"confirmed ({exc}). The parameter file matches what was deployed; do not "
+            f"undo it. Check with:\n  {shlex.join(command)}\n"
+            "If the endpoint it uses is unreachable, pass another with --endpoint."
+        ) from exc
+
+
 def _validate_cli_value(value: str, label: str) -> str:
     if (
         not isinstance(value, str)
@@ -395,7 +442,7 @@ def _deploy_existing_pins(
         print(create_command)
         return 0
     _run_azure_deployment(parameter_file, resource_group, deployment_name)
-    running = _running_commit()
+    running = _confirm_running(parameter_file)
     print(f"cloud deployment completed; running commit: {running}")
     return 0
 
@@ -489,7 +536,9 @@ def deploy(
         if confirmed["main_ahead"] or confirmed["main_behind"]:
             raise DeployError("updated image did not reconcile the cloud image drift")
         _run_azure_deployment(parameter_file, resource_group, deployment_name)
-        running = _running_commit()
+        # Azure runs the new pins now, so nothing below may put the old ones back.
+        updated = False
+        running = _confirm_running(parameter_file)
         print(f"cloud deployment completed; running commit: {running}")
         return 0
     except BaseException:

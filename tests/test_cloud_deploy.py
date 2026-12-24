@@ -159,21 +159,84 @@ def test_validate_failure_restores_parameter_file_and_stops_before_create(
     assert calls[0][1] == "Azure deployment validation"
 
 
-def test_atomic_restore_after_admin_version_failure(monkeypatch, deploy_cloud, tmp_path):
+@pytest.mark.parametrize("failure", ["DeployError", "KeyboardInterrupt"])
+def test_failed_create_restores_the_old_pins_and_says_azure_is_unknown(
+    failure, monkeypatch, capsys, deploy_cloud, tmp_path
+):
+    """The old pins make the next run see drift and deploy the new image again."""
     module = deploy_cloud
     path = _param_file(tmp_path)
     original = path.read_bytes()
     _patch_image_deploy(monkeypatch, module)
-    monkeypatch.setattr(module, "_run_azure_deployment", lambda *_: None)
-    monkeypatch.setattr(
-        module,
-        "_running_commit",
-        lambda: (_ for _ in ()).throw(module.DeployError("cloud admin version command failed")),
-    )
+    monkeypatch.setattr(module, "_running_commit", lambda: pytest.fail("checked the version"))
+    error = {"DeployError": module.DeployError, "KeyboardInterrupt": KeyboardInterrupt}[failure]
+    pinned = []
 
-    with pytest.raises(module.DeployError, match="admin version"):
+    def run(command, *, label, cwd=module.REPOSITORY_ROOT):
+        if command[3] == "create":
+            pinned.append(path.read_text().count(NEW_REF))
+            raise error("Azure deployment failed")
+        return ""
+
+    monkeypatch.setattr(module, "_run_process", run)
+    with pytest.raises(error):
         module.deploy(path, "rg", "deployment")
+    assert pinned == [2]
     assert path.read_bytes() == original
+    err = capsys.readouterr().err
+    assert "Azure may have applied part of this deployment" in err
+    assert "az deployment group show --name deployment --resource-group rg" in err
+
+
+@pytest.mark.parametrize("failure", ["DeployError", "KeyboardInterrupt"])
+def test_failed_version_check_keeps_the_pins_azure_is_running(
+    failure, monkeypatch, deploy_cloud, tmp_path
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    _patch_image_deploy(monkeypatch, module)
+    monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: "")
+    error = {"DeployError": module.DeployError, "KeyboardInterrupt": KeyboardInterrupt}[failure]
+
+    def fail():
+        raise error("cloud admin version command failed")
+
+    monkeypatch.setattr(module, "_running_commit", fail)
+    with pytest.raises(error):
+        module.deploy(path, "rg", "deployment")
+    assert path.read_text().count(NEW_REF) == 2
+
+
+@pytest.mark.parametrize("image_change", [True, False])
+@pytest.mark.parametrize("locked", [True, False])
+def test_unconfirmed_deployment_exits_nonzero_and_says_it_succeeded(
+    image_change, locked, monkeypatch, capsys, deploy_cloud, tmp_path
+):
+    module = deploy_cloud
+    path = _param_file(tmp_path)
+    path.write_text(
+        path.read_text()
+        + "param readCustomDomain = 'cloud.example.com'\n"
+        + f"param restrictIngressToCloudflare = {str(locked).lower()}\n"
+    )
+    _patch_image_deploy(monkeypatch, module)
+    if not image_change:
+        monkeypatch.setattr(module, "_changed_paths", lambda *_: ["infra/azure/main.bicep"])
+    monkeypatch.setenv("WATTRACKER_CLOUD_READ_ENDPOINT", "https://down.example.net")
+    monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: "")
+
+    def fail():
+        raise module.DeployError("cloud admin version command failed")
+
+    monkeypatch.setattr(module, "_running_commit", fail)
+    assert module.main([str(path), "--resource-group", "rg", "--always-deploy"]) == 1
+    err = capsys.readouterr().err
+    assert "SUCCEEDED, but the running version could not be confirmed" in err
+    command = "  .venv/bin/python -m wattracker.cloud.admin version"
+    if locked:
+        command += " --endpoint https://cloud.example.com"
+    assert command + "\n" in err
+    assert "Azure may have applied part" not in err
 
 
 def test_non_main_checkout_is_refused(monkeypatch, deploy_cloud):
