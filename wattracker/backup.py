@@ -67,21 +67,24 @@ def _parse(name: str) -> "Optional[tuple[_dt.datetime, str]]":
 
 
 def create_backup(
-    reason: str, src_path: Optional[str] = None, protect: Optional[str] = None
+    reason: str,
+    src_path: Optional[str] = None,
+    protect: Optional[str] = None,
+    src_conn: Optional[sqlite3.Connection] = None,
 ) -> str:
     """Take an online snapshot of the live DB, returning the backup file path.
 
     ``reason`` must be one of ``RETENTION``'s keys. The copy is made with
     SQLite's backup API so WAL-resident committed data is included. ``prune`` is
     run afterward to enforce the per-reason retention caps, sparing ``protect``
-    (the backup a restore is about to use).
+    (the backup a restore is about to use). Pass ``src_conn`` to copy through a
+    connection that already holds the DB locked; it is left open.
     """
     if reason not in RETENTION:
         raise ValueError(
             f"unknown backup reason {reason!r}; expected one of "
             f"{sorted(RETENTION)}"
         )
-    src_path = src_path or db_path()
     when = utc_now()
     # A same-second collision (e.g. two backups within one second) would
     # otherwise overwrite; bump the timestamp forward a second until the name is
@@ -93,7 +96,7 @@ def create_backup(
         if not os.path.exists(dest):
             break
         when += _dt.timedelta(seconds=1)
-    src = sqlite3.connect(src_path)
+    src = src_conn or sqlite3.connect(src_path or db_path())
     try:
         dst = sqlite3.connect(dest)
         try:
@@ -101,7 +104,8 @@ def create_backup(
         finally:
             dst.close()
     finally:
-        src.close()
+        if src_conn is None:
+            src.close()
     # A backup is a full copy of the DB (password hashes, encrypted creds) - keep
     # it owner-only.
     _restrict(dest, 0o600)
