@@ -94,10 +94,17 @@ read access to it. Once its writer credential has been replaced, the desktop can
 no longer list or revoke those phones or wipe that data; only the operator can
 revoke the old installation. So before enrolling again, first revoke any phone
 that should lose access, then wipe if the data should go. Wiping comes last
-because it removes the credential that revoking needs.
+because it removes the credential that revoking needs. A pairing code that has
+not expired (15 minutes at most) can still join the old installation after the
+desktop has enrolled again, so do not use a code generated before that.
 
-If the desktop app stops part-way through enrollment, sync reports the same
-missing sync endpoint; enroll again with a new invitation. A power loss or an
+While the credential is being replaced, the desktop forgets both old endpoints,
+so that the new credential is not sent to the old deployment. If the desktop app
+stops at that point, or the system credential store refuses the change, sync and
+every device operation report that enrollment is not complete. If the credential
+store was only locked, unlock it and try again: the old installation comes back
+when its credential is still there, unless the app was restarted meanwhile.
+Otherwise enroll again with a new invitation. A power loss or an
 operating system crash at that moment may not be reported: the database can lose
 its last write while the keychain keeps the new credential, and sync then looks
 up to date while the new installation is empty. If phones show no rides after
