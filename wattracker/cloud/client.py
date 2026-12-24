@@ -54,6 +54,8 @@ UPLOAD_TIMEOUT_MESSAGE = "Cloud upload timed out; will retry."
 DEFAULT_HTTP_TIMEOUT = 30.0
 DEFAULT_POST_TIMEOUT = 90.0
 MAX_RESPONSE_BYTES = 1 * 1024 * 1024
+# Cloudflare refuses urllib's default "Python-urllib/3.x" (error 1010).
+USER_AGENT = "wattracker-desktop"
 _TRANSPORT_ERROR_KEY = "_transport_error"
 _TRANSPORT_TIMEOUT = "timeout"
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
@@ -221,7 +223,7 @@ def https_transport(
         request = Request(
             url,
             data=None if method == "GET" else body,
-            headers=dict(headers),
+            headers={"User-Agent": USER_AGENT, **headers},
             method=method,
         )
         try:

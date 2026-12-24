@@ -28,6 +28,10 @@ _PARAM_LINE_RE = re.compile(
     rb"(?P=quote)(?P<suffix>[ \t]*(?:\r?\n|$))"
 )
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+_HOST_RE = re.compile(
+    r"\A(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"
+)
 
 
 class DeployError(RuntimeError):
@@ -244,7 +248,52 @@ def _replace_image_pins(path: Path, image_ref: str) -> tuple[bytes, int]:
     return original, mode
 
 
+def _literal_parameter(text: str, name: str, value_re: str) -> str | None:
+    """A parameter's literal value, or None when the file does not set it."""
+
+    lines = re.findall(rf"(?m)^[ \t]*param[ \t]+{name}\b[^\r\n]*", text)
+    if not lines:
+        return None
+    match = re.fullmatch(
+        rf"[ \t]*param[ \t]+{name}[ \t]*=[ \t]*({value_re})[ \t]*(?://.*)?", lines[0]
+    )
+    if len(lines) != 1 or match is None:
+        raise DeployError(f"the parameter file must set {name} once, to a plain literal")
+    return match.group(1)
+
+
+def _restricted_read_endpoint(parameter_file: Path) -> str | None:
+    """The only read endpoint that answers when the file restricts ingress.
+
+    ``None`` when the restriction is off.  With it on, Azure refuses the
+    generated hostname from anywhere but Cloudflare, so the custom domain is
+    the one address the version check below can reach.
+    """
+
+    try:
+        text = parameter_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None  # `az` reports a missing file itself.
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DeployError("could not read the deployment parameter file") from exc
+    if _literal_parameter(text, "restrictIngressToCloudflare", "true|false") != "true":
+        return None
+    host = (_literal_parameter(text, "readCustomDomain", "'[^']*'") or "").strip("'").lower()
+    if not _HOST_RE.fullmatch(host):
+        raise DeployError(
+            "restrictIngressToCloudflare needs readCustomDomain to be a bare hostname"
+        )
+    return f"https://{host}"
+
+
 def _run_azure_deployment(parameter_file: Path, resource_group: str, deployment_name: str) -> None:
+    endpoint = _restricted_read_endpoint(parameter_file)
+    if endpoint is not None:
+        # Inherited by the `admin version` child in _running_commit. An Azure
+        # hostname left in the shell would get 403 there, and a finished
+        # deployment would be reported as failed and its new pins rolled back.
+        os.environ["WATTRACKER_CLOUD_READ_ENDPOINT"] = endpoint
+        print(f"ingress is restricted to Cloudflare; checking the version through {endpoint}")
     common = [
         "--resource-group",
         resource_group,
