@@ -503,8 +503,10 @@ def hr_efficiency_signal(
                       f"(heat, illness or a strap fault?); heart rate is not "
                       f"used this week.", rides=total, abstain="anomalous")
 
-    weights = [recency_weight(r[0]) * len(r[1])
-               * (HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0) for r in kept]
+    def _discount(r) -> float:
+        return HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0
+
+    weights = [recency_weight(r[0]) * len(r[1]) * _discount(r) for r in kept]
     shift = float(np.average([r[4] for r in kept], weights=weights))
     if slope is not None:
         mean_resid = float(np.average([r[3] for r in kept], weights=weights))
@@ -557,14 +559,21 @@ def hr_efficiency_signal(
 
     nudge = 0.0
     dec_note = ""
-    recent_dec = [r[2] for r in kept if r[2] is not None]
+    recent_dec = [(r[2], _discount(r)) for r in kept if r[2] is not None]
     if base_dec and recent_dec:
-        improvement = float(np.mean(base_dec)) - float(np.mean(recent_dec))
+        # Heat or illness raises drift too, so an anomalous ride's drift is
+        # discounted like its heart rate. The mean alone would not do it: with
+        # only anomalous rides the discount cancels out, so the nudge is also
+        # scaled by the share of the evidence left after discounting.
+        dec_weights = [w for _, w in recent_dec]
+        drift = float(np.average([d for d, _ in recent_dec], weights=dec_weights))
+        improvement = float(np.mean(base_dec)) - drift
         nudge = max(-DECOUPLING_MAX_NUDGE,
                     min(DECOUPLING_MAX_NUDGE, DECOUPLING_GAIN * improvement))
+        nudge *= sum(dec_weights) / len(dec_weights)
         if abs(improvement) >= 0.5:
             dec_note = (f"; HR drift on long steady rides "
-                        f"{float(np.mean(recent_dec)):.1f}% vs "
+                        f"{drift:.1f}% vs "
                         f"{float(np.mean(base_dec)):.1f}% before")
     est = current * (1.0 + shift + nudge)
     pct = f" ({(shift + nudge) * 100:+.1f}%)" if abs(shift + nudge) >= 0.0005 else ""

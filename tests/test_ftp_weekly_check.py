@@ -2,6 +2,7 @@
 import dataclasses
 import datetime as dt
 import sqlite3
+import threading
 
 import pytest
 
@@ -124,6 +125,90 @@ def test_less_decoupling_nudges_up():
     assert sig.estimate > CURRENT
 
 
+def _drifting_ride(days_ago, offset_bpm, drift_bpm, minutes=60, watts=180):
+    """HR ``offset_bpm`` off its prediction on average over the blocks the
+    signal compares, rising ``drift_bpm`` across them: changing the drift
+    leaves the matched-power comparison alone."""
+    n = minutes * 60
+    mid, span = (fe.HR_WARMUP_S + n) / 2.0, float(n - fe.HR_WARMUP_S)
+    hr = [60 + 0.5 * watts + offset_bpm + drift_bpm * (i - mid) / span
+          for i in range(n)]
+    return _ride(days_ago, [float(watts)] * n, hr)
+
+
+def _hr_baseline():
+    """Six drift-free baseline rides at HR = 60 + 0.5 * power."""
+    return [_steady_ride(20 + i * 4, w, 60 + 0.5 * w)
+            for i, w in enumerate((150, 170, 190, 160, 180, 200))]
+
+
+def _decoupling(ride):
+    blocks, possible = fe._steady_blocks(ride, CURRENT)
+    return fe._ride_decoupling(ride, len(blocks), possible)
+
+
+def _nudge(recent):
+    """(nudge the recent rides' HR drift adds to the estimate, signal).
+
+    Rides need an offset of a bpm or two the same way: a mean pointed only by
+    the anomalous ride holds FTP before drift is read at all."""
+    flat = _hr_baseline()
+    for r in recent:
+        hr = list(r.heartrate)
+        mean = sum(hr[fe.HR_WARMUP_S:]) / (len(hr) - fe.HR_WARMUP_S)
+        flat.append(_ride((NOW - r.when).days, r.power, [mean] * len(hr)))
+    with_drift = fe.hr_efficiency_signal(_hr_baseline() + recent, CURRENT, NOW)
+    without = fe.hr_efficiency_signal(flat, CURRENT, NOW)
+    return (with_drift.estimate - without.estimate) / CURRENT, with_drift
+
+
+@pytest.mark.parametrize("drift", [6, 30])
+def test_decoupling_from_one_anomalous_ride_cannot_nudge_at_full_strength(drift):
+    """Three short normal rides (too short to show drift) and one long one 10
+    bpm high: all the drift evidence is anomalous, so weighting the mean
+    cancels out and only the scaling holds it to a fifth. A 30 bpm drift would
+    otherwise reach the full nudge."""
+    short = [_steady_ride(d, w, 62 + 0.5 * w, minutes=30)
+             for d, w in ((3, 160), (6, 180), (9, 200))]
+    hot = _drifting_ride(1, 10, drift)
+    dec = _decoupling(hot)
+    assert dec > 1
+    full = max(-fe.DECOUPLING_MAX_NUDGE, -fe.DECOUPLING_GAIN * dec)
+    nudge, sig = _nudge(short + [hot])
+    assert "counted less" in sig.reason
+    assert nudge == pytest.approx(fe.HR_ANOMALY_WEIGHT * full, rel=0.01)
+
+
+def test_decoupling_when_every_ride_is_anomalous_abstains():
+    rides = [_drifting_ride(d, 10, 12) for d in (1, 4, 7)]
+    assert all(_decoupling(r) > 1 for r in rides)
+    sig = fe.hr_efficiency_signal(_hr_baseline() + rides, CURRENT, NOW)
+    assert sig.estimate is None and sig.confidence == 0.0
+    assert "not used this week" in sig.reason
+    assert "HR drift" not in sig.reason
+
+
+def test_decoupling_in_a_mixed_window_discounts_the_anomalous_ride():
+    """The hot ride's drift counts at a fifth in the mean, the nudge keeps the
+    share of the evidence left, and the reason quotes the same mean."""
+    clean = [_drifting_ride(d, 2, 2) for d in (3, 6, 9)]
+    hot = _drifting_ride(1, 10, 14)
+    normal_dec, hot_dec = _decoupling(clean[0]), _decoupling(hot)
+    w = fe.HR_ANOMALY_WEIGHT
+    mean = (3 * normal_dec + w * hot_dec) / (3 + w)
+    nudge, sig = _nudge(clean + [hot])
+    assert nudge == pytest.approx(-fe.DECOUPLING_GAIN * mean * (3 + w) / 4, rel=0.01)
+    assert f"HR drift on long steady rides {mean:.1f}% vs 0.0% before" in sig.reason
+    assert "1 ride with unusually high heart rate" in sig.reason
+
+
+def test_decoupling_of_normal_rides_is_undiscounted():
+    clean = [_drifting_ride(d, 0, 6) for d in (3, 6, 9)]
+    nudge, _ = _nudge(clean)
+    assert nudge == pytest.approx(
+        -fe.DECOUPLING_GAIN * _decoupling(clean[0]), rel=0.01)
+
+
 # ------------------------------------------------------ 3. RPE vs strain
 def test_expected_rpe_calibration():
     # Pinned to the per-workout feedback's neutral (see the test below).
@@ -195,6 +280,38 @@ def test_downward_change_is_capped_too():
     assert est.proposed_ftp == round(CURRENT * (1 - fe.WEEKLY_CAP))
 
 
+def _pull(current, factor):
+    """Effort ratings and heart rate both pointing at ``factor`` * current."""
+    return [fe.Signal("rpe", current * factor, 0.6, "x"),
+            fe.Signal("hr_efficiency", current * factor, 0.6, "y")]
+
+
+@pytest.mark.parametrize("current, low, high", [
+    (250.0, 243.0, 257.0),      # 7.5 W: rounding would give 242 / 258
+    (217.0, 211.0, 223.0),
+    (100.0, 97.0, 103.0),       # 3% is a whole number of watts
+    (200.0, 194.0, 206.0),
+    (300.0, 291.0, 309.0),
+    (249.6, 243.0, 257.0),      # 242.112 .. 257.088
+    (250.4, 243.0, 257.0),      # 242.888 .. 257.912
+    (216.7, 211.0, 223.0),      # 210.199 .. 223.201
+])
+def test_cap_is_rounded_inside_three_percent(current, low, high):
+    for factor, limit in ((0.5, low), (1.5, high)):
+        est = fe.blend(current, _pull(current, factor))
+        assert est.capped
+        assert est.proposed_ftp == limit
+
+
+def test_whole_watt_caps_are_not_lost_to_float_error():
+    """3% is a whole number of watts only at multiples of 100 W; a product
+    landing just under it would cost a watt."""
+    for current in range(100, 2001, 100):
+        for sign in (1, -1):
+            est = fe.blend(float(current), _pull(current, 1 + sign * 0.5))
+            assert est.proposed_ftp == current + sign * 3 * current // 100
+
+
 def test_no_data_is_unchanged_and_low_confidence():
     est = fe.estimate_ftp_from_rides([], CURRENT, NOW)
     assert est.direction == "unchanged"
@@ -262,7 +379,8 @@ def _seed_strong_rides(uid, now):
 def test_weekly_check_due_logic(user_id):
     assert ftp_check.weekly_check_due(user_id, NOW)
     db.record_ftp_check(
-        user_id, current_ftp=240, estimate_ftp=240, proposed_ftp=240,
+        user_id, expected_latest_id=db.latest_ftp_check_id(user_id),
+        current_ftp=240, estimate_ftp=240, proposed_ftp=240,
         direction="unchanged", confidence=0.5, low_confidence=False,
         reasons=[], signals=[], checked=NOW,
     )
@@ -344,7 +462,8 @@ def client():
 
 def _check(uid, direction, proposed, **kw):
     return db.record_ftp_check(
-        uid, current_ftp=CURRENT, estimate_ftp=proposed, proposed_ftp=proposed,
+        uid, expected_latest_id=db.latest_ftp_check_id(uid),
+        current_ftp=CURRENT, estimate_ftp=proposed, proposed_ftp=proposed,
         direction=direction, confidence=kw.get("confidence", 0.6),
         low_confidence=kw.get("low", False),
         reasons=kw.get("reasons", ["Power: best efforts fit a critical power of 260 W."]),
@@ -465,6 +584,176 @@ def test_daily_maintenance_runs_check_once_a_week(user_id, monkeypatch):
     assert first["ftp_checked"] == 1
     assert second["ftp_checked"] == 0
     assert len(db.ftp_checks_list(user_id)) == 1
+
+
+# --------------------------------------- FTP changes while a check is running
+def _during_estimate(monkeypatch, action):
+    """Run ``action`` once the check has read FTP and is estimating."""
+    real = ftp_check.estimate_ftp_from_rides
+
+    def estimate(rides, current, now):
+        result = real(rides, current, now)
+        assert result.direction == "up"    # there is a suggestion to get wrong
+        action()
+        return result
+    monkeypatch.setattr(ftp_check, "estimate_ftp_from_rides", estimate)
+
+
+def _rows(uid):
+    conn = db.connect()
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM ftp_checks WHERE user_id=? ORDER BY id", (uid,))]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_manual_ftp_during_the_estimate_discards_the_check(
+        client, monkeypatch, earlier):
+    now = utc_now()
+    _seed_strong_rides(client.uid, now)
+    if earlier:
+        _check(client.uid, "up", 247.0, checked=now - dt.timedelta(days=8))
+    seen = []
+
+    def change_ftp():
+        r = client.post("/profile/ftp", data={"ftp": "255"}, follow_redirects=False)
+        assert r.status_code == 303
+        seen.append(_rows(client.uid))
+    _during_estimate(monkeypatch, change_ftp)
+
+    assert ftp_check.run_weekly_check(client.uid, now) is None
+    rows = _rows(client.uid)
+    assert rows == seen[0]                 # nothing written after the reset
+    assert len(rows) == (2 if earlier else 1)
+    assert rows[-1]["kind"] == "reset" and rows[-1]["current_ftp"] == 255.0
+    assert db.pending_ftp_suggestion(client.uid) is None
+    assert float(importer.current_ftp(client.uid)) == 255.0
+
+
+def test_ramp_test_accepted_during_the_estimate_discards_the_check(
+        client, monkeypatch):
+    from test_ramp_test import _record_ramp_test
+    now = utc_now()
+    _seed_strong_rides(client.uid, now)
+    aid, _ = _record_ramp_test(client.uid)
+    seen = []
+
+    def accept():
+        r = client.post("/api/ftp/ramp-test/accept", json={"activity_id": aid})
+        assert r.status_code == 200, r.text
+        seen.append((r.json()["ftp"], _rows(client.uid)))
+    _during_estimate(monkeypatch, accept)
+
+    assert ftp_check.run_weekly_check(client.uid, now) is None
+    measured, after_accept = seen[0]
+    rows = _rows(client.uid)
+    assert rows == after_accept
+    assert rows[-1]["kind"] == "reset" and rows[-1]["source"] == "ramp_test"
+    assert rows[-1]["current_ftp"] == measured
+    assert db.pending_ftp_suggestion(client.uid) is None
+
+
+def test_check_landing_between_an_ftp_save_and_its_reset_is_retired(
+        client, monkeypatch):
+    """The routes save the FTP first and the reset row after, in a second
+    transaction. A check recorded in between sees no reset yet, so it is
+    written, and the reset that follows must retire it."""
+    now = utc_now()
+    _seed_strong_rides(client.uid, now)
+    real = db.record_ftp_clock_reset
+    landed = []
+
+    def reset(*args, **kwargs):
+        landed.append(ftp_check.run_weekly_check(client.uid, now))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(db, "record_ftp_clock_reset", reset)
+    client.post("/profile/ftp", data={"ftp": "255"})
+
+    assert landed[0]["suggestion_id"] is not None
+    check, reset_row = _rows(client.uid)
+    assert check["kind"] == "check" and check["dismissed"] == 1
+    assert reset_row["kind"] == "reset"
+    assert db.pending_ftp_suggestion(client.uid) is None
+
+
+def _sweep(uid, now, results, key):
+    try:
+        results[key] = ftp_check.run_weekly_check(uid, now)
+    except BaseException as exc:   # reported by the asserting thread
+        results[key] = exc
+
+
+def test_two_sweeps_estimating_at_once_record_one_check(user_id, monkeypatch):
+    db.set_user_ftp_override(user_id, CURRENT)
+    now = utc_now()
+    _seed_strong_rides(user_id, now)
+    barrier = threading.Barrier(2, timeout=30)
+    _during_estimate(monkeypatch, barrier.wait)   # both are past the due check
+
+    results = {}
+    threads = [threading.Thread(target=_sweep, args=(user_id, now, results, i))
+               for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    recorded = [r for r in results.values() if r is not None]
+    assert len(results) == 2 and len(recorded) == 1, results
+    rows = _rows(user_id)
+    assert [r["id"] for r in rows] == [recorded[0]["id"]]
+    assert db.pending_ftp_suggestion(user_id)["id"] == recorded[0]["suggestion_id"]
+
+
+def test_check_recorded_between_due_and_estimate_blocks_the_second(
+        user_id, monkeypatch):
+    """One sweep passes the due check, then a second runs start to finish
+    before the first reads anything else."""
+    db.set_user_ftp_override(user_id, CURRENT)
+    now = utc_now()
+    _seed_strong_rides(user_id, now)
+    is_due, resume = threading.Event(), threading.Event()
+    real_due = ftp_check.weekly_check_due
+    results = {}
+
+    def due(uid, when=None):
+        answer = real_due(uid, when)
+        if threading.current_thread() is slow:
+            is_due.set()
+            assert resume.wait(30)
+        return answer
+    monkeypatch.setattr(ftp_check, "weekly_check_due", due)
+
+    slow = threading.Thread(target=_sweep, args=(user_id, now, results, "slow"))
+    slow.start()
+    try:
+        assert is_due.wait(30)
+        fast = ftp_check.run_weekly_check(user_id, now)
+    finally:
+        resume.set()
+        slow.join(60)
+    assert fast is not None
+    assert results == {"slow": None}
+    assert [r["id"] for r in _rows(user_id)] == [fast["id"]]
+    assert db.pending_ftp_suggestion(user_id)["id"] == fast["suggestion_id"]
+
+
+def test_record_ftp_check_requires_the_expected_latest_id(user_id):
+    """None says "no rows expected"; leaving it out is an error, not a skip."""
+    fields = dict(current_ftp=240.0, estimate_ftp=240.0, proposed_ftp=240.0,
+                  direction="unchanged", confidence=0.5, low_confidence=False,
+                  reasons=[], signals=[])
+    with pytest.raises(TypeError):
+        db.record_ftp_check(user_id, **fields)
+    first = db.record_ftp_check(user_id, expected_latest_id=None, **fields)
+    assert first is not None
+    assert db.record_ftp_check(user_id, expected_latest_id=None, **fields) is None
+    # Another rider's rows are not this rider's.
+    other = db.create_user("other", "hash")
+    assert db.latest_ftp_check_id(other) is None
+    assert db.record_ftp_check(
+        user_id, expected_latest_id=first["id"], **fields) is not None
 
 
 # ------------------------------------------------------------- migration
@@ -662,7 +951,8 @@ def test_nan_and_nonsense_ftp_are_rejected(bad, user_id):
         db.record_ftp_clock_reset(user_id, bad, "manual")
     with pytest.raises(ValueError):
         db.record_ftp_check(
-            user_id, current_ftp=bad, estimate_ftp=None, proposed_ftp=240.0,
+            user_id, expected_latest_id=db.latest_ftp_check_id(user_id),
+            current_ftp=bad, estimate_ftp=None, proposed_ftp=240.0,
             direction="unchanged", confidence=0, low_confidence=True,
             reasons=[], signals=[],
         )
@@ -867,7 +1157,8 @@ def test_first_cut_v40_database_gains_rpe_feedback_and_checks_work(tmp_path):
     finally:
         conn.close()
     row = db.record_ftp_check(
-        uid, current_ftp=250.0, estimate_ftp=255.0, proposed_ftp=255.0,
+        uid, expected_latest_id=db.latest_ftp_check_id(uid, path=path),
+        current_ftp=250.0, estimate_ftp=255.0, proposed_ftp=255.0,
         direction="up", confidence=0.6, low_confidence=False, reasons=["r"],
         signals=[], rides=3, rpe_feedback={"proposed_ftp": None}, path=path,
     )

@@ -4337,13 +4337,14 @@ def _ftp_check_row(row: sqlite3.Row) -> dict:
 
 
 def record_ftp_check(
-    user_id: int, *, current_ftp: float, estimate_ftp: Optional[float],
-    proposed_ftp: float, direction: str, confidence: float,
-    low_confidence: bool, reasons: List[str], signals: List[dict],
+    user_id: int, *, expected_latest_id: Optional[int],
+    current_ftp: float, estimate_ftp: Optional[float], proposed_ftp: float,
+    direction: str, confidence: float, low_confidence: bool,
+    reasons: List[str], signals: List[dict],
     rides: int = 0, checked: Optional[_dt.datetime] = None,
     rpe_feedback: Optional[dict] = None,
     path: Optional[str] = None,
-) -> dict:
+) -> Optional[dict]:
     """Record one weekly FTP check and, for an up/down result, its suggestion.
 
     The suggestion goes through the ordinary ``ftp_suggestions`` lifecycle
@@ -4352,6 +4353,12 @@ def record_ftp_check(
     check supersedes whatever was pending, unchanged included - the newest
     check is the current answer, and an older proposal is stale the moment it
     disagrees. Older check notices are retired so only the newest one shows.
+
+    ``expected_latest_id`` is ``latest_ftp_check_id`` as read before the
+    estimate began (None: the rider had no rows). A different latest row now
+    means FTP changed, or another check landed, while this one was being
+    computed: nothing is written and None is returned. It has no default so
+    that no caller can skip the comparison by accident.
     """
     if direction not in ("up", "down", "unchanged"):
         raise ValueError(f"bad FTP check direction {direction!r}")
@@ -4362,6 +4369,9 @@ def record_ftp_check(
     conn = connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if _latest_ftp_check_id(conn, user_id) != expected_latest_id:
+            conn.rollback()
+            return None
         conn.execute(
             "UPDATE ftp_checks SET dismissed=1 WHERE user_id=? AND dismissed=0",
             (user_id,),
@@ -4454,6 +4464,24 @@ def record_ftp_clock_reset(
         row_id = _record_ftp_change(conn, user_id, ftp, source, stamp)
         conn.commit()
         return row_id
+    finally:
+        conn.close()
+
+
+def _latest_ftp_check_id(conn: sqlite3.Connection, user_id: int) -> Optional[int]:
+    return conn.execute(
+        "SELECT MAX(id) FROM ftp_checks WHERE user_id=?", (user_id,)
+    ).fetchone()[0]
+
+
+def latest_ftp_check_id(user_id: int, path: Optional[str] = None) -> Optional[int]:
+    """Id of the newest ftp_checks row of either kind, or None without one.
+
+    What ``record_ftp_check`` compares against; ids are never reused.
+    """
+    conn = connect(path)
+    try:
+        return _latest_ftp_check_id(conn, user_id)
     finally:
         conn.close()
 

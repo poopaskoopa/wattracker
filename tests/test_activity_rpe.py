@@ -874,7 +874,8 @@ def test_feedback_batch_and_its_undo_restart_the_weekly_clock(client, monkeypatc
     monkeypatch.setattr(importer, "utc_now", lambda: now)
     db.add_ftp_entry(uid, "2026-06-15", 200, "estimated")
     stale = db.record_ftp_check(
-        uid, current_ftp=200.0, estimate_ftp=206.0, proposed_ftp=206.0,
+        uid, expected_latest_id=db.latest_ftp_check_id(uid),
+        current_ftp=200.0, estimate_ftp=206.0, proposed_ftp=206.0,
         direction="up", confidence=0.7, low_confidence=False, reasons=[],
         signals=[], rides=3,
     )

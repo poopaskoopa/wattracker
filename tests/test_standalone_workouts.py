@@ -940,7 +940,8 @@ def _manual_evidence(user_id, manual=240, rpe=6, effective=230, minutes=60):
 def _weekly_suggestion(user_id, current=240.0, proposed=247.0):
     """File a pending weekly suggestion the way the weekly check does."""
     row = db.record_ftp_check(
-        user_id, current_ftp=current, estimate_ftp=proposed + 3,
+        user_id, expected_latest_id=db.latest_ftp_check_id(user_id),
+        current_ftp=current, estimate_ftp=proposed + 3,
         proposed_ftp=proposed, direction="up" if proposed > current else "down",
         confidence=0.8, low_confidence=False,
         reasons=["Power: best efforts fit higher."], signals=[], rides=4,

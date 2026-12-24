@@ -137,8 +137,16 @@ def run_weekly_check(
     skipped: the only number available is the placeholder, and a check against
     it would describe nothing. Setup and the ride page make sure that rider
     enters one or takes a ramp test first.
+
+    None also when FTP changed, or another sweep recorded a check, while this
+    one was estimating: the result describes an FTP the rider may no longer be
+    on, and the row that landed has already restarted the clock.
     """
     now = now or utc_now()
+    # Read before the due check and before the current FTP: anything recorded
+    # from here on makes record_ftp_check refuse. Taken after the due check,
+    # two sweeps could both find it due and both record.
+    latest_id = db.latest_ftp_check_id(user_id)
     if not force and not weekly_check_due(user_id, now):
         return None
     if not importer.has_ftp_basis(user_id):
@@ -155,6 +163,7 @@ def run_weekly_check(
         baseline = {"proposed_ftp": None, "reason": "error"}
     row = db.record_ftp_check(
         user_id,
+        expected_latest_id=latest_id,
         current_ftp=result.current_ftp,
         estimate_ftp=result.estimate,
         proposed_ftp=result.proposed_ftp,
@@ -167,6 +176,12 @@ def run_weekly_check(
         checked=now,
         rpe_feedback=baseline,
     )
+    if row is None:
+        _log.info(
+            "weekly FTP check for user %s discarded: FTP changed or another "
+            "check was recorded while it ran", user_id,
+        )
+        return None
     _log.info(
         "weekly FTP check for user %s: %s %.0f -> %.0f W (confidence %.2f)",
         user_id, result.direction, result.current_ftp, result.proposed_ftp,

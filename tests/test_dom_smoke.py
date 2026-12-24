@@ -533,7 +533,8 @@ def test_dashboard_shows_weekly_ftp_check_banner_badge_and_chart_markers(
         (now, "unchanged", 200.0),
     ):
         db.record_ftp_check(
-            live_server.uid, current_ftp=200.0, estimate_ftp=proposed,
+            live_server.uid, expected_latest_id=db.latest_ftp_check_id(live_server.uid),
+            current_ftp=200.0, estimate_ftp=proposed,
             proposed_ftp=proposed, direction=direction, confidence=0.5,
             low_confidence=False, reasons=["Effort ratings: as predicted."],
             signals=[], rides=4, checked=checked,
