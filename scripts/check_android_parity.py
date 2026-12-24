@@ -16,6 +16,7 @@ attacker-controlled, so it is never echoed: only component names and digits
 taken from it are printed.
 """
 
+import bisect
 import http.client
 import os
 import re
@@ -88,10 +89,17 @@ _NA = re.compile(r"n/a(?!\w)", re.IGNORECASE)
 _NOT_APPLICABLE = re.compile(r"n/a(?:[,:;.]?[ \t]+|[—–])(.+)", re.IGNORECASE)
 _PLACEHOLDER = re.compile(r"<[^<>]*>|\b(?:todo|tbd)\b", re.IGNORECASE)
 _WORD = re.compile(r"[^\W_]{2,}|#[0-9]+")
-# Text a reader does not see as a statement: HTML comments (the PR template
-# explains the format inside one, examples and all) and fenced code blocks.
-# An unclosed comment or fence runs to the end of the body, as it renders.
-_HIDDEN = re.compile(r"<!--.*?(?:-->|\Z)|^[ \t]*```.*?(?:^[ \t]*```|\Z)", re.DOTALL | re.MULTILINE)
+
+# What visible_text() needs of Markdown's block structure, each matched at a
+# column of one line. A backtick fence has no backtick after the opening run:
+# "```x```" is inline code.
+_FENCE = re.compile(r"(`{3,})[^`]*$|(~{3,})")
+_PRE = re.compile(r"<pre(?=[ >]|$)", re.IGNORECASE)
+_LIST_MARKER = re.compile(r"([-+*]|[0-9]{1,9}[.)])( +|$)")
+_RULE = re.compile(r"([-*_])(?: *\1){2,} *$")
+_HEADING = re.compile(r"#{1,6}(?: |$)")
+# An escaped character or a code span, both stepped over, or a comment's start.
+_INLINE = re.compile(r"\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--")
 
 # The body decides how many lookups happen, so it does not get to ask for many.
 MAX_LOOKUPS = 20
@@ -121,7 +129,9 @@ Each value is one of:
                   not valid for a component whose product files this one changes
 
 The last line for each component counts, even when it is blank, so put the block
-at the end and nothing that looks like `iOS: ...` after it.
+at the end and nothing that looks like `iOS: ...` after it. A line inside a
+comment, a code block or a quote does not count; check that the ones above the
+block are closed.
 
 File the follow-up issue first, then reference it. An Android note goes on the
 specific Android screen issue, not the epic. See docs/mobile-parity.md. Edit
@@ -152,6 +162,147 @@ def product_files(paths):
     ]
 
 
+def _without_comments(line, inside):
+    """`line` minus HTML comments, and whether one is still open at its end."""
+    kept, pos = [], 0
+    while True:
+        if inside:
+            end = line.find("-->", pos)
+            if end < 0:
+                return "".join(kept), True
+            pos = end + 3
+        found = _INLINE.search(line, pos)
+        while found and found.group() != "<!--":
+            found = _INLINE.search(line, found.end())
+        if not found:
+            return "".join(kept) + line[pos:], False
+        kept.append(line[pos:found.start()])
+        pos, inside = found.start() + 2, True  # +2: "<!-->" is a whole comment
+
+
+def _name_only(line):
+    """An impact line without its value, which counts as a blank one."""
+    return line[:line.find(":") + 1]
+
+
+def visible_text(body):
+    """The body with every line blanked that is not its author's own statement.
+
+    Those are HTML comments (the PR template explains the format inside one,
+    examples and all), code blocks (fenced, indented or <pre>) and quotes. A
+    line is blanked, never removed, so the text on either side cannot join up.
+
+    Hiding too much is as bad as too little: were an empty block swallowed, a
+    summary bullet above it would answer. So this starts and ends each construct
+    where GitHub does. In particular a fence indented four columns past its list
+    item is not a fence, and one inside a list item ends with the item. What is
+    never closed runs to the end of the body.
+
+    Some lines are neither clearly hidden nor clearly statements: those inside a
+    comment that starts mid-line (GitHub shows it as text if its paragraph ends
+    first), those carrying on a quoted paragraph without a `>`, and those that
+    carry on a paragraph but are indented like code. There an impact line keeps
+    its name and loses its value: it does not answer, and no earlier line does.
+    """
+    lines = [line.expandtabs(4) for line in re.sub(r"\r\n?", "\n", body or "").split("\n")]
+    last_close = max((i for i, line in enumerate(lines) if "-->" in line), default=-1)
+    shown = []
+    items = []         # content column of each open list item, outermost first
+    empty_item = False  # whether the line above was a bare list marker
+    paragraph = False  # whether the line above was paragraph text...
+    quoted = False     # ...in a quote
+    fence = None       # (character, length) of the open fence; ("pre", 0) for <pre>
+    comment = None     # "block"; or, begun mid-line, "inline" (its paragraph also
+                       # ends it) or "stray" (only `-->` does)
+    for number, line in enumerate(lines):
+        shown.append("")
+        col = len(line) - len(line.lstrip(" "))
+        blank = col == len(line)
+        depth = len(items) if blank else bisect.bisect_right(items, col)
+        base = items[depth - 1] if depth else 0
+        code = col - base >= 4
+
+        if fence and depth == len(items):
+            char, length = fence
+            run = line.strip(" ")
+            if char == "pre":
+                closed = "</pre>" in line.lower()
+            else:
+                closed = not code and len(run) >= length and not run.strip(char)
+            fence = None if closed else fence
+            continue
+        fence = None  # or the list item it was in has ended
+
+        marker = None if code else _LIST_MARKER.match(line, col)
+        if (marker and paragraph and not quoted and depth == len(items)
+                and (marker.end() == len(line) or marker.group(1)[:-1] not in ("", "1"))):
+            marker = None  # an empty item, or one numbered 2, cannot interrupt a paragraph
+        starts_block = not code and bool(
+            marker or line.startswith((">", "<!--"), col) or _FENCE.match(line, col)
+            or _PRE.match(line, col) or _HEADING.match(line, col) or _RULE.match(line, col))
+
+        if comment == "inline" and (blank or starts_block):
+            comment = None
+        if comment:
+            rest, still_open = _without_comments(line, True)
+            if not still_open:
+                shown[-1], comment = rest, None
+            elif comment != "block":
+                shown[-1] = _name_only(line)
+            continue
+        if blank:
+            if empty_item:
+                items.pop()  # nothing after the blank line belongs to it
+            paragraph = empty_item = False
+            continue
+        empty_item = False
+        if starts_block or not paragraph:
+            paragraph = quoted = False
+            del items[depth:]  # else the line carries on a paragraph, however indented
+        if code:
+            shown[-1] = _name_only(line) if paragraph else ""
+            continue
+
+        # Step over list markers to the content, which may itself start a block.
+        rule = _RULE.match(line, col)
+        while marker and not rule:
+            char, col = line[col], marker.end()
+            wide = len(marker.group(2)) > 4 or col == len(line)
+            items.append(marker.end(1) + 1 if wide else col)
+            code = col - items[-1] >= 4
+            marker = None if code else _LIST_MARKER.match(line, col)
+            # A failed _RULE need not be retried on the same character.
+            rule = marker and line[col] != char and _RULE.match(line, col)
+        empty_item = col == len(line)
+        if code or rule or empty_item:
+            continue
+
+        opening = _FENCE.match(line, col)
+        if opening:
+            run = opening.group(1) or opening.group(2)
+            fence = (run[0], len(run))
+            continue
+        if _PRE.match(line, col):
+            fence = None if "</pre>" in line.lower() else ("pre", 0)
+            continue
+        quote = line.startswith(">", col)
+        if quote:
+            quoted = True
+            col = len(line) - len(line[col:].lstrip("> "))
+        block = line.startswith("<!--", col)
+        rest, still_open = _without_comments(line, False)
+        if still_open:
+            if block and not quote:
+                comment = "block"
+            else:
+                comment = "stray" if block or number >= last_close else "inline"
+        if not quote:
+            shown[-1] = _name_only(rest) if quoted else rest
+        paragraph = not (block or col == len(line) or _FENCE.match(line, col)
+                         or _HEADING.match(line, col))
+    return "\n".join(shown)
+
+
 def impact_lines(body):
     """The value on the last visible line for each component; "" when absent.
 
@@ -160,8 +311,7 @@ def impact_lines(body):
     """
     values = dict.fromkeys(COMPONENTS, "")
     names = {name.lower(): name for name in COMPONENTS}
-    visible = _HIDDEN.sub("", (body or "").replace("\r\n", "\n"))
-    for match in _LINE.finditer(visible):
+    for match in _LINE.finditer(visible_text(body)):
         # Backticks are formatting: "`n/a` - reason" reads as "n/a - reason".
         values[names[match.group(1).lower()]] = match.group(2).replace("`", "").strip()
     return values
@@ -287,8 +437,13 @@ def github_lookup(env, opener=None, sleep=time.sleep):
             if attempt:
                 sleep(2 ** attempt)
             try:
-                with opener.open(request, timeout=10):
-                    return True
+                with opener.open(request, timeout=10) as response:
+                    if response.status == 200:
+                        return True
+                    # A 202 or 204 says nothing about the issue, and asking
+                    # again would not change what the API means by it.
+                    reason = f"the GitHub API answered HTTP {response.status}"
+                    break
             except urllib.error.HTTPError as exc:
                 exc.close()
                 if exc.code in (301, 302, 307, 308, 404, 410):

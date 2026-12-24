@@ -13,6 +13,7 @@ import io
 import re
 import subprocess
 import threading
+import time
 import urllib.error
 from pathlib import Path
 
@@ -205,6 +206,168 @@ def test_summary_bullets_do_not_answer_for_an_unedited_template():
     assert len(found) == 4 and all("is blank" in p for p in found)
 
 
+EMPTY = "Desktop:\nCloud:\niOS:\nAndroid:\n"
+SUMMARY = "- Desktop: this PR\n- Cloud: like #502\n- iOS: like #502\n- Android: like #198\n"
+
+
+def answered(body):
+    return [name for name, value in parity.impact_lines(body).items() if value]
+
+
+# `{}` is a complete block shown as an example, or hidden, below an empty one.
+@pytest.mark.parametrize("example", [
+    "~~~\n{}~~~",
+    "~~~text\n{}~~~",
+    "~~~ a`b ~~~\n{}~~~",
+    "   ~~~\n{}   ~~~",
+    "~~~~~\n{}~~~~~~~  ",
+    "~~~\r\n{}~~~\r\n",
+    # Only a run of the same character, as long, alone on its line, closes one.
+    "````\n```\n{}```\n````",
+    "~~~~\n~~~\n{}~~~~",
+    "```\n~~~\n{}```",
+    "~~~\n```\n{}~~~",
+    "```\n``` text\n{}```",
+    "~~~\n~~~ text\n{}~~~",
+    "~~~\n    ~~~\n{}~~~",
+    # Never closed.
+    "~~~\n{}",
+    "```\n{}",
+    "~~~\n{}```\n",
+    "~~~~\n{}~~~\n",
+    # Comments and fences, whichever opens first.
+    "~~~\n<!--\n~~~\n~~~\n-->\n{}~~~",
+    "```\n-->\n<!-- x -->\n{}```",
+    "<!--\n~~~\n-->\n~~~\n{}~~~",
+    "<!-- a --> <!-- b\n{}-->",
+    "text <!-- a\n{}-->",
+    "text <!-- a\n~~~\n-->\n{}~~~",  # the fence ends the paragraph, so `<!--` is text
+    "text <!-- never closed\n{}",
+    "text <!-- never closed\n\n{}",
+    "`` ` `` <!--\n{}-->",
+    # In a list item, a quote, or shown as code by other means.
+    "- ~~~\n  code\n~~~\n{}~~~",
+    "-\n\n  ~~~\n{}~~~",
+    "text\n2. x\n   ~~~\n{}~~~",
+    "> Example:\n{}",
+    "<pre>\n{}</pre>",
+    "<PRE lang=text>\n\n{}</PRE>",
+])
+def test_an_example_does_not_answer_for_an_empty_block(example):
+    body = EMPTY + "\n" + example.replace("{}", block())
+    assert answered(body) == []
+    assert len(problems(body)) == 4
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t", "  \t", "      "])
+@pytest.mark.parametrize("lead", ["", "Example:\n\n", "- x\n\ntext\n\n"])
+def test_an_indented_example_does_not_answer_for_an_empty_block(lead, indent):
+    example = "".join(indent + line for line in block().splitlines(True))
+    assert answered(EMPTY + "\n" + lead + example) == []
+    # With no blank line between, Markdown makes it text; it still reads as code.
+    assert answered(EMPTY + example) == []
+
+
+def test_an_example_inside_a_list_item_does_not_answer():
+    for opening in ("- ~~~", "-   ~~~", "1. ~~~", "2) - ~~~", "- x\n\n  ~~~", "- x\n  - ~~~"):
+        column = len(opening.rsplit("\n", 1)[-1]) - 3
+        example = "".join(" " * column + line for line in block().splitlines(True))
+        assert answered(f"{EMPTY}\n{opening}\n{example}") == [], opening
+
+
+# Hiding too much is a bypass too: with the empty block swallowed, the summary
+# would answer for it. A filled block in the same place must still count.
+@pytest.mark.parametrize("before", [
+    "~~~\ncode\n~~~\n",
+    "```\ncode\n```\n",
+    "~~~\ncode\n~~~~~ \t\n",
+    "````\n```\n````\n",
+    "```\n~~~\n```\n",
+    "~~~\n~~~\n~~~\n~~~\n",
+    "```inline```\n",
+    "``` a`b\n",
+    "~~ two ~~\n",
+    "    ~~~\n",
+    "\t```\n",
+    "- x\n\n      ~~~\n",
+    "~~~\n<!--\n~~~\n",
+    "<!--\n~~~\n-->\n",
+    "<!-- ~~~ -->\n",
+    "<!-->\n",
+    "text <!-- a --> text <!-- b\nc -->\n",
+    "Strip `<!--` and ``` `<!-- ``` first\n",
+    "Strip \\<!-- first\n",
+    "Strip <!-- first\n\n<!-- a -->\n",
+    # A list item takes its unclosed fence with it.
+    "- ~~~\n  code\n",
+    "1. x\n\n   ```\n   code\n",
+    "- x\ntext\n  ~~~\n",
+    "> ~~~\n",
+    "> ~~~\n> code\n\n",
+    "> quoted\n\n",
+    "<pre>code</pre>\n",
+    "<pre>\n\ncode\n</pre>\n",
+])
+def test_the_block_below_code_or_a_comment_still_decides(before):
+    assert answered(SUMMARY + "\n" + before + EMPTY) == []
+    assert problems(SUMMARY + "\n" + before + block()) == []
+
+
+@pytest.mark.parametrize("before", [
+    "Strip <!-- first\n",
+    "Strip <!-- first\n\n",
+    "> quoted\n",
+    "> ~~~\n> code\n",
+])
+def test_a_summary_does_not_answer_for_a_block_in_a_doubtful_place(before):
+    assert answered(SUMMARY + "\n" + before + EMPTY) == []
+
+
+@pytest.mark.parametrize("hidden", [
+    "~~~\ncode\n~~~\n", "```\ncode\n```\n", "<!--\n-->", "<!-- a\nb\n-->", "<pre>\n</pre>\n",
+])
+def test_text_around_a_hidden_region_does_not_join_up(hidden):
+    assert answered(f"iOS:\n{hidden} #502\n") == []
+    assert answered(f"iOS\n{hidden}: #502\n") == []
+    assert answered(f"text\n{hidden}\niOS: #502\n") == ["iOS"]
+    # One line out for each line in, whatever is hidden.
+    body = f"a\n{hidden}\nb"
+    assert parity.visible_text(body).count("\n") == body.count("\n")
+
+
+def test_a_lone_carriage_return_ends_a_line():
+    # Otherwise the example is the rest of the empty line's value.
+    assert answered(f"{EMPTY}\n~~~\n{block()}~~~\n".replace("\n", "\r")) == []
+    assert problems(block().replace("\n", "\r")) == []
+
+
+def test_a_comment_across_lines_does_not_join_them():
+    assert answered("iOS: <!-- a\nb --> #502\n") == []
+    assert parity.impact_lines("iOS: #502 <!-- a\nb -->\nAndroid: #198\n") == {
+        "Desktop": "", "Cloud": "", "iOS": "#502", "Android": "#198"}
+
+
+def test_block_in_a_nested_list_counts():
+    nested = "- Impact\n" + "".join(f"    - {line}" for line in block().splitlines(True))
+    assert problems(nested) == []
+
+
+HOSTILE = 262_144  # four times GitHub's cap on a description
+
+
+@pytest.mark.parametrize("body", [
+    "`" * HOSTILE + " `",
+    "- " * (HOSTILE // 2) + "x",
+    "- " * (HOSTILE // 4) + "x\n" + "x\n" * (HOSTILE // 4),
+    "t <!--\n\n" * (HOSTILE // 4) + "-->",
+], ids=["backticks", "list markers", "nested list", "open comments"])
+def test_scanning_a_hostile_body_takes_linear_time(body):
+    # Well under a second; anything quadratic takes minutes.
+    started = time.perf_counter()
+    assert answered(body) == []
+    assert time.perf_counter() - started < 10
+
+
 @pytest.mark.parametrize("path, component", [
     ("wattracker/server.py", DESKTOP),
     ("wattracker/cloud/api.py", CLOUD),
@@ -315,6 +478,12 @@ def test_unverifiable_reference_is_not_reported_as_missing():
     assert found == ["Android: could not verify #198: the GitHub API answered HTTP 503"]
 
 
+class FakeResponse(io.BytesIO):
+    def __init__(self, status):
+        super().__init__(b"{}")
+        self.status = status
+
+
 class FakeOpener:
     def __init__(self, *answers):
         self.answers, self.requests = list(answers), []
@@ -325,9 +494,10 @@ class FakeOpener:
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
-        if answer != 200:
+        # urllib returns every 2xx and raises the rest.
+        if not 200 <= answer < 300:
             raise urllib.error.HTTPError(request.full_url, answer, "", {}, io.BytesIO())
-        return io.BytesIO(b"{}")
+        return FakeResponse(answer)
 
 
 def lookup(*answers, env=None):
@@ -360,7 +530,7 @@ def test_default_opener_does_not_follow_redirects():
         def do_GET(self):
             asked.append(self.path)
             moved = self.path.endswith("/7")
-            self.send_response(301 if moved else 200)
+            self.send_response(301 if moved else 202 if self.path.endswith("/9") else 200)
             if moved:
                 self.send_header("Location", "/repositories/2/issues/1")
             self.send_header("Content-Length", "0")
@@ -379,10 +549,12 @@ def test_default_opener_does_not_follow_redirects():
             })
             assert exists("8") is True
             assert exists("7") is False
+            with pytest.raises(parity.LookupFailed, match="HTTP 202"):
+                exists("9")
         finally:
             server.shutdown()
             thread.join()
-    assert asked == ["/repos/o/r/issues/8", "/repos/o/r/issues/7"]
+    assert asked == [f"/repos/o/r/issues/{n}" for n in (8, 7, 9)]
 
 
 @pytest.mark.parametrize("answers, asked", [
@@ -399,6 +571,16 @@ def test_lookup_api_errors_fail_closed_with_a_distinct_message(answers, asked):
         with pytest.raises(parity.LookupFailed, match="re-run the job"):
             exists("198")
     assert len(opener.requests) == asked
+
+
+@pytest.mark.parametrize("status", [201, 202, 204, 206])
+def test_only_a_200_means_the_issue_exists(status):
+    exists, opener = lookup(status, 200)
+    # Not retried, and latched like any other answer that is not about the issue.
+    for _ in range(2):
+        with pytest.raises(parity.LookupFailed, match=f"answered HTTP {status}"):
+            exists("198")
+    assert len(opener.requests) == 1
 
 
 def test_lookup_recovers_from_a_transient_error():
