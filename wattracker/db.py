@@ -1268,6 +1268,10 @@ def save_cloud_sync_state(
         raise ValueError("unknown cloud sync state field")
     conn = connect(path)
     try:
+        # Every column is written back below, so take the write lock before
+        # reading: otherwise a concurrent update to another field is undone.
+        # An error leaves by closing the connection, which rolls back.
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT 1 FROM users WHERE id = ?", (user_id,)
         ).fetchone()
