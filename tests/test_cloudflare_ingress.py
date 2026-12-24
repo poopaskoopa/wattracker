@@ -327,6 +327,10 @@ def test_the_emergency_deployment_validates_first_and_names_no_secret():
     # The name is deploy_cloud.py's default, so its printed status command still works.
     assert validate.startswith(f"az deployment group validate {common} --query ")
     assert create.startswith(f"az deployment group create --name wattracker-cloud {common} --query ")
+    # A failed deployment puts the old pins back, so the file is compared with Azure first.
+    images = next(c for c in commands if "containers[0].image" in c)
+    assert "${app}Image" in images and images.strip().endswith("&& echo match")
+    assert step.index(images) < step.index(validate) < step.index(create)
     for command in commands:
         assert "SECRET" not in command and "TOKEN" not in command
     for name in ("WATTRACKER_CLOUD_SERVER_SECRET", "WATTRACKER_OPERATOR_TOKEN", "readImage", "syncImage"):

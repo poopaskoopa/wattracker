@@ -100,7 +100,8 @@ and including `create` puts the old ones back, so running it again deploys the
 new image again. If `create` itself failed or was interrupted, Azure may hold
 part of the deployment, and the script prints how to check. Once `create` has
 succeeded, a failed version check leaves the new pins in place, says that the
-deployment succeeded, and exits nonzero.
+deployment succeeded, and exits nonzero. "A failed post-update step" in the next
+paragraph means a failure up to and including `create`.
 
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a

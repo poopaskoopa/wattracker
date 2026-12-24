@@ -253,6 +253,13 @@ must be able to reach the app, which Part F prevents
    az deployment group show --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --query properties.error --output json
    ```
 
+   If the script said `Azure deployment validation failed`, nothing was changed,
+   and the command above shows an older deployment. Use this one instead:
+
+   ```sh
+   az deployment group validate --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --output none
+   ```
+
    If it is about a domain or a TXT record, repeat step 3, wait ten minutes and
    deploy once more. If Azure still refuses, set the three domain parameters back
    to `''`, deploy, and stop here. That removes the names again, and phones and
@@ -638,8 +645,23 @@ the same minutes. If the 20 requests appear there, assume they count toward the
      git switch main && git pull --ff-only
      ```
 
-  2. Make the change in `infra/azure/main.local.bicepparam`. Leave the
-     `readImage` and `syncImage` lines alone, so the same images keep running.
+     This must print `current`. If not, `main` here has commits that GitHub does
+     not:
+
+     ```sh
+     git fetch origin && git diff --quiet origin/main && echo current
+     ```
+
+  2. Make the change in `infra/azure/main.local.bicepparam`. Then check that the
+     file names the images Azure runs now. After a failed deployment it can hold
+     older ones. This must print `match`, with no error above it:
+
+     ```sh
+     diff <(for app in read sync; do az containerapp show --name "wattracker-$app" --resource-group "$RESOURCE_GROUP" --query "properties.template.containers[0].image" --output tsv; done) <(for app in read sync; do sed -nE "s/^[[:space:]]*param[[:space:]]+${app}Image[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" infra/azure/main.local.bicepparam; done) && echo match
+     ```
+
+     If it does not, the lines starting with `<` are what Azure runs, read app
+     first. Put them in `readImage` and `syncImage`, and check again.
   3. The file reads `WATTRACKER_CLOUD_SERVER_SECRET` and
      `WATTRACKER_OPERATOR_TOKEN` from this terminal, as the script does. In a new
      window, repeat [Before you start](#before-you-start) until it prints
@@ -701,8 +723,8 @@ one.
 
 - `.github/workflows/cloudflare-ip-drift.yml` compares
   `infra/azure/cloudflare-ipv4.json` with Cloudflare's published list every day
-  and fails if they differ. Treat that as urgent: update the file, merge, and
-  deploy with `--always-deploy`.
+  and fails if they differ. Treat that as urgent: update the file, merge once
+  **check-ranges** is green, and deploy with `--always-deploy`.
 - A green check covers the file, not Azure. After deploying new ranges with the
   lock on, confirm that Azure has them. Both must print `match`.
 
@@ -714,9 +736,9 @@ one.
   diff <(az containerapp show --name wattracker-sync --resource-group "$RESOURCE_GROUP" --query "properties.configuration.ingress.ipSecurityRestrictions[].ipAddressRange" --output tsv | sort) <(grep -oE '[0-9.]+/[0-9]+' infra/azure/cloudflare-ipv4.json | sort) && echo match
   ```
 
-- GitHub turns the daily check off after 60 days without activity in the
-  repository. If that happens, turn it on again under **Actions > Cloudflare IP
-  drift**.
+- GitHub turns this workflow off, including the pull request check, after 60 days
+  without activity in the repository. If that happens, turn it on again under
+  **Actions > Cloudflare IP drift**.
 - To renew the certificate, repeat Part A with a new `--certificate-name`, change
   `customDomainCertificateName`, and deploy. Delete the old certificate after.
 - Do not change custom domains or IP rules with `az` or in the portal. The next
