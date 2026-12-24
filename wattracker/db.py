@@ -31,7 +31,7 @@ from .timeutil import (
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 
 def _restrict_db_files(path: str) -> None:
@@ -536,6 +536,13 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         # runner skips the "duplicate column" too.
         "ALTER TABLE ftp_checks ADD COLUMN rpe_feedback TEXT",
     ],
+    41: [
+        # Setup no longer offers "use the estimate from past rides" as an FTP
+        # of its own (#540 revision 5). A rider who chose it before keeps it,
+        # and is asked once to confirm it as their own FTP; this records when
+        # they answered, so the prompt never comes back. NULL for everyone.
+        "ALTER TABLE users ADD COLUMN ftp_confirm_answered TEXT",
+    ],
 }
 
 _DROP = """
@@ -575,7 +582,10 @@ CREATE TABLE IF NOT EXISTS users (
     created       TEXT NOT NULL,
     -- sha256 hex of the /calendar.ics feed token; never the token itself.
     calendar_token_hash TEXT,
-    onboarding_complete INTEGER NOT NULL DEFAULT 0
+    onboarding_complete INTEGER NOT NULL DEFAULT 0,
+    -- When the rider answered the one-time "confirm your estimated FTP"
+    -- prompt (confirmed or dismissed); NULL until then. See db v42.
+    ftp_confirm_answered TEXT
 );
 -- UNIQUE, but as an index so the many NULLs (users without a feed link) are
 -- allowed: SQLite only treats NULLs as distinct inside a unique index.
@@ -1208,6 +1218,33 @@ def complete_onboarding(user_id: int, path: Optional[str] = None) -> bool:
     try:
         cur = conn.execute(
             "UPDATE users SET onboarding_complete = 1 WHERE id = ?", (user_id,)
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def ftp_confirm_answered(user_id: int, path: Optional[str] = None) -> bool:
+    """Whether the rider has answered the one-time FTP confirmation prompt."""
+    conn = connect(path)
+    try:
+        row = conn.execute(
+            "SELECT ftp_confirm_answered FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return bool(row and row["ftp_confirm_answered"])
+    finally:
+        conn.close()
+
+
+def answer_ftp_confirm(user_id: int, path: Optional[str] = None) -> bool:
+    """Record that the rider answered the FTP confirmation prompt (once)."""
+    conn = connect(path)
+    try:
+        cur = conn.execute(
+            "UPDATE users SET ftp_confirm_answered = ? "
+            "WHERE id = ? AND ftp_confirm_answered IS NULL",
+            (utc_now().isoformat(), user_id),
         )
         conn.commit()
         return cur.rowcount > 0

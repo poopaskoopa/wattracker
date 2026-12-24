@@ -39,8 +39,10 @@ current FTP when overall confidence is low, and caps the weekly change at
 ``WEEKLY_CAP``. One floor sits under it: holding P watts for 20 minutes shows
 an FTP of at least ``FLOOR_FRACTION`` * P, so the result cannot go below that
 for the second-best 20-minute hold of the last ``RECENT_DAYS`` (the second
-best, so one ride cannot set it alone). Everything here is pure: no database,
-no clock.
+best, so one ride cannot set it alone), and never above the current FTP: the
+floor only blocks drops. A drop also needs both kinds of evidence to agree -
+effort ratings that felt harder and heart rate higher at matched power (see
+``drop_held_back``). Everything here is pure: no database, no clock.
 """
 from __future__ import annotations
 
@@ -63,6 +65,11 @@ WEEKLY_CAP = 0.03           # +/-3% per weekly check
 LOW_CONFIDENCE = 0.35       # combined confidence below this is flagged
 FULL_CONFIDENCE = 0.6       # combined confidence at which no shrinkage applies
 MIN_AGREEING_RIDES = 2      # rides that must point the same way to move FTP
+# A drop needs effort ratings AND heart rate pointing down. A rider with no
+# usable heart rate may drop on ratings alone, but only with this many rides
+# agreeing; heart rate set aside as anomalous is missing confirmation, not
+# a rider without heart rate, and blocks the drop.
+RPE_ONLY_DROP_RIDES = 3
 # The 20-minute floor: holding P for FLOOR_HOLD_S shows an FTP of at least
 # FLOOR_FRACTION * P (the standard 20-minute-test conversion). The floor uses
 # the second-best recent hold, so it takes MIN_AGREEING_RIDES rides.
@@ -166,6 +173,13 @@ class Signal:
     confidence: float
     reason: str
     rides: int = 0           # rides behind the estimate
+    # Rides that point the signal's way (RPE and heart rate). A drop on RPE
+    # alone needs ``RPE_ONLY_DROP_RIDES`` of them.
+    agreeing: int = 0
+    # Why an abstaining signal (estimate None) abstained: "no_data" (not
+    # enough to compare) or "anomalous" (rides set aside as heat, illness or a
+    # sensor fault). Empty when the signal did not abstain.
+    abstain: str = ""
 
     @property
     def weight(self) -> float:
@@ -429,7 +443,8 @@ def hr_efficiency_signal(
             or len(recent_rides) < MIN_AGREEING_RIDES):
         return Signal("hr_efficiency", None, 0.0,
                       "Heart rate: not enough steady rides with heart rate in "
-                      "both the last 2 weeks and the 5 weeks before to compare.")
+                      "both the last 2 weeks and the 5 weeks before to compare.",
+                      abstain="no_data")
     total = len(recent_rides)
     bp = np.array([b[0] for b in base])
     bh = np.array([b[1] for b in base])
@@ -478,7 +493,7 @@ def hr_efficiency_signal(
                       f"more than {limit} off what their power predicts - more "
                       f"than fitness changes in two weeks, so they read as a "
                       f"sensor fault or illness; heart rate is not used this "
-                      f"week.", rides=total)
+                      f"week.", rides=total, abstain="anomalous")
     if anomalous and (anomalous * 2 > len(kept) or clean < MIN_AGREEING_RIDES):
         off = (f" and {excluded} more {'were' if excluded != 1 else 'was'} more "
                f"than {limit} off" if excluded else "")
@@ -486,7 +501,7 @@ def hr_efficiency_signal(
                       f"Heart rate: {anomalous} of {total} recent rides had "
                       f"heart rate well above what their power predicts{off} "
                       f"(heat, illness or a strap fault?); heart rate is not "
-                      f"used this week.", rides=total)
+                      f"used this week.", rides=total, abstain="anomalous")
 
     weights = [recency_weight(r[0]) * len(r[1])
                * (HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0) for r in kept]
@@ -538,7 +553,7 @@ def hr_efficiency_signal(
         return Signal("hr_efficiency", float(current), 0.5 * conf,
                       f"Heart rate: {detail}, but only {agreeing} of the "
                       f"{clean} rides with normal heart rate point that way; "
-                      f"holding{notes}.", rides=total)
+                      f"holding{notes}.", rides=total, agreeing=agreeing)
 
     nudge = 0.0
     dec_note = ""
@@ -554,7 +569,8 @@ def hr_efficiency_signal(
     est = current * (1.0 + shift + nudge)
     pct = f" ({(shift + nudge) * 100:+.1f}%)" if abs(shift + nudge) >= 0.0005 else ""
     return Signal("hr_efficiency", est, conf,
-                  f"Heart rate: {detail}{pct}{dec_note}{notes}.", rides=total)
+                  f"Heart rate: {detail}{pct}{dec_note}{notes}.", rides=total,
+                  agreeing=agreeing)
 
 
 # ------------------------------------------------------ 3. RPE vs strain
@@ -626,7 +642,8 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
     if len(ratios) < 2:
         return Signal("rpe", None, 0.0,
                       "Effort ratings: fewer than 2 rated rides of 20+ minutes "
-                      "with real intensity in the last 7 weeks.")
+                      "with real intensity in the last 7 weeks.",
+                      abstain="no_data")
     r = np.array(ratios)
     w = np.array(weights)
     mean = float(np.average(r, weights=w))
@@ -638,7 +655,7 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
         return Signal("rpe", float(current), 0.5 * conf,
                       f"Effort ratings: only {agreeing} of {len(r)} rated rides "
                       f"point {'up' if mean > 1 else 'down'}; holding.",
-                      rides=len(r))
+                      rides=len(r), agreeing=agreeing)
     est = current * mean
     if abs(gap) < 0.3:
         feel = "about as hard as their intensity and duration predict"
@@ -648,7 +665,7 @@ def rpe_signal(rides: Sequence[Ride], current: float, now: _dt.datetime) -> Sign
         feel = f"{-gap:.1f} points harder than their intensity and duration predict"
     return Signal("rpe", est, conf,
                   f"Effort ratings: {len(r)} rated rides felt {feel} "
-                  f"(FTP about {est:.0f} W).", rides=len(r))
+                  f"(FTP about {est:.0f} W).", rides=len(r), agreeing=agreeing)
 
 
 # ------------------------------------------------ 4. cadence stability
@@ -754,26 +771,71 @@ def _usable_holds(holds: Iterable[float]) -> List[float]:
     return sorted(out, reverse=True)
 
 
-def threshold_floor(holds: Iterable[float]) -> Optional[float]:
+def threshold_floor(holds: Iterable[float], current: float) -> Optional[float]:
     """The lowest FTP the recent 20-minute holds allow, or None.
 
     ``FLOOR_FRACTION`` of the second-best hold: one ride cannot set the floor
     on its own. NaN, infinite and non-positive holds are ignored.
+
+    Capped at ``current``: the floor only ever blocks a drop, it never raises
+    FTP. Holds above FTP reach the estimate through the power-duration signal.
     """
     usable = _usable_holds(holds)
     if len(usable) < MIN_AGREEING_RIDES:
         return None
-    return FLOOR_FRACTION * usable[MIN_AGREEING_RIDES - 1]
+    return min(float(current), FLOOR_FRACTION * usable[MIN_AGREEING_RIDES - 1])
 
 
 # ------------------------------------------------------------- blend
+def _points_down(signal: Optional[Signal], current: float) -> bool:
+    return (signal is not None and signal.weight > 0
+            and signal.estimate < current)
+
+
+def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
+    """Why a drop is not allowed, or None when it is.
+
+    A drop needs both kinds of evidence: effort ratings that felt harder AND
+    heart rate higher at matched power. A rider with no usable heart rate may
+    drop on ratings alone with ``RPE_ONLY_DROP_RIDES`` agreeing rides. Heart
+    rate set aside as anomalous (heat, illness, a strap fault) is missing
+    confirmation and holds the drop back. Raises are not gated here.
+    """
+    by_name = {s.name: s for s in signals}
+    rpe, hr = by_name.get("rpe"), by_name.get("hr_efficiency")
+    rpe_down, hr_down = _points_down(rpe, current), _points_down(hr, current)
+    if rpe_down and hr_down:
+        return None
+    hr_abstain = (hr.abstain or "no_data") if hr is None or hr.estimate is None else ""
+    if rpe_down:
+        if hr_abstain == "no_data":
+            if rpe.agreeing >= RPE_ONLY_DROP_RIDES:
+                return None
+            return (f"Rides felt harder on {rpe.agreeing}, but with no heart "
+                    f"rate to confirm it a drop needs {RPE_ONLY_DROP_RIDES} "
+                    f"— no drop.")
+        if hr_abstain == "anomalous":
+            return ("Rides felt harder, but heart rate was set aside this week "
+                    "(heat, illness or a sensor fault?), so nothing confirms "
+                    "it — no drop.")
+        return "Rides felt harder, but heart rate is normal — no drop."
+    if hr_down:
+        if rpe is None or rpe.estimate is None:
+            return ("Heart rate is higher at matched power, but there are not "
+                    "enough effort ratings to confirm it — no drop.")
+        return ("Heart rate is higher at matched power, but rides did not feel "
+                "harder — no drop.")
+    return ("Neither effort ratings nor heart rate point down together "
+            "— no drop.")
+
+
 def blend(current: float, signals: Sequence[Signal], rides: int = 0,
           holds: Sequence[float] = ()) -> Estimate:
     """Blend the signals into one proposal.
 
     ``holds`` are the recent 20-minute holds, one per ride
     (``threshold_holds``); the result cannot go below ``threshold_floor`` of
-    them.
+    them, which is never above ``current``.
     """
     current = _require_ftp(current)
     usable = [s for s in signals if s.weight > 0]
@@ -785,7 +847,7 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
         blended, confidence = float(current), 0.0
     shrink = min(1.0, confidence / FULL_CONFIDENCE)
     raw = current + (blended - current) * shrink
-    floor = threshold_floor(holds)
+    floor = threshold_floor(holds, current)
     floored = floor is not None and raw < floor
     if floored:
         raw = floor
@@ -805,6 +867,10 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
         lo = max(lo, min(hi, math.ceil(floor - 1e-9)))
     proposed_w = min(hi, max(lo, int(round(proposed))))
     current_w = int(round(current))
+    held_back = (drop_held_back(signals, current)
+                 if proposed_w < current_w else None)
+    if held_back:
+        proposed_w, capped = current_w, False
     if proposed_w > current_w:
         direction = "up"
     elif proposed_w < current_w:
@@ -817,6 +883,8 @@ def blend(current: float, signals: Sequence[Signal], rides: int = 0,
     if floored:
         reasons.insert(0, f"Held {held:.0f} W for 20 min on {on} rides "
                           f"→ FTP at least {floor:.0f} W.")
+    if held_back:
+        reasons.insert(0, held_back)
     if capped:
         reasons.append(f"Change limited to {WEEKLY_CAP * 100:.0f}% per week "
                        f"(the evidence points to about {raw:.0f} W).")

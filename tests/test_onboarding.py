@@ -632,14 +632,17 @@ def test_ftp_choices_persist_and_bad_manual_input_is_rejected(client, monkeypatc
     assert manual.status_code == 200
     assert manual.json()["ftp"] == 275
     assert db.get_user_settings(uid)["ftp"] == 275
+    # The estimate is no longer a choice of its own (#540 revision 5).
     monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 241.25)
     estimated_uid = _register(client, "estimated")
     estimated = client.post("/setup/ftp", data={"choice": "estimated"})
-    assert estimated.json()["ftp"] == 241.2
-    assert db.latest_ftp(estimated_uid)["ftp_watts"] == pytest.approx(241.2)
+    assert estimated.status_code == 400
+    assert db.latest_ftp(estimated_uid) is None
 
 
-def test_estimated_choice_clears_a_previous_manual_override(client, monkeypatch):
+def test_estimated_choice_is_refused_and_keeps_a_previous_manual_override(
+    client, monkeypatch
+):
     uid = _register(client)
     client.post("/setup/complete", data={
         "weight_kg": "72", "ftp_choice": "manual", "manual_ftp": "275",
@@ -647,7 +650,6 @@ def test_estimated_choice_clears_a_previous_manual_override(client, monkeypatch)
     })
     assert db.get_user_settings(uid)["ftp"] == pytest.approx(275)
 
-    # Resume setup explicitly and choose the analyzed estimate.
     conn = db.connect()
     try:
         conn.execute("UPDATE users SET onboarding_complete = 0 WHERE id = ?", (uid,))
@@ -658,28 +660,24 @@ def test_estimated_choice_clears_a_previous_manual_override(client, monkeypatch)
     response = client.post("/setup/complete", data={
         "weight_kg": "72", "ftp_choice": "estimated", "zwiftpower": "no",
     })
-    assert response.status_code == 200
-    assert db.get_user_settings(uid)["ftp"] is None
-    latest = db.latest_ftp(uid)
-    assert latest["source"] == "estimated"
-    assert latest["ftp_watts"] == pytest.approx(241.2)
-    assert importer.current_ftp(uid) == pytest.approx(241.2)
+    assert response.status_code == 400
+    assert db.get_user_settings(uid)["ftp"] == pytest.approx(275)
+    assert importer.current_ftp(uid) == pytest.approx(275)
 
 
-def test_setup_ftp_estimated_replaces_same_day_manual_history(client, monkeypatch):
+def test_confirming_the_prefilled_estimate_stores_it_as_manual(client, monkeypatch):
+    """The pre-filled estimate, submitted as is, is the rider's own FTP."""
     uid = _register(client)
-    assert client.post(
-        "/setup/ftp", data={"choice": "manual", "manual_ftp": "275"}
-    ).status_code == 200
     monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 241.25)
+    assert 'value="241"' in client.get("/setup").text
 
-    response = client.post("/setup/ftp", data={"choice": "estimated"})
+    response = client.post("/setup/ftp", data={"choice": "manual", "manual_ftp": "241"})
 
     assert response.status_code == 200
-    latest = db.latest_ftp(uid)
-    assert latest["source"] == "estimated"
-    assert latest["ftp_watts"] == pytest.approx(241.2)
-    assert importer.current_ftp(uid) == pytest.approx(241.2)
+    assert response.json()["source"] == "manual"
+    assert db.get_user_settings(uid)["ftp"] == pytest.approx(241)
+    assert db.latest_ftp(uid)["source"] == "manual"
+    assert importer.rider_owns_ftp(uid)
 
 
 def test_completion_no_profile_sets_flag_and_saves_settings(client):
@@ -877,7 +875,7 @@ def test_dashboard_still_runs_setup_discovery_while_onboarding_is_incomplete(
     assert calls == {"candidates": 1, "estimate": 1}
     # The wizard still renders every value it derives from that work.
     assert "setup-wizard" in response.text
-    assert "(241.2 W)" in response.text
+    assert "Based on your past rides: 241 W. Edit or confirm." in response.text
 
 
 def _setup_post_requests(activities_dir):

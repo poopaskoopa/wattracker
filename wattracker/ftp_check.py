@@ -175,6 +175,11 @@ def run_weekly_check(
     return row
 
 
+# Sources that do not make the FTP the rider's own: clearing the override
+# ("reset") falls back to history, and "estimated" is the passive estimator.
+_NOT_THE_RIDERS = ("reset", "estimated")
+
+
 def note_rider_set_ftp(user_id: int, watts: float, source: str) -> None:
     """The rider overwrote FTP: record it and restart the weekly clock.
 
@@ -187,6 +192,38 @@ def note_rider_set_ftp(user_id: int, watts: float, source: str) -> None:
     except Exception:
         _log.warning("could not reset the FTP check clock for user %s",
                      user_id, exc_info=True)
+    if source not in _NOT_THE_RIDERS:
+        # The rider has now set an FTP of their own, so the one-time prompt
+        # to confirm an estimated one (``confirm_prompt``) is answered.
+        try:
+            db.answer_ftp_confirm(user_id)
+        except Exception:
+            _log.warning("could not retire the FTP confirm prompt for user %s",
+                         user_id, exc_info=True)
+
+
+def confirm_prompt(user_id: int) -> Optional[dict]:
+    """The one-time "confirm your FTP" prompt, or None.
+
+    Setup used to offer "use the estimate from past rides" as an FTP of its
+    own, which left the training FTP auto-estimated rather than the rider's.
+    Setup now pre-fills the estimate and stores what the rider confirms as
+    their own. A rider who chose the old option is left exactly as they are -
+    nothing about their FTP changes behind their back - and is asked once
+    whether to make it their own. Either answer (confirm, or keep it
+    automatic) retires the prompt for good.
+    """
+    if not db.onboarding_complete(user_id) or db.ftp_confirm_answered(user_id):
+        return None
+    if importer.rider_owns_ftp(user_id) or not importer.has_ftp_basis(user_id):
+        return None
+    latest = db.latest_ftp(user_id) or {}
+    if latest.get("source") != "estimated":
+        return None
+    watts = float(importer.current_ftp(user_id))
+    if not math.isfinite(watts) or watts <= 0:
+        return None
+    return {"ftp": int(round(watts))}
 
 
 def _local_date(stamp: Optional[str], timezone: object) -> Optional[_dt.date]:

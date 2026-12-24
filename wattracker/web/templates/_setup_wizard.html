@@ -99,24 +99,29 @@
         </section>
 
         <section class="setup-step" data-setup-step="3">
-            <h4><span>{{ 3 + step_offset }}</span> Choose your FTP</h4>
+            <h4><span>{{ 3 + step_offset }}</span> Your FTP</h4>
             <p>FTP is the baseline that drives workout targets, and you need one
-               before your first ride. Use the analyzed FIT-derived estimate when
-               there is one, enter your own number, or make your first ride a
+               before your first ride. Enter yours, or make your first ride a
                ramp test.</p>
-            <label class="setup-choice"><input type="radio" name="ftp_choice" value="estimated"
-                required {{ 'checked' if setup_form.ftp_choice == 'estimated' else '' }}>
-                Use FIT-derived estimate <span id="setup-estimate-value">{% if setup_ftp_source == 'default' %}(no rides analyzed yet &mdash; enter your FTP or take a ramp test instead){% elif setup_ftp_source == 'manual' %}(current manual FTP: {{ setup_current_ftp }} W){% elif setup_ftp_source == 'estimated' %}({{ setup_current_ftp }} W){% else %}(current FTP: {{ setup_current_ftp }} W from {{ setup_ftp_source }}){% endif %}</span></label>
+            {%- set ftp_prefill = setup_ftp_prefill %}
             <label class="setup-choice"><input type="radio" name="ftp_choice" value="manual"
-                {{ 'checked' if setup_form.ftp_choice == 'manual' else '' }}> Enter manual FTP</label>
+                required {{ 'checked' if setup_form.ftp_choice == 'manual' or (not setup_form.ftp_choice and ftp_prefill) else '' }}>
+                Enter my FTP</label>
             <label class="setup-choice"><input type="radio" name="ftp_choice" value="ramp_test"
                 {{ 'checked' if setup_form.ftp_choice == 'ramp_test' else '' }}> Take a ramp test as my
                 first ride <span class="muted">(about 20 minutes, to exhaustion; it measures your FTP)</span></label>
-            <label for="setup-manual-ftp">Manual FTP in watts ({{ setup_ftp_min }}&ndash;{{ setup_ftp_max }})
+            <label for="setup-manual-ftp">FTP in watts ({{ setup_ftp_min }}&ndash;{{ setup_ftp_max }})
                 <input id="setup-manual-ftp" name="manual_ftp" type="number"
                        min="{{ setup_ftp_min }}" max="{{ setup_ftp_max }}" step="1"
-                       value="{{ setup_form.manual_ftp or '' }}">
+                       aria-describedby="setup-ftp-prefill"
+                       data-prefill="{{ ftp_prefill or '' }}"
+                       value="{{ setup_form.manual_ftp or ftp_prefill or '' }}">
             </label>
+            <p id="setup-ftp-prefill" class="hint" role="status" aria-live="polite">
+                {%- if setup_ftp_prefill_basis == 'rides' %}Based on your past rides: {{ ftp_prefill }} W. Edit or confirm.
+                {%- elif setup_ftp_prefill_basis == 'current' %}Your current FTP: {{ ftp_prefill }} W. Edit or confirm.
+                {%- else %}No rides analyzed yet &mdash; enter your FTP or take a ramp test as your first ride.{% endif -%}
+            </p>
             <label class="ftp-confirm" id="setup-confirm-low-ftp" {{ '' if setup_ftp_confirm_required else 'hidden' }}>
                 <input type="checkbox" name="confirm_low_ftp" value="on">
                 Yes, my FTP really is that low &mdash; save it as entered.
@@ -173,7 +178,8 @@
     const uploadStatus = document.getElementById('setup-upload-status');
     const timezone = document.getElementById('setup-timezone');
     const timezoneStatus = document.getElementById('setup-timezone-status');
-    const estimateValue = document.getElementById('setup-estimate-value');
+    const manualFtp = document.getElementById('setup-manual-ftp');
+    const prefillHint = document.getElementById('setup-ftp-prefill');
     const progress = document.getElementById('setup-progress');
     const steps = Array.from(form.querySelectorAll('[data-setup-step]'));
     // Set by the server when the account step at /welcome came first, so the
@@ -187,9 +193,22 @@
         method: 'POST', credentials: 'same-origin', body: data,
         headers: {'Accept': 'application/json'}
     });
+    // An estimate from rides just imported pre-fills the FTP field, unless
+    // the rider has typed their own number there. It is only a starting
+    // value: submitting it stores it as the rider's own FTP.
     const updateEstimate = value => {
-        if (!estimateValue || value === null || value === undefined || Number(value) <= 0) return;
-        estimateValue.textContent = `(${Number(value).toFixed(1)} W)`;
+        if (!manualFtp || value === null || value === undefined || Number(value) <= 0) return;
+        const watts = Math.round(Number(value));
+        const untouched = manualFtp.value === '' || manualFtp.value === manualFtp.dataset.prefill;
+        if (!untouched) return;
+        manualFtp.value = String(watts);
+        manualFtp.dataset.prefill = String(watts);
+        if (prefillHint) prefillHint.textContent = `Based on your past rides: ${watts} W. Edit or confirm.`;
+        const choices = Array.from(form.querySelectorAll('input[name="ftp_choice"]'));
+        if (!choices.some(c => c.checked)) {
+            const manual = choices.find(c => c.value === 'manual');
+            if (manual) manual.checked = true;
+        }
     };
     const hasServerError = form.dataset.hasError === 'true';
     const showStep = index => {

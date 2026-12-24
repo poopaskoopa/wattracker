@@ -1006,19 +1006,15 @@ _CONNECTOR_OFFLINE_CHECK = (
     "Cannot check that folder: the connector is offline. Start the wattracker "
     "connector on the machine where Zwift is installed, then try again."
 )
-# Every rider enters an FTP or takes a ramp test before their first ride; the
-# FIT-derived estimate counts only when there is one to use.
-_SETUP_NO_ESTIMATE = (
-    "No rides have been analyzed yet, so there is no estimate to use. Enter "
-    "your FTP, or choose to take a ramp test as your first ride."
-)
 _RIDE_NEEDS_FTP = (
     "You have no FTP yet. Take the Ramp test (under Just ride) as your first "
     "ride, or enter your FTP on the Profile page."
 )
+# Every rider enters an FTP or takes a ramp test before their first ride. An
+# estimate from past rides is not a choice of its own: it pre-fills the FTP
+# field, and confirming it stores it as the rider's own (#540 revision 5).
 _SETUP_CHOOSE_FTP = (
-    "Choose the FIT-derived estimate, enter your FTP, or take a ramp test as "
-    "your first ride."
+    "Enter your FTP, or choose to take a ramp test as your first ride."
 )
 # The onboarding wizard's FTP field no longer has bounds of its own: every
 # surface a rider types an FTP into shares one policy (wattracker.ftp_input,
@@ -2054,39 +2050,20 @@ def create_app() -> FastAPI:
         request.session.clear()
         return RedirectResponse("/login", status_code=303)
 
-    def _ftp_values_match(left, right) -> bool:
-        try:
-            return _math.isclose(float(left), float(right), rel_tol=0.0, abs_tol=1e-9)
-        except (TypeError, ValueError, OverflowError):
-            return False
+    def _setup_ftp_prefill(settings: dict, estimate) -> tuple[Optional[int], Optional[str]]:
+        """What the wizard's FTP field starts with, and where it came from.
 
-    def _setup_ftp_source(uid: int, resolved, settings=None, latest=None) -> str:
-        """Name the basis that ``current_ftp`` actually resolved."""
-        if settings is None:
-            settings = db.get_user_settings(uid)
-        if latest is None:
-            latest = db.latest_ftp(uid)
+        A value the rider already typed (resuming setup) comes first, then the
+        estimate from their analysed rides. Either is only a starting value:
+        submitting it stores it as the rider's own manual FTP, exactly as if
+        they had typed it. ``(None, None)`` when there is nothing to offer.
+        """
         stated = settings.get("ftp")
-        if stated is not None and _ftp_values_match(stated, resolved):
-            return "manual"
-        if latest and _ftp_values_match(latest.get("ftp_watts"), resolved):
-            return latest.get("source") or "history"
-        if not _ftp_values_match(resolved, DEFAULT_FTP):
-            return "estimated"
-        return "default"
-
-    def _setup_ftp_display(uid: int, settings=None, estimate=None) -> tuple[str, str]:
-        # Choosing the estimated option will persist a plausible recent
-        # estimate, so show that value even before it has a history row. When
-        # there is no such estimate, fall back to the value current_ftp uses.
+        if stated is not None and is_plausible_ftp(stated):
+            return int(round(float(stated))), "current"
         if estimate is not None and is_plausible_ftp(estimate):
-            resolved = estimate
-            source = "estimated"
-        else:
-            resolved = importer.current_ftp(uid)
-            source = _setup_ftp_source(uid, resolved, settings=settings)
-        display = f"{float(resolved):.1f}".rstrip("0").rstrip(".")
-        return display, source
+            return int(round(float(estimate))), "rides"
+        return None, None
 
     # ------------------------------------------------------------- pages
     @app.get("/", response_class=HTMLResponse)
@@ -2120,8 +2097,8 @@ def create_app() -> FastAPI:
         if not complete:
             setup_settings = db.get_user_settings(uid)
             setup_estimate = importer.recent_best_effort_ftp(uid)
-            setup_current_ftp, setup_ftp_source = _setup_ftp_display(
-                uid, settings=setup_settings, estimate=round(setup_estimate, 1)
+            setup_ftp_prefill, setup_ftp_prefill_basis = _setup_ftp_prefill(
+                setup_settings, setup_estimate
             )
             setup_ctx = dict(
                 setup_candidates=discover(uid, "activity_candidates"),
@@ -2129,8 +2106,8 @@ def create_app() -> FastAPI:
                 setup_settings=setup_settings,
                 setup_estimate=round(setup_estimate, 1),
                 setup_fallback_ftp=round(DEFAULT_FTP),
-                setup_current_ftp=setup_current_ftp,
-                setup_ftp_source=setup_ftp_source,
+                setup_ftp_prefill=setup_ftp_prefill,
+                setup_ftp_prefill_basis=setup_ftp_prefill_basis,
                 setup_error=None,
                 setup_message=None,
                 setup_form={},
@@ -2170,6 +2147,7 @@ def create_app() -> FastAPI:
                 ftp_check=ftp_check.dashboard_context(
                     uid, weight_settings.get("timezone")
                 ),
+                ftp_confirm=ftp_check.confirm_prompt(uid),
                 **setup_ctx,
             ),
         )
@@ -2209,9 +2187,7 @@ def create_app() -> FastAPI:
             selected_timezone = DEFAULT_TIMEZONE
         estimate = importer.recent_best_effort_ftp(uid)
         latest = db.latest_ftp(uid)
-        current, source = _setup_ftp_display(
-            uid, settings=settings, estimate=round(estimate, 1)
-        )
+        prefill, prefill_basis = _setup_ftp_prefill(settings, estimate)
         return _ctx(
             request,
             setup_candidates=discover(uid, "activity_candidates"),
@@ -2219,8 +2195,8 @@ def create_app() -> FastAPI:
             setup_settings=settings,
             setup_estimate=round(estimate, 1) if estimate > 0 else None,
             setup_fallback_ftp=round(DEFAULT_FTP),
-            setup_current_ftp=current,
-            setup_ftp_source=source,
+            setup_ftp_prefill=prefill,
+            setup_ftp_prefill_basis=prefill_basis,
             setup_latest_ftp=latest,
             setup_error=error,
             setup_message=message,
@@ -2390,44 +2366,13 @@ def create_app() -> FastAPI:
             db.save_user_settings(uid, {"ftp": watts})
             db.add_ftp_entry(uid, utc_today().isoformat(), watts, "manual")
             ftp_check.note_rider_set_ftp(uid, watts, "manual")
-        elif choice == "estimated":
-            watts = importer.recent_best_effort_ftp(uid)
-            if is_plausible_ftp(watts):
-                db.set_user_ftp_override(uid, None)
-                db.add_ftp_entry(
-                    uid,
-                    utc_today().isoformat(),
-                    round(watts, 1),
-                    "estimated",
-                    replace_existing=True,
-                )
-                ftp_check.note_rider_set_ftp(uid, round(watts, 1), "estimated")
-            elif not importer.has_ftp_basis(uid, include_override=False):
-                # Nothing analysed and nothing stored to fall back on: the
-                # choice would leave the rider on the placeholder. Every rider
-                # enters an FTP or takes a ramp test before their first ride.
-                return JSONResponse({"error": _SETUP_NO_ESTIMATE}, status_code=400)
-            else:
-                # There is no analysis to record: either no rides at all, or an
-                # estimate that failed the plausibility floor (#60). Nothing is
-                # written - a number nobody measured must not be readable later
-                # as one (#55) - and nothing is deleted either. An earlier row
-                # is the rider's own doing: a value they typed, or a real
-                # estimate from a ride they logged. So report what current_ftp
-                # will actually resolve, which is that row.
-                db.set_user_ftp_override(uid, None)
-                watts = importer.current_ftp(uid)
-                latest = db.latest_ftp(uid)
-                source = (
-                    latest["source"]
-                    if latest and _ftp_values_match(latest.get("ftp_watts"), watts)
-                    else "history"
-                )
         elif choice == "ramp_test":
             # No FTP yet, on purpose: the first ride is the ramp test, and the
             # ride page offers nothing else until its result is accepted.
             return JSONResponse({"choice": choice, "ftp": None, "source": "ramp_test"})
         else:
+            # Including the retired "estimated": an estimate from past rides
+            # pre-fills the manual field and is confirmed as the rider's own.
             return JSONResponse({"error": _SETUP_CHOOSE_FTP}, status_code=400)
         return JSONResponse({"choice": choice, "ftp": round(watts, 1), "source": source})
 
@@ -2463,7 +2408,6 @@ def create_app() -> FastAPI:
                 ), status_code=400
             )
         choice = (ftp_choice or "").strip().lower()
-        analyzed = True
         if choice == "manual":
             parsed = parse_ftp_input(manual_ftp, confirmed=_checked(confirm_low_ftp))
             if parsed.watts is None:
@@ -2474,26 +2418,12 @@ def create_app() -> FastAPI:
                     ), status_code=400
                 )
             ftp = parsed.watts
-        elif choice == "estimated":
-            ftp = importer.recent_best_effort_ftp(uid)
-            if not is_plausible_ftp(ftp):
-                if not importer.has_ftp_basis(uid, include_override=False):
-                    # See /setup/ftp above: nothing analysed, nothing stored,
-                    # and no rider may start on the placeholder.
-                    return templates.TemplateResponse(
-                        request, "setup.html", _setup_context(
-                            request, error=_SETUP_NO_ESTIMATE, form=form
-                        ), status_code=400
-                    )
-                # Nothing to record (#55, #60): the rider's stored FTP stands.
-                ftp = None
-                analyzed = False
         elif choice == "ramp_test":
             # Nothing to record: the first ride is the ramp test, and until its
             # result is accepted the ride page offers nothing else.
             ftp = None
-            analyzed = False
         else:
+            # Including the retired "estimated" (see /setup/ftp).
             return templates.TemplateResponse(
                 request, "setup.html", _setup_context(
                     request, error=_SETUP_CHOOSE_FTP, form=form
@@ -2557,13 +2487,7 @@ def create_app() -> FastAPI:
             updates["activities_dir"] = clean_dir
         if choice == "manual":
             updates["ftp"] = ftp
-        elif choice == "ramp_test":
-            pass   # an earlier manual override stands until the test replaces it
-        else:
-            # A rider may resume setup after trying a manual value. Choosing
-            # the analyzed estimate must remove that override so the estimate
-            # really drives the dashboard and workout targets.
-            db.set_user_ftp_override(uid, None)
+        # ramp_test: an earlier manual override stands until the test replaces it
         if cred_saved:
             updates["zwift_id"] = rider_id
         db.save_user_settings(uid, updates)
@@ -2572,16 +2496,10 @@ def create_app() -> FastAPI:
         # re-syncs the scalar for the readers that still use it).
         tz = db.get_user_settings(uid).get("timezone")
         db.record_weight(uid, local_today(tz).isoformat(), weight, "manual")
-        if analyzed:
-            db.add_ftp_entry(
-                uid,
-                utc_today().isoformat(),
-                round(ftp, 1),
-                choice,
-                replace_existing=choice == "estimated",
-            )
-            ftp_check.note_rider_set_ftp(uid, round(ftp, 1), choice)
-        # No `else`: with no analysis there is nothing to record, and any
+        if ftp is not None:
+            db.add_ftp_entry(uid, utc_today().isoformat(), round(ftp, 1), "manual")
+            ftp_check.note_rider_set_ftp(uid, round(ftp, 1), "manual")
+        # No `else`: a ramp test records nothing until it is accepted, and any
         # existing row for today belongs to the rider, not to the wizard.
         db.complete_onboarding(uid)
         # The first run is over, so stop numbering as though it were still
@@ -2905,6 +2823,44 @@ def create_app() -> FastAPI:
         uid = _uid(request)
         outcome = "dismissed" if db.dismiss_ftp_check(uid, check_id) else "gone"
         return RedirectResponse(f"/?ftp_check={outcome}", status_code=303)
+
+    @app.post("/ftp-confirm")
+    def ftp_confirm_answer(
+        request: Request,
+        answer: str = Form("keep"),
+        ftp: str = Form(""),
+    ):
+        """Answer the one-time prompt to confirm an auto-estimated FTP.
+
+        The field is ``answer``, not ``action``: a control named "action"
+        shadows ``form.action`` in the DOM, which navigation.js reads.
+
+        "confirm" stores the number shown as the rider's own manual FTP - the
+        same thing typing it on the Profile page does - and restarts the
+        weekly clock. Anything else keeps the FTP automatic. Either way the
+        prompt is answered and does not come back.
+        """
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
+        uid = _uid(request)
+        if ftp_check.confirm_prompt(uid) is None:
+            return RedirectResponse("/", status_code=303)
+        if answer == "confirm":
+            # Clicking Confirm is the rider's explicit confirmation for the
+            # input policy's low-but-usable band.
+            parsed = parse_ftp_input(ftp, confirmed=True)
+            if parsed.watts is None:
+                return RedirectResponse("/?ftp_confirm=invalid", status_code=303)
+            db.set_user_ftp_override(uid, parsed.watts)
+            ftp_check.note_rider_set_ftp(uid, parsed.watts, "manual")
+            db.answer_ftp_confirm(uid)
+            try:
+                profile_store.refresh(uid)
+            except Exception:
+                _log.warning("profile refresh after FTP confirm failed", exc_info=True)
+            return RedirectResponse("/?ftp_confirm=confirmed", status_code=303)
+        db.answer_ftp_confirm(uid)
+        return RedirectResponse("/?ftp_confirm=kept", status_code=303)
 
     @app.post("/profile/hr-max", response_class=HTMLResponse)
     def profile_hr_max_save(

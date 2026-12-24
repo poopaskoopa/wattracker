@@ -3030,3 +3030,51 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
                          ".getAttribute('aria-pressed') === 'false'")
     assert not page.locator(".ride-chart-metrics").is_visible()
     _assert_clean(console_errors, "/ride readouts")
+
+
+def test_setup_prefills_the_ride_estimate_and_saves_it_as_the_riders_own(
+        page, live_server, console_errors, monkeypatch):
+    """#540 revision 5: the estimate from past rides is not an FTP choice of
+    its own. It pre-fills the FTP field with "enter my FTP" selected, and
+    finishing setup stores it as the rider's own manual FTP."""
+    from wattracker.ingest import importer
+    monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 211.6)
+    page.goto(f"{live_server.base}/setup")
+    page.fill("#setup-weight", "70")
+    page.locator('[data-setup-step="1"] [data-setup-next]').click()
+    page.locator('[data-setup-step="2"] [data-setup-next]').click()
+
+    step = page.locator('[data-setup-step="3"]')
+    assert step.is_visible()
+    assert page.locator("#setup-manual-ftp").input_value() == "212"
+    assert page.locator("#setup-ftp-prefill").inner_text() == \
+        "Based on your past rides: 212 W. Edit or confirm."
+    assert page.locator('input[name="ftp_choice"][value="manual"]').is_checked()
+    assert page.locator('input[name="ftp_choice"][value="estimated"]').count() == 0
+
+    step.locator("[data-setup-next]").click()
+    page.locator(".setup-finish").click()
+    page.wait_for_selector(".setup-complete")
+    assert db.get_user_settings(live_server.uid)["ftp"] == 212.0
+    assert importer.rider_owns_ftp(live_server.uid)
+    _assert_clean(console_errors, "setup FTP prefill")
+
+
+def test_dashboard_asks_an_auto_estimated_rider_once_to_confirm_their_ftp(
+        page, live_server, console_errors):
+    from wattracker.ingest import importer
+    db.complete_onboarding(live_server.uid)
+    db.add_ftp_entry(live_server.uid, utc_now().date().isoformat(), 231.6,
+                     "estimated", replace_existing=True)
+    page.goto(f"{live_server.base}/")
+    prompt = page.locator("section.ftp-confirm-prompt")
+    assert prompt.is_visible()
+    assert "Confirm your FTP: 232 W" in prompt.inner_text()
+
+    prompt.get_by_role("button", name="Confirm 232 W").click()
+    page.wait_for_url(re.compile(r"ftp_confirm=confirmed"))
+    assert "Your FTP is now your own" in page.content()
+    assert page.locator("section.ftp-confirm-prompt").count() == 0
+    assert db.get_user_settings(live_server.uid)["ftp"] == 232.0
+    assert importer.rider_owns_ftp(live_server.uid)
+    _assert_clean(console_errors, "dashboard FTP confirm")

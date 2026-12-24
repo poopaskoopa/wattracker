@@ -1,4 +1,5 @@
 """Weekly test-free FTP re-estimation (issue #539)."""
+import dataclasses
 import datetime as dt
 import sqlite3
 
@@ -497,7 +498,7 @@ def test_v39_migration_adds_ftp_checks_and_suggestion_source(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 41
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 42
         assert conn.execute(
             "SELECT source, suggested_ftp FROM ftp_suggestions"
         ).fetchall() == [("rpe", 255.0)]
@@ -645,7 +646,9 @@ def test_one_low_heart_rate_ride_cannot_raise_ftp():
 @pytest.mark.parametrize("current", [float(w) for w in range(150, 400, 7)] + [217.0, 212.4])
 def test_rounding_never_exceeds_the_weekly_cap(current):
     for factor in (1.5, 0.5):
-        est = fe.blend(current, [fe.Signal("power_duration", current * factor, 0.9, "x")])
+        # Ratings and heart rate both, so a drop is not held back.
+        est = fe.blend(current, [fe.Signal("rpe", current * factor, 0.9, "x"),
+                                 fe.Signal("hr_efficiency", current * factor, 0.9, "x")])
         assert abs(est.proposed_ftp - current) <= current * fe.WEEKLY_CAP + 1e-9
 
 
@@ -857,7 +860,7 @@ def test_first_cut_v40_database_gains_rpe_feedback_and_checks_work(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 41
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
         cols = {r[1] for r in conn.execute("PRAGMA table_info(ftp_checks)")}
         assert "rpe_feedback" in cols
         assert conn.execute("SELECT count(*) FROM ftp_checks").fetchone()[0] == 1
@@ -1053,9 +1056,13 @@ def test_counted_less_only_when_a_ride_was_down_weighted():
 
 
 def test_floor_is_95_percent_of_the_second_best_hold():
-    assert fe.threshold_floor([150.0, 200.0, 190.0]) == pytest.approx(180.5)
-    assert fe.threshold_floor([300.0]) is None        # one ride cannot set it
-    assert fe.threshold_floor([]) is None
+    assert fe.threshold_floor([150.0, 200.0, 190.0], 250.0) == pytest.approx(180.5)
+    assert fe.threshold_floor([300.0], 250.0) is None   # one ride cannot set it
+    assert fe.threshold_floor([], 250.0) is None
+
+
+def test_floor_is_capped_at_the_current_ftp():
+    assert fe.threshold_floor([230.0, 230.0], 200.0) == pytest.approx(200.0)
 
 
 def test_floor_has_no_qualification_gate():
@@ -1066,7 +1073,8 @@ def test_floor_has_no_qualification_gate():
 
 
 def test_floor_reason_names_the_hold_and_the_floor():
-    down = [fe.Signal("rpe", 150.0, 0.9, "hard")]
+    down = [fe.Signal("rpe", 150.0, 0.9, "hard"),
+            fe.Signal("hr_efficiency", 150.0, 0.9, "higher")]
     est = fe.blend(185.0, down, holds=[190.0, 190.0, 170.0])
     assert est.reasons[0] == "Held 190 W for 20 min on 2 rides → FTP at least 180 W."
     # 180.5 W is the floor: whole watts round up to it, not down past it.
@@ -1104,18 +1112,20 @@ def test_detrained_rider_holding_190_can_come_down_to_about_180():
     assert est.reasons[0] == "Held 190 W for 20 min on 4 rides → FTP at least 180 W."
 
 
-def test_floor_can_lift_the_result():
-    """Two 230 W holds show FTP >= 218.5 W; with no other evidence the check
-    still moves up, one capped step."""
+def test_floor_cannot_lift_the_result():
+    """The floor only blocks drops. Two 230 W holds at a 200 W FTP, with no
+    other signal, leave FTP unchanged: a raise has to come from the
+    power-duration signal, never from the floor."""
     est = fe.blend(200.0, [], holds=[230.0, 230.0])
-    assert est.direction == "up" and est.proposed_ftp == 206.0
-    assert est.reasons[0].startswith("Held 230 W for 20 min on 2 rides")
+    assert est.direction == "unchanged" and est.proposed_ftp == 200.0
+    assert not any(r.startswith("Held ") for r in est.reasons)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0])
 def test_blend_ignores_non_finite_holds(bad):
     """p.py F7: two NaN holds floored the result and printed "Held nan W"."""
-    down = [fe.Signal("hr_efficiency", 190.0, 0.6, "x")]
+    down = [fe.Signal("hr_efficiency", 190.0, 0.6, "x"),
+            fe.Signal("rpe", 190.0, 0.6, "x")]
     est = fe.blend(200.0, down, holds=[bad, bad])
     assert est.direction == "down"
     assert not any("nan" in r or "inf" in r for r in est.reasons)
@@ -1173,3 +1183,199 @@ def test_spike_cleaning_keeps_real_efforts():
     p = ([150.0] * 300 + [600.0] * 20 + [150.0] * 300 + [450.0] * 120
          + [150.0] * 300 + [0.0] * 60 + [240.0] + [0.0] * 60)
     assert fe.clean_power(p).tolist() == p
+
+
+# ============================================================ revision 5
+# Owner decision: a drop needs effort ratings AND heart rate pointing down.
+_RECENT_WATTS = 180.0
+
+
+def _expected_rpe():
+    return round(fe.expected_rpe(_RECENT_WATTS / CURRENT, 3600))
+
+
+def _drop_week(hr_off=None, rpe=None, recent=3):
+    """Six unrated baseline rides 20-40 days back, then ``recent`` rated
+    60-minute rides at 180 W. ``hr_off`` is their heart rate above the
+    baseline line in bpm; None means no heart rate on any ride."""
+    with_hr = hr_off is not None
+    rides = []
+    for i, w in enumerate((150, 170, 190, 160, 180, 200)):
+        r = _steady_ride(20 + i * 4, w, 60 + 0.5 * w)
+        rides.append(r if with_hr else dataclasses.replace(r, heartrate=()))
+    for i in range(recent):
+        r = _steady_ride(2 + i * 3, _RECENT_WATTS,
+                         60 + 0.5 * _RECENT_WATTS + (hr_off or 0))
+        if not with_hr:
+            r = dataclasses.replace(r, heartrate=())
+        rides.append(dataclasses.replace(r, rpe=rpe))
+    return fe.estimate_ftp_from_rides(rides, CURRENT, NOW)
+
+
+def _signal(est, name):
+    return next(s for s in est.signals if s.name == name)
+
+
+def test_rides_felt_harder_but_heart_rate_normal_is_no_drop():
+    est = _drop_week(hr_off=0, rpe=_expected_rpe() + 3)
+    assert _signal(est, "rpe").estimate < CURRENT          # ratings say down
+    assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
+    assert est.reasons[0] == "Rides felt harder, but heart rate is normal — no drop."
+
+
+def test_heart_rate_higher_but_rides_felt_normal_is_no_drop():
+    est = _drop_week(hr_off=6, rpe=_expected_rpe())
+    assert _signal(est, "hr_efficiency").estimate < CURRENT  # HR says down
+    assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
+    assert est.reasons[0].startswith("Heart rate is higher at matched power, "
+                                     "but rides did not feel harder")
+
+
+def test_ratings_and_heart_rate_both_down_is_a_drop():
+    est = _drop_week(hr_off=6, rpe=_expected_rpe() + 3)
+    assert est.direction == "down" and est.proposed_ftp < CURRENT
+    assert not any("no drop" in r for r in est.reasons)
+
+
+def test_no_heart_rate_two_harder_rides_is_no_drop():
+    est = _drop_week(hr_off=None, rpe=_expected_rpe() + 3, recent=2)
+    assert _signal(est, "hr_efficiency").abstain == "no_data"
+    assert _signal(est, "rpe").estimate < CURRENT
+    assert est.direction == "unchanged"
+    assert "a drop needs 3" in est.reasons[0]
+
+
+def test_no_heart_rate_three_harder_rides_is_a_drop():
+    est = _drop_week(hr_off=None, rpe=_expected_rpe() + 3, recent=3)
+    assert _signal(est, "hr_efficiency").abstain == "no_data"
+    assert est.direction == "down" and est.proposed_ftp < CURRENT
+
+
+def test_heart_rate_set_aside_as_anomalous_blocks_a_ratings_drop():
+    """Heat, illness or a strap fault is missing confirmation, not a rider
+    without heart rate: three harder rides do not drop on ratings alone."""
+    est = _drop_week(hr_off=10, rpe=_expected_rpe() + 3, recent=3)
+    hr = _signal(est, "hr_efficiency")
+    assert hr.estimate is None and hr.abstain == "anomalous"
+    assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
+    assert "heart rate was set aside" in est.reasons[0]
+
+
+def test_raises_are_not_gated_on_heart_rate():
+    est = fe.blend(CURRENT, [fe.Signal("rpe", CURRENT * 1.2, 0.9, "easier")])
+    assert est.direction == "up"
+
+
+# Owner decision: setup pre-fills the estimate and stores it as the rider's
+# own; existing auto-estimated riders are left as they are and asked once.
+def test_setup_confirming_the_prefilled_estimate_is_a_manual_ftp(fresh_client, monkeypatch):
+    monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 211.6)
+    page = fresh_client.get("/setup").text
+    assert "Based on your past rides: 212 W. Edit or confirm." in page
+    assert 'value="estimated"' not in page
+    r = fresh_client.post("/setup/complete", data={
+        "weight_kg": "70", "ftp_choice": "manual", "manual_ftp": "212",
+        "zwiftpower": "no",
+    })
+    assert r.status_code == 200
+    uid = fresh_client.uid
+    assert importer.rider_owns_ftp(uid)
+    assert db.latest_ftp(uid)["source"] == "manual"
+    reset = db.latest_ftp_check(uid)
+    assert reset["kind"] == "reset" and reset["source"] == "manual"
+    assert reset["current_ftp"] == 212.0
+    assert ftp_check.confirm_prompt(uid) is None
+
+
+def test_setup_ftp_refuses_the_retired_estimated_choice(fresh_client, monkeypatch):
+    monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 211.6)
+    r = fresh_client.post("/setup/ftp", data={"choice": "estimated"})
+    assert r.status_code == 400
+    assert db.latest_ftp(fresh_client.uid) is None
+    assert db.latest_ftp_check(fresh_client.uid) is None
+
+
+@pytest.fixture()
+def estimated_client(fresh_client):
+    """A rider who finished setup on the old "use the estimate" choice."""
+    db.complete_onboarding(fresh_client.uid)
+    db.add_ftp_entry(fresh_client.uid, "2026-12-01", 231.6, "estimated")
+    return fresh_client
+
+
+def test_auto_estimated_rider_is_left_alone_and_asked_once(estimated_client):
+    uid = estimated_client.uid
+    assert not importer.rider_owns_ftp(uid)
+    assert ftp_check.confirm_prompt(uid) == {"ftp": 232}
+    html = estimated_client.get("/").text
+    assert "Confirm your FTP: 232 W" in html
+    assert importer.current_ftp(uid) == pytest.approx(231.6)   # nothing changed
+
+
+def test_confirming_makes_the_ftp_the_riders_own(estimated_client):
+    uid = estimated_client.uid
+    r = estimated_client.post("/ftp-confirm", data={"answer": "confirm", "ftp": "232"},
+                              follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/?ftp_confirm=confirmed"
+    assert db.get_user_settings(uid)["ftp"] == 232.0
+    assert importer.rider_owns_ftp(uid)
+    reset = db.latest_ftp_check(uid)
+    assert reset["kind"] == "reset" and reset["source"] == "manual"
+    assert ftp_check.confirm_prompt(uid) is None
+    assert "Confirm your FTP" not in estimated_client.get("/").text
+
+
+def test_keeping_it_automatic_changes_nothing_and_never_asks_again(estimated_client):
+    uid = estimated_client.uid
+    r = estimated_client.post("/ftp-confirm", data={"answer": "keep"},
+                              follow_redirects=False)
+    assert r.headers["location"] == "/?ftp_confirm=kept"
+    assert db.get_user_settings(uid)["ftp"] is None
+    assert not importer.rider_owns_ftp(uid)
+    assert db.latest_ftp_check(uid) is None          # the clock was not touched
+    assert ftp_check.confirm_prompt(uid) is None
+    assert "Confirm your FTP" not in estimated_client.get("/").text
+
+
+def test_setting_ftp_elsewhere_answers_the_prompt_for_good(estimated_client):
+    """Typed on Profile, then reset back to history: still not asked again."""
+    uid = estimated_client.uid
+    estimated_client.post("/profile/ftp", data={"ftp": "250"})
+    estimated_client.post("/profile/ftp", data={"action": "reset"})
+    assert not importer.rider_owns_ftp(uid)
+    assert ftp_check.confirm_prompt(uid) is None
+
+
+def test_no_prompt_for_a_rider_who_owns_their_ftp_or_is_mid_setup(fresh_client):
+    uid = fresh_client.uid
+    db.add_ftp_entry(uid, "2026-12-01", 231.6, "estimated")
+    assert ftp_check.confirm_prompt(uid) is None      # setup not finished
+    db.complete_onboarding(uid)
+    db.set_user_ftp_override(uid, 240.0)
+    assert ftp_check.confirm_prompt(uid) is None      # their own FTP
+
+
+def test_v41_database_gains_the_confirm_column(tmp_path):
+    path = str(tmp_path / "v41.db")
+    db.init_db(path)
+    uid = db.create_user("v41-rider", "unused", path=path)
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE users DROP COLUMN ftp_confirm_answered")
+    conn.execute("PRAGMA user_version = 41")
+    conn.commit()
+    conn.close()
+
+    db.init_db(path)
+
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
+        assert conn.execute(
+            "SELECT ftp_confirm_answered FROM users WHERE id=?", (uid,)
+        ).fetchone() == (None,)
+    finally:
+        conn.close()
+    assert db.ftp_confirm_answered(uid, path=path) is False
+    assert db.answer_ftp_confirm(uid, path=path) is True
+    assert db.answer_ftp_confirm(uid, path=path) is False   # once
+    assert db.ftp_confirm_answered(uid, path=path) is True

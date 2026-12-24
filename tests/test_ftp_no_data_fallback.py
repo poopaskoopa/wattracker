@@ -156,18 +156,17 @@ def test_a_superseded_manual_row_is_not_replaced_by_an_invention(client):
     ).status_code == 200
     assert db.latest_ftp(uid)["ftp_watts"] == pytest.approx(275.0)
 
-    payload = client.post("/setup/ftp", data={"choice": "estimated"}).json()
+    # #540 revision 5: "estimated" is no longer a setup choice at all, so it
+    # is refused and touches nothing - the rider's manual FTP stands.
+    response = client.post("/setup/ftp", data={"choice": "estimated"})
+    assert response.status_code == 400
 
     # No invention: nothing was written claiming to be an analysis.
     rows = db.ftp_history_list(uid)
     assert [r["source"] for r in rows] == ["manual"]
     assert rows[0]["ftp_watts"] == pytest.approx(275.0)
-    # The override is cleared. That does NOT mean a later estimate overwrites
-    # the row (see the docstring) - it means nothing is pinned in settings, and
-    # the rider's own history row is what current_ftp resolves.
-    assert db.get_user_settings(uid)["ftp"] is None
-    # And the wizard reports what the rider will actually get.
-    assert importer.current_ftp(uid) == pytest.approx(payload["ftp"])
+    assert db.get_user_settings(uid)["ftp"] == pytest.approx(275.0)
+    assert importer.current_ftp(uid) == pytest.approx(275.0)
 
 
 def test_the_wizard_offers_no_placeholder_when_there_is_no_data(client):
@@ -184,23 +183,29 @@ def test_the_wizard_offers_no_placeholder_when_there_is_no_data(client):
     assert "enter your FTP or take a ramp test" in page.text
 
 
-@pytest.mark.parametrize(
-    ("watts", "source", "claim"),
-    [(262.0, "estimated", "262 W"), (275.0, "manual", "manual FTP")],
-)
-def test_setup_wizard_describes_the_ftp_current_ftp_will_use(
-    client, watts, source, claim
-):
-    """The wizard must not call a real current FTP a fallback placeholder."""
-    uid = _register(client, f"wizard-{source}")
-    db.add_ftp_entry(uid, utc_today().isoformat(), watts, source)
+def test_setup_wizard_prefills_the_estimate_from_past_rides(client, monkeypatch):
+    """#540 revision 5: the estimate is not a choice of its own - it pre-fills
+    the FTP field, labelled, and the "enter FTP" choice starts selected."""
+    _register(client, "wizard-rides")
+    monkeypatch.setattr(importer, "recent_best_effort_ftp", lambda user_id: 211.6)
 
-    page = client.get("/setup")
+    page = client.get("/setup").text
 
-    assert page.status_code == 200
-    assert f"{float(importer.current_ftp(uid)):g} W" in page.text
-    assert claim in page.text
-    assert "placeholder" not in page.text
+    assert "Based on your past rides: 212 W. Edit or confirm." in page
+    assert 'data-prefill="212"' in page and 'value="212"' in page
+    assert 'value="estimated"' not in page
+    assert "placeholder" not in page
+
+
+def test_setup_wizard_prefills_a_manual_ftp_already_entered(client):
+    """Resuming setup after entering an FTP shows that FTP, not an estimate."""
+    uid = _register(client, "wizard-manual")
+    db.save_user_settings(uid, {"ftp": 275.0})
+
+    page = client.get("/setup").text
+
+    assert "Your current FTP: 275 W. Edit or confirm." in page
+    assert 'value="275"' in page
 
 
 # ------------------------------------------- and a real ride is still an estimate
@@ -261,15 +266,14 @@ def test_the_wizard_never_deletes_a_same_day_row_it_did_not_create(client):
     today = utc_today().isoformat()
     db.add_ftp_entry(uid, today, 275.0, "manual")
 
+    # Refused since #540 revision 5; either way nothing is deleted.
     response = client.post("/setup/ftp", data={"choice": "estimated"})
-    assert response.status_code == 200
+    assert response.status_code == 400
 
     rows = db.ftp_history_list(uid)
     assert len(rows) == 1, f"the rider's own row was destroyed: {rows}"
     assert rows[0]["ftp_watts"] == pytest.approx(275.0)
     assert rows[0]["source"] == "manual"
-    # And the reply agrees with what the rider will actually get.
-    assert response.json()["ftp"] == pytest.approx(275.0)
     assert importer.current_ftp(uid) == pytest.approx(275.0)
 
 
@@ -285,7 +289,7 @@ def test_completing_setup_without_an_analysis_keeps_real_history(client, monkeyp
             "weight_kg": "72", "ftp_choice": "estimated", "zwiftpower": "no",
         },
     )
-    assert response.status_code in (200, 303)
+    assert response.status_code == 400   # no longer a choice (#540 rev. 5)
 
     rows = db.ftp_history_list(uid)
     assert len(rows) == 1, f"a measured estimate was destroyed: {rows}"
