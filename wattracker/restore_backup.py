@@ -7,35 +7,43 @@ Usage:
 
 Why offline only
 ----------------
-SQLite in WAL mode keeps committed data across ``wattracker.db`` and its
-``-wal`` sidecar. Swapping the main file out from under a running server leaves
-the old -wal pointing at the wrong database and corrupts it. So this tool
-REFUSES to run when a server appears to be up: it checks for a
-``python -m wattracker`` process and for something accepting TCP on port 8000.
-
-It also takes SQLite's exclusive lock on the live DB, which any other WAL
-connection that has read the DB blocks, even an idle one. That is a second check,
-not a replacement for stopping the server: the lock has to be released before the
-file is replaced (Windows cannot replace an open file), so a program that opens
-the DB in that short interval is not caught. Neither is a connection that was
-opened but has never touched the DB, because it holds no lock.
+A running server keeps state in memory that belongs to the old database, and its
+code may be older than the restored schema. So this tool REFUSES to run when a
+server appears to be up: it checks for a ``python -m wattracker`` process and for
+something accepting TCP on port 8000. It also refuses when it cannot get SQLite's
+exclusive lock on the live DB, which any other WAL connection that has read the
+DB blocks, even an idle one. The lock is a second check, not a replacement for
+stopping the server: a connection that was opened but has never touched the DB
+holds no lock and goes unnoticed. It then simply reads the restored database.
 
 Safety
 ------
-The order below is what keeps the live DB intact if any step fails:
+The live DB is overwritten in place, by one SQLite transaction. It is
+deliberately NOT replaced with ``os.replace``. A program that opens the DB while
+the restore holds the lock waits with the old file already open; replacing the
+file would leave it writing a ``-wal`` for the old file beside the new one, which
+corrupts the restored DB. Writing in place keeps it one file, so whoever waited
+sees the restored data. All-or-nothing then comes from SQLite's ``-wal``: until
+the commit is on disk, reopening the DB finds the old data.
 
 1. Copy the chosen backup to a temp file next to the live DB and check that copy
    (SQLite header + ``PRAGMA quick_check``). The backup itself is never opened.
-2. Lock the live DB exclusively, or refuse because it is in use. The lock is held
-   through step 3 and the fold in step 4, so no commit can land after the
-   snapshot and be lost.
+2. Lock the live DB exclusively, or refuse because it is in use, and fold its
+   ``-wal`` into it. The lock is held through step 5, so no commit can land in
+   between and be lost.
 3. Take a ``pre-restore`` backup of the *current* DB, so a mistaken restore is
-   itself reversible. Its pruning pass spares the chosen backup.
-4. Fold the live ``-wal`` into the live DB, release the lock, then DELETE the
-   ``-wal`` / ``-shm`` sidecars (they belong to the database being replaced and
-   would otherwise re-apply its data on top of the restored file). Folding first
-   means nothing is lost if step 5 never happens.
-5. ``os.replace`` the temp file over ``wattracker.db`` in one atomic step.
+   itself reversible. If the restore then fails with the live DB unchanged, that
+   backup is deleted again. Old ones are pruned only after a success, and never
+   the chosen one.
+4. Write the checked copy over the live DB through the locked connection, with
+   SQLite's backup API, in a single step.
+5. Fold the ``-wal`` into the live DB and check the result.
+
+If there is no live DB, there is nothing to lock. Leftover ``-wal`` / ``-shm`` /
+``-journal`` files are deleted, because SQLite would apply them to the restored
+file, and the temp file is moved into place unless a DB has appeared meanwhile.
+A program that creates a DB at the very moment those files are deleted could
+still lose its own new data; that is one more reason to stop the server first.
 
 Schema note: restoring an OLDER-schema backup is fine -- ``init_db`` migrates it
 forward on the next server start (and takes its own pre-migration backup first).
@@ -65,6 +73,8 @@ ServerCheck = Callable[[], "tuple[bool, str]"]
 # How long to wait for another connection to let go of the live DB. Long enough
 # for a write in flight; an open app never lets go, so waiting longer is no help.
 _LOCK_TIMEOUT_S = 5.0
+
+_TEMP_PREFIX = ".wattracker-restore-"
 
 
 class _DatabaseInUse(Exception):
@@ -149,13 +159,26 @@ def _stage(src: str, dest: str) -> None:
     with open(dest, "rb") as f:
         if f.read(16) != b"SQLite format 3\0":
             raise sqlite3.DatabaseError("file is not a SQLite database")
+    with closing(_open_staged(dest)) as conn:
+        _quick_check(conn)
+
+
+def _open_staged(path: str) -> sqlite3.Connection:
     # Backups carry the WAL flag, and even a mode=ro open of one creates -wal
     # and -shm files. immutable=1 does not.
-    uri = read_only_uri(dest) + "&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
-        rows = conn.execute("PRAGMA quick_check").fetchall()
+    return sqlite3.connect(read_only_uri(path) + "&immutable=1", uri=True)
+
+
+def _quick_check(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("PRAGMA quick_check").fetchall()
     if rows != [("ok",)]:
         raise sqlite3.DatabaseError(f"quick_check failed: {rows[0][0]}")
+
+
+def _never_wait(status: int, remaining: int, total: int) -> None:
+    """``Connection.backup`` progress hook: it would retry a locked DB forever."""
+    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        raise _DatabaseInUse
 
 
 @contextmanager
@@ -184,13 +207,78 @@ def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
             ):
                 raise _DatabaseInUse from e
             raise
+        # The app always uses WAL, so there is one journal mode to reason about.
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if mode != "wal":
+            raise sqlite3.OperationalError(f"cannot use WAL mode (got {mode})")
+        # The new data must reach the disk before the old is overwritten.
+        # Without fullfsync, macOS may leave it in the drive's cache.
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA fullfsync=ON")
         yield conn
+
+
+def _check_page_size(new: sqlite3.Connection, conn: sqlite3.Connection) -> None:
+    """SQLite cannot copy between page sizes into a WAL database.
+
+    WatTracker never changes the page size, so this needs a foreign file.
+    """
+    theirs, ours = (c.execute("PRAGMA page_size").fetchone()[0] for c in (new, conn))
+    if theirs != ours:
+        raise sqlite3.DatabaseError(
+            f"the backup has a different page size ({theirs}, not {ours}). Move "
+            "the current database out of the data folder, then try again"
+        )
 
 
 def _fold_wal(conn: sqlite3.Connection) -> None:
     """Move everything committed in the -wal into the main database file."""
     if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-        raise _DatabaseInUse
+        raise sqlite3.OperationalError("the -wal file could not be folded in")
+
+
+def _check_written(conn: sqlite3.Connection) -> None:
+    """Fold the -wal into the restored DB and check what is on disk."""
+    _fold_wal(conn)
+    conn.execute("PRAGMA shrink_memory")  # so the check reads the file, not cache
+    _quick_check(conn)
+
+
+def _install(staged: str, live: str) -> List[str]:
+    """Move ``staged`` to ``live``, which does not exist. Returns files removed."""
+    removed = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = live + suffix
+        if os.path.exists(side):
+            os.remove(side)
+            removed.append(os.path.basename(side))
+    try:
+        # Unlike os.replace, a link never overwrites a DB created meanwhile.
+        os.link(staged, live)
+    except FileExistsError as e:
+        raise _DatabaseInUse from e
+    except OSError:  # a filesystem without hard links
+        if os.path.exists(live):
+            raise _DatabaseInUse
+        os.replace(staged, live)
+    return removed
+
+
+def _discard_snapshot(pre: str, live: str) -> bool:
+    """Drop the backup of a DB that was not changed after all, if safe.
+
+    Kept if a -wal with content remains: the failed write may still be in it.
+    """
+    try:
+        if os.path.getsize(live + "-wal") > 0:
+            return False
+    except OSError:
+        pass
+    try:
+        os.remove(pre)
+    except OSError:
+        return False
+    return True
 
 
 def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
@@ -217,57 +305,67 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
         return 2
 
     chosen = backups[index - 1]
-    # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB
-    # (os.replace would otherwise replace the link instead of the database).
+    # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB.
     live = os.path.realpath(db_path())
 
-    removed = []
+    removed: List[str] = []
     staged = None
+    pre = None
+    written = False
     step = f"backup {chosen['name']} is not usable"
     try:
-        # Same directory as the live DB: os.replace cannot cross filesystems.
+        backup.remove_stale_temp(os.path.dirname(live), _TEMP_PREFIX)
+        # Same directory as the live DB: _install cannot cross filesystems.
         fd, staged = tempfile.mkstemp(
-            prefix=".wattracker-restore-", suffix=".tmp", dir=os.path.dirname(live)
+            prefix=_TEMP_PREFIX, suffix=".tmp", dir=os.path.dirname(live)
         )
         os.close(fd)
         _restrict(staged, 0o600)
         _stage(chosen["path"], staged)
 
-        # Snapshot the current DB before clobbering it, so this restore is itself
-        # reversible. If the live DB does not exist yet there is nothing to
-        # snapshot. A damaged live DB can already fail at the lock.
         if os.path.exists(live):
+            # A damaged live DB can already fail at the lock.
             step = "pre-restore backup failed"
-            with _exclusive(live) as conn:
-                pre = backup.create_backup(
-                    "pre-restore", protect=chosen["path"], src_conn=conn
-                )
+            with closing(_open_staged(staged)) as new, _exclusive(live) as conn:
+                # Leaves the -wal empty, so anything in it after a failure can
+                # only come from the failed write (see _discard_snapshot).
+                _fold_wal(conn)
+                pre = backup.snapshot(conn, "pre-restore", progress=_never_wait)
                 print(f"Saved current database to {os.path.basename(pre)} first.")
                 step = "could not replace the current database"
-                _fold_wal(conn)
-        step = "could not replace the current database"
-        # The -wal/-shm sidecars belong to the DB being replaced; leaving them
-        # would let SQLite re-apply the old data over the restored file. One that
-        # cannot be removed therefore stops the restore.
-        for suffix in ("-wal", "-shm"):
-            side = live + suffix
-            if os.path.exists(side):
-                os.remove(side)
-                removed.append(os.path.basename(side))
-        os.replace(staged, live)
-    except _DatabaseInUse:
-        print(
-            "Refusing to restore: the database is in use by another program.\n"
-            "Quit WatTracker and stop any running WatTracker server, then try "
-            "again.\nThe current database was not changed.",
-            file=sys.stderr,
-        )
-        return 1
+                _check_page_size(new, conn)
+                # All pages in one step, so in one transaction: a failure rolls
+                # it back, and nobody can see or keep a partial copy.
+                new.backup(conn, pages=-1, progress=_never_wait)
+                written = True
+                _check_written(conn)
+        else:
+            step = "could not replace the current database"
+            removed = _install(staged, live)
     except Exception as e:
-        print(
-            f"Refusing to restore: {step}: {e}\nThe current database was not changed.",
-            file=sys.stderr,
-        )
+        if written:
+            print(
+                f"Error: the backup was written, but the final check failed: {e}\n"
+                "The database it replaced is saved in your backups as "
+                f"{os.path.basename(pre)}.",
+                file=sys.stderr,
+            )
+            return 1
+        if pre and _discard_snapshot(pre, live):
+            print(f"Removed {os.path.basename(pre)} again; it is not needed.")
+        if isinstance(e, _DatabaseInUse):
+            print(
+                "Refusing to restore: the database is in use by another program.\n"
+                "Quit WatTracker and stop any running WatTracker server, then try "
+                "again.\nThe current database was not changed.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Refusing to restore: {step}: {e}\n"
+                "The current database was not changed.",
+                file=sys.stderr,
+            )
         return 1
     finally:
         if staged and os.path.exists(staged):
@@ -276,6 +374,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
             except OSError:
                 pass
 
+    backup.prune(protect=chosen["path"])
     print(f"Restored {chosen['name']} -> {os.path.basename(live)}.")
     if removed:
         print(f"Removed stale sidecar file(s): {', '.join(removed)}.")

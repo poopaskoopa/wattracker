@@ -5,12 +5,16 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from contextlib import closing, contextmanager
 
 import pytest
 
 from wattracker import backup, db, restore_backup
 from wattracker.config import db_path
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _server_down():
@@ -27,6 +31,11 @@ def _usernames(path):
         return {r[0] for r in conn.execute("SELECT username FROM users")}
     finally:
         conn.close()
+
+
+def _assert_sound(path):
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
 def test_restore_round_trip_reverts_data(capsys):
@@ -66,7 +75,7 @@ def test_restore_creates_pre_restore_backup():
     assert len(pre) == 1
 
 
-def test_restore_removes_stale_wal_shm():
+def test_restore_ignores_stale_wal_shm():
     db.init_db()
     db.create_user("original", "hash")
     backup.create_backup("manual")
@@ -75,9 +84,13 @@ def test_restore_removes_stale_wal_shm():
     for suffix in ("-wal", "-shm"):
         with open(live + suffix, "wb") as f:
             f.write(b"stale")
-    restore_backup.main(["--restore", "1"], server_check=_server_down)
+    rc = restore_backup.main(["--restore", "1"], server_check=_server_down)
+    assert rc == 0
+    # SQLite rebuilds a leftover -shm, so only a -wal could still do harm.
     assert not os.path.exists(live + "-wal")
-    assert not os.path.exists(live + "-shm")
+    db.create_user("next_start", "hash")
+    assert _usernames(live) == {"original", "next_start"}
+    _assert_sound(live)
 
 
 def test_no_args_lists_backups_and_usage(capsys):
@@ -249,10 +262,11 @@ def test_restore_rejects_unusable_backup_before_touching_anything(damage, capsys
     assert [b["path"] for b in backup.list_backups()] == [chosen]
 
 
-def _python(code):
+def _python(code, *args):
     """Start ``code`` in another process, with the live DB path as argv[1]."""
     return subprocess.Popen(
-        [sys.executable, "-c", code, db_path()],
+        [sys.executable, "-c", code, db_path(), *args],
+        cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -282,23 +296,287 @@ def _crash_with_user_in_wal(name):
     assert name not in users
 
 
-def test_failed_replace_keeps_live_db_including_wal_data(monkeypatch, capsys):
+def _pad(rows=300):
+    """Grow the live DB, so that writing it takes many pages."""
+    with closing(sqlite3.connect(db_path())) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS pad (x BLOB)")
+        conn.executemany(
+            "INSERT INTO pad VALUES (?)", [(os.urandom(3000),) for _ in range(rows)]
+        )
+        conn.commit()
+
+
+def _unpad():
+    with closing(sqlite3.connect(db_path())) as conn:
+        conn.execute("DROP TABLE pad")
+        conn.commit()
+        conn.execute("VACUUM")
+
+
+def _restore_in_child(path, setup):
+    """Run the restore in another process, after ``setup``; returns (rc, stderr)."""
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, signal, sys\n"
+            "from wattracker import backup, restore_backup\n"
+            + setup
+            + "\nsys.exit(restore_backup.main(['--restore', sys.argv[1]],"
+            " server_check=lambda: (False, '')))\n",
+            str(_index_of(path)),
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return child.returncode, child.stderr
+
+
+# From the end of the snapshot on, no file may grow beyond {limit} bytes. With
+# SIG_IGN the write fails with an I/O error; with SIG_DFL the process dies there.
+_LIMIT_WRITES = """
+import resource
+real = backup.snapshot
+def snapshot(*args, **kwargs):
+    path = real(*args, **kwargs)
+    signal.signal(signal.SIGXFSZ, signal.{action})
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    resource.setrlimit(resource.RLIMIT_FSIZE, ({limit}, hard))
+    return path
+backup.snapshot = snapshot
+"""
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="needs RLIMIT_FSIZE")
+
+
+def test_full_disk_mid_write_keeps_live_db_including_wal_data(monkeypatch, capsys):
     db.init_db()
     db.create_user("original", "hash")
+    _pad()
+    chosen = _old_backup("daily")
+    _unpad()
+    _crash_with_user_in_wal("in_wal")
+    real_exclusive = restore_backup._exclusive
+
+    @contextmanager
+    def exclusive(live):
+        with real_exclusive(live) as conn:
+            # As large as the DB is now: SQLite reports "full" part way through.
+            conn.execute("PRAGMA max_page_count=1").fetchall()
+            yield conn
+
+    monkeypatch.setattr(restore_backup, "_exclusive", exclusive)
+    files_before = _data_dir_files()
+    assert _restore(chosen) == 1
+    err = capsys.readouterr().err
+    assert "could not replace the current database" in err
+    assert "full" in err
+    assert "was not changed" in err
+    assert _usernames(db_path()) == {"original", "in_wal"}
+    _assert_sound(db_path())
+    assert _data_dir_files() <= files_before
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+@posix_only
+@pytest.mark.parametrize("limit", [20_000, 500_000, 900_000])
+def test_io_error_mid_write_keeps_live_db_including_wal_data(limit):
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad()
     chosen = _old_backup("daily")
     _crash_with_user_in_wal("in_wal")
 
-    def boom(*a, **k):
-        raise PermissionError("file is in use")
+    rc, err = _restore_in_child(
+        chosen, _LIMIT_WRITES.format(action="SIG_IGN", limit=limit)
+    )
 
-    monkeypatch.setattr(restore_backup.os, "replace", boom)
-    assert _restore(chosen) == 1
-    assert _usernames(db_path()) == {"original", "in_wal"}
-    err = capsys.readouterr().err
-    assert "could not replace the current database: file is in use" in err
+    assert rc == 1
+    assert "could not replace the current database: disk I/O error" in err
     assert "was not changed" in err
-    assert os.path.exists(chosen)
-    assert not [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
+    assert _usernames(db_path()) == {"original", "in_wal"}
+    _assert_sound(db_path())
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
+
+
+@posix_only
+@pytest.mark.parametrize("limit", [20_000, 500_000, 900_000])
+def test_killed_mid_write_keeps_the_old_db_including_wal_data(limit):
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad()
+    chosen = _old_backup("daily")
+    _crash_with_user_in_wal("in_wal")
+
+    rc, _ = _restore_in_child(
+        chosen, _LIMIT_WRITES.format(action="SIG_DFL", limit=limit)
+    )
+
+    assert rc < 0  # killed by the signal
+    assert os.path.getsize(db_path() + "-wal") == limit  # partly written
+    assert _usernames(db_path()) == {"original", "in_wal"}
+    _assert_sound(db_path())
+    newest = backup.list_backups()[0]
+    assert newest["reason"] == "pre-restore"
+    assert _usernames(newest["path"]) == {"original", "in_wal"}
+
+
+@posix_only
+def test_killed_after_the_commit_leaves_the_new_db():
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad()
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    rc, _ = _restore_in_child(
+        chosen,
+        "restore_backup._check_written ="
+        " lambda conn: os.kill(os.getpid(), signal.SIGKILL)",
+    )
+    assert rc < 0
+    assert os.path.getsize(db_path() + "-wal") > 0  # not folded in yet
+    assert _usernames(db_path()) == {"original"}
+    _assert_sound(db_path())
+
+
+def test_failed_final_check_is_not_reported_as_unchanged(monkeypatch, capsys):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+
+    def fail(conn):
+        raise sqlite3.DatabaseError("quick_check failed: simulated")
+
+    monkeypatch.setattr(restore_backup, "_check_written", fail)
+    assert _restore(chosen) == 1
+    out, err = capsys.readouterr()
+    pre = backup.list_backups()[0]
+    assert "the final check failed: quick_check failed: simulated" in err
+    assert pre["name"] in err
+    assert "was not changed" not in err
+    assert "Restored" not in out
+    assert _usernames(pre["path"]) == {"original", "added_later"}
+
+
+def test_final_check_reads_the_restored_file():
+    """Damage on disk must not be hidden by pages still in the cache."""
+    db.init_db()
+    with restore_backup._exclusive(db_path()) as conn:
+        conn.execute("CREATE TABLE extra (x)")
+        restore_backup._check_written(conn)
+        assert os.path.getsize(db_path() + "-wal") == 0  # folded in
+        _scramble_pages(db_path())
+        with pytest.raises(sqlite3.DatabaseError):
+            restore_backup._check_written(conn)
+
+
+def _fail_write(monkeypatch):
+    def fail(*args):
+        raise OSError("simulated")
+
+    monkeypatch.setattr(restore_backup, "_check_page_size", fail)
+
+
+def test_failed_restores_keep_the_pre_restore_history(monkeypatch):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    history = [
+        _old_backup("pre-restore", hours=i)
+        for i in range(backup.RETENTION["pre-restore"])
+    ]
+    before = backup.list_backups()
+    with monkeypatch.context() as m:
+        _fail_write(m)
+        for _ in range(backup.RETENTION["pre-restore"] + 1):
+            assert _restore(chosen) == 1
+            assert backup.list_backups() == before
+    # A success still applies the cap.
+    assert _restore(chosen) == 0
+    assert [os.path.exists(p) for p in history] == [False, True, True, True, True]
+
+
+def test_snapshot_is_kept_when_a_wal_with_content_remains(monkeypatch):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    real_exclusive = restore_backup._exclusive
+
+    @contextmanager
+    def exclusive(live):
+        try:
+            with real_exclusive(live) as conn:
+                yield conn
+        finally:
+            with open(live + "-wal", "wb") as f:
+                f.write(b"left behind")
+
+    monkeypatch.setattr(restore_backup, "_exclusive", exclusive)
+    _fail_write(monkeypatch)
+    assert _restore(chosen) == 1
+    assert [b["reason"] for b in backup.list_backups()] == ["pre-restore", "daily"]
+
+
+@posix_only
+def test_kill_during_the_snapshot_leaves_no_listed_backup():
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad()
+    chosen = _old_backup("daily")
+    _crash_with_user_in_wal("in_wal")
+    # The snapshot is the first file to grow after the lock is taken.
+    rc, _ = _restore_in_child(
+        chosen,
+        "import resource\n"
+        "real = backup.snapshot\n"
+        "def snapshot(*args, **kwargs):\n"
+        "    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
+        "    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]\n"
+        "    resource.setrlimit(resource.RLIMIT_FSIZE, (500_000, hard))\n"
+        "    return real(*args, **kwargs)\n"
+        "backup.snapshot = snapshot\n",
+    )
+    assert rc < 0
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+    assert _usernames(db_path()) == {"original", "in_wal"}
+
+    folders = [backup.backups_dir(), os.path.dirname(os.path.realpath(db_path()))]
+
+    def temp_files():
+        return [
+            os.path.join(folder, name)
+            for folder in folders
+            for name in os.listdir(folder)
+            if name.startswith((".wattracker-backup-", ".wattracker-restore-"))
+        ]
+
+    left = temp_files()
+    assert {os.path.dirname(path) for path in left} == set(folders)
+    # They could belong to a run that is still going, so they stay for an hour.
+    assert _restore(chosen) == 0
+    assert set(temp_files()) == set(left)
+    for path in left:
+        os.utime(path, (time.time() - 3700,) * 2)
+    assert _restore(chosen) == 0
+    assert temp_files() == []
+
+
+def test_failed_snapshot_leaves_nothing_behind(monkeypatch):
+    db.init_db()
+
+    def fail(*args):
+        raise OSError("simulated")
+
+    monkeypatch.setattr(backup, "_restrict", lambda path, mode: None)
+    monkeypatch.setattr(backup.os, "rename", fail)
+    with pytest.raises(OSError, match="simulated"):
+        backup.create_backup("manual")
+    assert os.listdir(backup.backups_dir()) == []
 
 
 # ---------------------------------------------------- a live DB that is in use
@@ -467,36 +745,235 @@ def test_only_busy_and_locked_are_reported_as_in_use(
     assert _usernames(db_path()) == {"original", "added_later"}
 
 
-def test_no_other_connection_can_write_between_snapshot_and_fold(monkeypatch):
+def test_no_other_connection_can_write_during_the_restore(monkeypatch):
     """A commit after the pre-restore snapshot would be in neither file."""
     db.init_db()
     db.create_user("original", "hash")
     chosen = _old_backup("daily")
     blocked = []
 
-    def try_to_write():
-        with closing(sqlite3.connect(db_path(), timeout=0)) as conn:
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
-                conn.execute("DELETE FROM users")
-        blocked.append(True)
+    def guarded(real):
+        def call(*args, **kwargs):
+            for _ in range(2):
+                with closing(sqlite3.connect(db_path(), timeout=0)) as conn:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        conn.execute("DELETE FROM users")
+                blocked.append(real)
+                if len(blocked) % 2:
+                    result = real(*args, **kwargs)
+            return result
 
-    real_backup = backup.create_backup
-    real_fold = restore_backup._fold_wal
+        return call
 
-    def create_backup(*args, **kwargs):
-        try_to_write()
-        path = real_backup(*args, **kwargs)
-        try_to_write()
-        return path
-
-    def fold(conn):
-        real_fold(conn)
-        try_to_write()
-
-    monkeypatch.setattr(backup, "create_backup", create_backup)
-    monkeypatch.setattr(restore_backup, "_fold_wal", fold)
+    for owner, name in (
+        (backup, "snapshot"),
+        (restore_backup, "_check_page_size"),
+        (restore_backup, "_check_written"),
+    ):
+        monkeypatch.setattr(owner, name, guarded(getattr(owner, name)))
     assert _restore(chosen) == 0
-    assert len(blocked) == 3
+    assert len(blocked) == 6
+
+
+# What another process does once it gets hold of the DB. "conn" is open already.
+_WAITERS = {
+    "writes": "for i in range(40):\n"
+    "    conn.execute('INSERT INTO pad VALUES (randomblob(900))'); conn.commit()\n"
+    + _ADD_USER.format(name="waiter"),
+    "starts the app": "conn.close(); db.init_db(); db.create_user('waiter', 'hash')\n",
+}
+
+
+def _start_waiter(then, start_at=0.0):
+    return _python(
+        "import sys, time\n"
+        "from wattracker import db\n"
+        "time.sleep(max(0, float(sys.argv[2]) - time.time()))\n"
+        "print('opening', flush=True)\n"
+        "conn = db.connect(sys.argv[1])\n" + then + "print('done', flush=True)\n",
+        str(start_at),
+    )
+
+
+@pytest.mark.parametrize("then", _WAITERS.values(), ids=_WAITERS)
+@pytest.mark.parametrize("phase", ["snapshot", "_check_page_size", "_check_written"])
+def test_process_that_waited_for_the_lock_gets_the_restored_db(
+    phase, then, monkeypatch
+):
+    """It has the live file open already, so replacing the file corrupted the DB."""
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad()
+    chosen = _old_backup("daily")
+    with closing(sqlite3.connect(chosen)) as conn:
+        # An older backup, which the app migrates on opening it.
+        conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION - 1}")
+    db.create_user("added_later", "hash")
+    _pad(200)
+    owner = backup if phase == "snapshot" else restore_backup
+    real = getattr(owner, phase)
+    waiters = []
+
+    def start_then_run(*args, **kwargs):
+        waiter = _start_waiter(then)
+        waiters.append(waiter)
+        assert waiter.stdout.readline() == "opening\n"
+        time.sleep(0.2)  # let it reach the lock
+        assert waiter.poll() is None
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, phase, start_then_run)
+    try:
+        assert _restore(chosen) == 0
+        out, _ = waiters[0].communicate(timeout=30)
+    finally:
+        for waiter in waiters:
+            waiter.kill()
+            waiter.communicate()
+    assert out == "done\n"
+    _assert_sound(db_path())
+    assert _usernames(db_path()) == {"original", "waiter"}
+    with closing(sqlite3.connect(db_path())) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        rows = conn.execute("SELECT count(*) FROM pad").fetchone()[0]
+    migrated = then == _WAITERS["starts the app"]
+    assert version == db.SCHEMA_VERSION - (not migrated)
+    assert rows == 300 + (0 if migrated else 40)
+
+
+def test_process_opening_the_db_at_any_time_loses_nothing(monkeypatch):
+    """Whatever it commits is in the restored DB or in the pre-restore backup."""
+    db.init_db()
+    db.create_user("original", "hash")
+    _pad(1500)
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    for attempt in range(8):
+        start = time.time() + 0.4
+        # A new name each time: a refused restore leaves the last one in place.
+        name = f"waiter{attempt}"
+        waiter = _start_waiter(
+            "for i in range(40):\n"
+            "    conn.execute('INSERT INTO pad VALUES (randomblob(900))')\n"
+            "    conn.commit()\n" + _ADD_USER.format(name=name),
+            start + attempt * 0.02,
+        )
+        try:
+            time.sleep(max(0, start - time.time()))
+            rc = _restore(chosen)
+            out, _ = waiter.communicate(timeout=30)
+        finally:
+            waiter.kill()
+            waiter.communicate()
+        assert out.endswith("done\n")
+        _assert_sound(db_path())
+        saved = _usernames(db_path())
+        if rc == 0:
+            assert "original" in saved
+            saved |= _usernames(backup.list_backups()[0]["path"])
+        assert name in saved
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "write"])
+def test_locked_db_is_never_waited_for_without_limit(stage, short_lock_wait):
+    """Connection.backup() retries a locked DB forever unless told not to."""
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    # Run without the lock that normally makes this impossible.
+    setup = (
+        "import sqlite3\nfrom contextlib import contextmanager\n"
+        "@contextmanager\n"
+        "def exclusive(live):\n"
+        "    yield sqlite3.connect(live, timeout=0.1)\n"
+        "restore_backup._exclusive = exclusive\n"
+        "restore_backup._fold_wal = lambda conn: None\n"
+    )
+    if stage == "write":
+        setup += (
+            "backup.snapshot = lambda *a, **k: 'none'\n"
+            "restore_backup._check_page_size = lambda *a: None\n"
+        )
+    with restore_backup._exclusive(db_path()):
+        try:
+            rc, err = _restore_in_child(chosen, setup)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the restore waited forever")
+    assert rc == 1
+    assert err == IN_USE
+
+
+def _change(path, *statements):
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+        for statement in statements:
+            conn.execute(statement).fetchall()
+
+
+@pytest.mark.parametrize(
+    "backup_changes, live_changes",
+    [
+        (["PRAGMA auto_vacuum=FULL", "VACUUM"], []),
+        ([], ["PRAGMA auto_vacuum=INCREMENTAL", "VACUUM"]),
+        (["PRAGMA user_version=30"], []),
+        (["CREATE TABLE extra (x)", "INSERT INTO extra VALUES (zeroblob(900000))"], []),
+        ([], ["CREATE TABLE extra (x)", "INSERT INTO extra VALUES (zeroblob(900000))"]),
+    ],
+    ids=["auto-vacuum", "live-auto-vacuum", "old-schema", "larger", "smaller"],
+)
+def test_restore_matches_the_backup_whatever_was_there(backup_changes, live_changes):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    _change(chosen, *backup_changes)
+    _change(db_path(), *live_changes)
+
+    def describe(path):
+        with closing(sqlite3.connect(path)) as conn:
+            pragmas = ("user_version", "auto_vacuum", "page_count", "freelist_count")
+            return list(conn.iterdump()), [
+                conn.execute(f"PRAGMA {name}").fetchone() for name in pragmas
+            ]
+
+    expected = describe(chosen)
+    inode = os.stat(db_path()).st_ino
+    # Open, but holds no lock because it has read nothing yet.
+    with closing(sqlite3.connect(db_path())) as unused:
+        assert _restore(chosen) == 0
+        assert describe(db_path()) == expected
+        assert os.stat(db_path()).st_ino == inode
+        assert unused.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        unused.execute(
+            "INSERT INTO users (username, password_hash, created) "
+            "VALUES ('late', 'hash', '2026-01-01')"
+        )
+        unused.commit()
+    assert _usernames(db_path()) == {"original", "late"}
+    _assert_sound(db_path())
+
+
+def test_other_page_size_is_refused_with_a_way_round(capsys):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    _change(chosen, "PRAGMA page_size=8192", "VACUUM")
+    assert _restore(chosen) == 1
+    err = capsys.readouterr().err
+    assert "different page size (8192, not 4096)" in err
+    assert "was not changed" in err
+    assert _usernames(db_path()) == {"original", "added_later"}
+    os.remove(db_path())
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
+
+
+def test_restore_connection_forces_data_to_disk():
+    db.init_db()
+    with restore_backup._exclusive(db_path()) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone() == (2,)  # FULL
+        assert conn.execute("PRAGMA fullfsync").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("damage", [_truncate, _not_sqlite])
@@ -534,72 +1011,95 @@ def test_restore_over_a_live_db_that_is_not_in_wal_mode():
     assert _usernames(db_path()) == {"original"}
 
 
-def test_undeletable_sidecar_stops_the_restore(monkeypatch):
-    """Windows refuses to delete an open -wal; restoring over it would corrupt."""
-    db.init_db()
-    db.create_user("original", "hash")
-    chosen = _old_backup("daily")
-    db.create_user("added_later", "hash")
-    real_exclusive = restore_backup._exclusive
-    real_remove = os.remove
-    wal = os.path.realpath(db_path()) + "-wal"
-
-    @contextmanager
-    def exclusive(live):
-        with real_exclusive(live) as conn:
-            yield conn
-        open(wal, "wb").close()
-
-    def remove(path):
-        if path == wal:
-            raise PermissionError("in use")
-        real_remove(path)
-
-    monkeypatch.setattr(restore_backup, "_exclusive", exclusive)
-    monkeypatch.setattr(restore_backup.os, "remove", remove)
-    assert _restore(chosen) == 1
-    assert _usernames(db_path()) == {"original", "added_later"}
-
-
-def test_live_db_is_only_ever_changed_by_an_atomic_replace(monkeypatch):
-    db.init_db()
-    db.create_user("original", "hash")
-    chosen = _old_backup("daily")
-    db.create_user("added_later", "hash")
-    seen = {}
-    real_replace = os.replace
-
-    def replace(src, dst):
-        seen["dirs"] = (os.path.dirname(src), os.path.dirname(dst))
-        seen["live"] = _usernames(dst)
-        seen["staged"] = _usernames(src)
-        real_replace(src, dst)
-
-    monkeypatch.setattr(restore_backup.os, "replace", replace)
-    assert _restore(chosen) == 0
-    assert seen["dirs"][0] == seen["dirs"][1]
-    assert seen["live"] == {"original", "added_later"}
-    assert seen["staged"] == {"original"}
-
-
-def test_restore_into_a_missing_live_db():
+# ------------------------------------------------------------- no live DB at all
+def _remove_live_db():
     db.init_db()
     db.create_user("original", "hash")
     chosen = _old_backup("daily")
     os.remove(db_path())
-    with open(db_path() + "-wal", "wb") as f:
-        f.write(b"orphan")
+    return chosen
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_restore_into_a_missing_live_db(hard_links, monkeypatch):
+    chosen = _remove_live_db()
+    if not hard_links:
+
+        def link(src, dst):
+            raise OSError("not supported")
+
+        monkeypatch.setattr(restore_backup.os, "link", link)
+    for suffix in ("-wal", "-shm", "-journal"):
+        with open(db_path() + suffix, "wb") as f:
+            f.write(b"orphan")
     assert _restore(chosen) == 0
-    assert not os.path.exists(db_path() + "-wal")
+    assert _data_dir_files().isdisjoint(
+        os.path.basename(db_path()) + s for s in ("-wal", "-shm", "-journal")
+    )
+    assert not [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
     assert _usernames(db_path()) == {"original"}
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_undeletable_sidecar_stops_the_restore(suffix, monkeypatch, capsys):
+    """SQLite would apply it to the restored file."""
+    chosen = _remove_live_db()
+    side = os.path.realpath(db_path()) + suffix
+    open(side, "wb").close()
+    real_remove = os.remove
+
+    def remove(path):
+        if path == side:
+            raise PermissionError("in use")
+        real_remove(path)
+
+    monkeypatch.setattr(restore_backup.os, "remove", remove)
+    assert _restore(chosen) == 1
+    assert "could not replace the current database" in capsys.readouterr().err
+    assert not os.path.exists(db_path())
+
+
+def test_failed_move_into_place_leaves_nothing_behind(monkeypatch, capsys):
+    chosen = _remove_live_db()
+    before = _data_dir_files()
+
+    def fail(src, dst):
+        raise PermissionError("simulated")
+
+    monkeypatch.setattr(restore_backup.os, "link", fail)
+    monkeypatch.setattr(restore_backup.os, "replace", fail)
+    assert _restore(chosen) == 1
+    assert "could not replace the current database" in capsys.readouterr().err
+    assert _data_dir_files() == before
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_db_created_meanwhile_is_not_overwritten(hard_links, monkeypatch, capsys):
+    chosen = _remove_live_db()
+    real_link = os.link
+
+    def link(src, dst):
+        db.init_db()
+        db.create_user("newcomer", "hash")
+        if not hard_links:
+            raise OSError("not supported")
+        real_link(src, dst)
+
+    monkeypatch.setattr(restore_backup.os, "link", link)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == IN_USE
+    assert _usernames(db_path()) == {"newcomer"}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
-def test_restored_db_is_owner_only():
+@pytest.mark.parametrize("live_exists", [True, False])
+def test_restored_db_is_owner_only(live_exists):
     db.init_db()
     db.create_user("original", "hash")
     chosen = _old_backup("daily")
     os.chmod(chosen, 0o644)
+    if not live_exists:
+        os.remove(db_path())
     assert _restore(chosen) == 0
     assert stat.S_IMODE(os.stat(db_path()).st_mode) == 0o600
 
@@ -616,4 +1116,17 @@ def test_restore_writes_through_a_symlinked_db(tmp_path):
     db.create_user("added_later", "hash")
     assert _restore(chosen) == 0
     assert os.path.islink(link)
+    assert _usernames(real) == {"original"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
+def test_restore_creates_the_missing_target_of_a_symlinked_db(tmp_path):
+    chosen = _remove_live_db()
+    real = tmp_path / "elsewhere" / "real.db"
+    real.parent.mkdir()
+    os.symlink(real, db_path())
+    (tmp_path / "elsewhere" / "real.db-wal").write_bytes(b"orphan")
+    assert _restore(chosen) == 0
+    assert os.path.islink(db_path())
+    assert os.listdir(real.parent) == ["real.db"]
     assert _usernames(real) == {"original"}
