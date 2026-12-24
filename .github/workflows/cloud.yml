@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   # Lightweight change detector so iOS simulator tests only consume a hosted
-  # macOS 26 arm64 runner when iOS, cloud API contract, shared vectors, or the
+  # macOS 26 runner when iOS, cloud API contract, shared vectors, or the
   # relevant workflows change. Runs on Ubuntu and fails closed (ios=true) if a
   # diff base is unavailable.
   changes:
@@ -121,14 +121,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m pytest -q -n auto --dist worksteal
 
-  # Runs on a GitHub-hosted macOS 26 runner with Xcode and iOS Simulator
-  # preinstalled, only when iOS or cloud-contract files change. Job-level
-  # skipping reports a `skipped` check run (which satisfies required status
-  # checks) while avoiding macOS arm64 queue contention on unrelated PRs.
+  # Runs on a GitHub-hosted macOS 26 Intel runner with Xcode 26 and iOS
+  # Simulator preinstalled, only when iOS or cloud-contract files change.
+  # Using the Intel pool avoids the macOS arm64 runner capacity crunch while
+  # job-level skipping reports a `skipped` check run (satisfying required
+  # status checks) on unrelated PRs.
   ios-tests:
     needs: changes
     if: (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.ios == 'true'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - name: Check out source
