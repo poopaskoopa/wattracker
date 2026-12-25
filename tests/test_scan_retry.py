@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from wattracker import auth, db
+from wattracker import server as servermod
 from wattracker.backend.local import LocalBackend
 from wattracker.ingest import importer
 from wattracker.rpc import (
@@ -144,6 +145,135 @@ def test_separated_timeouts_do_not_stop_the_scan(uid, backend, rides):
     assert result["incomplete"] is False
 
 
+@pytest.mark.parametrize("between", ["corrupt", "RpcError"])
+def test_an_answer_between_two_timeouts_resets_the_count(
+    uid, backend, rides, monkeypatch, between
+):
+    timeout = ConnectorTimeout("did not answer")
+    backend.fail = {"ride2.fit": timeout, "ride4.fit": timeout}
+    if between == "RpcError":
+        backend.fail["ride3.fit"] = RpcError("too big")
+    good = importer.parse_fit
+
+    def parse(path):
+        if between == "corrupt" and path.endswith("ride3.fit"):
+            raise ValueError("bad")
+        return good(path)
+
+    monkeypatch.setattr(importer, "parse_fit", parse)
+    result = importer.scan_activities(uid, directory=str(rides))
+    assert result["incomplete"] is False
+    assert _imported(uid) == ["ride1.fit", "ride5.fit"]
+
+
+# --------------------------------- a file that takes the connection with it
+GONE = ConnectorUnavailable("connector disconnected")
+SLOW = ConnectorTimeout("did not answer")
+
+
+@pytest.mark.parametrize("fail", [
+    {"ride2.fit": GONE},
+    {"ride2.fit": SLOW, "ride3.fit": SLOW},
+], ids=["drop", "two timeouts"])
+def test_a_file_that_always_stalls_does_not_block_the_others(
+    uid, backend, rides, fail
+):
+    backend.fail = fail
+    others = [name for name in ALL if name not in fail]
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == ["ride1.fit"]
+    assert first["stopped_at"] == list(fail)[-1]
+
+    second = importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == others
+    assert second["incomplete"] is True, "the stalled file was given up on"
+
+    (rides / "ride6.fit").write_bytes(b"dummy")
+    third = importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == others + ["ride6.fit"]
+    assert third["incomplete"] is True
+
+    backend.fail = {}
+    last = importer.scan_activities(uid, directory=str(rides))
+    assert (last["imported"], last["incomplete"]) == (len(fail), False)
+    assert last["stopped_at"] is None
+    assert not importer._stalled_files[uid]
+
+
+def test_stalled_files_take_turns(uid, backend, rides):
+    """ride2 kills the connection for good; ride3 was only unlucky once."""
+    backend.fail = {"ride2.fit": GONE, "ride3.fit": GONE}
+    importer.scan_activities(uid, directory=str(rides))
+    importer.scan_activities(uid, directory=str(rides))
+    del backend.fail["ride3.fit"]
+    for _ in range(2):
+        importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == ["ride1.fit", "ride3.fit", "ride4.fit", "ride5.fit"]
+
+
+@pytest.mark.parametrize("answer", ["RpcError", "corrupt"])
+def test_a_stalled_file_that_answers_is_no_longer_deferred(
+    uid, backend, rides, monkeypatch, answer
+):
+    backend.fail = {"ride2.fit": GONE}
+    importer.scan_activities(uid, directory=str(rides))
+    assert len(importer._stalled_files[uid]) == 1
+    backend.fail = {"ride2.fit": RpcError("too big")} if answer == "RpcError" else {}
+    if answer == "corrupt":
+        def bad(path):
+            raise ValueError("bad")
+        monkeypatch.setattr(importer, "parse_fit", bad)
+    importer.scan_activities(uid, directory=str(rides))
+    assert not importer._stalled_files[uid]
+
+
+def test_stalled_files_are_kept_per_user(uid, backend, rides):
+    other = db.create_user("other", auth.hash_password("password123"))
+    backend.fail = {"ride2.fit": GONE}
+    importer.scan_activities(uid, directory=str(rides))
+    backend.reads = []
+    importer.scan_activities(other, directory=str(rides))
+    assert backend.reads == ["ride1.fit", "ride2.fit"]
+
+
+def test_stalled_files_are_bounded_and_forgotten_once_unlisted(
+    uid, backend, rides, monkeypatch
+):
+    monkeypatch.setattr(importer, "_MAX_STALLED_FILES", 2)
+    for path in "abc":
+        importer._note_read(uid, path, stalled=True)
+    assert list(importer._stalled_files[uid]) == ["b", "c"]
+    importer.scan_activities(uid, directory=str(rides))
+    assert not importer._stalled_files[uid]
+
+
+def test_a_failed_duplicate_check_still_counts_as_an_import(
+    uid, backend, rides, monkeypatch
+):
+    evaluated = []
+    monkeypatch.setattr(importer, "evaluate_ftp", evaluated.append)
+
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(importer, "link_duplicate_activity", locked)
+    result = importer.scan_activities(uid, directory=str(rides))
+    assert (result["imported"], result["unread"]) == (5, 0)
+    assert evaluated == [uid]
+    assert _cached(uid) == ALL
+
+
+def test_an_assertion_in_our_own_scoring_is_not_a_corrupt_file(
+    uid, backend, rides, monkeypatch
+):
+    def broken(*args):
+        raise AssertionError
+
+    monkeypatch.setattr(importer, "_build_record", broken)
+    assert importer.scan_activities(uid, directory=str(rides))["unread"] == 5
+    assert _cached(uid) == []
+
+
 def test_database_error_while_storing_a_ride_is_retried(
     uid, backend, rides, monkeypatch
 ):
@@ -182,6 +312,7 @@ def test_failing_to_record_a_file_does_not_abort_the_scan(
     KeyError("field"),
     OverflowError("date value out of range"),
     struct.error("unpack requires a buffer"),
+    AssertionError(),
 ], ids=lambda e: type(e).__name__)
 def test_a_corrupt_file_is_cached(uid, backend, rides, monkeypatch, error):
     good = importer.parse_fit
@@ -271,7 +402,7 @@ def test_status_says_the_scan_was_incomplete(client, backend, rides):
     client.post("/activities/rescan", data={"activities_dir": str(rides)})
     status = _wait_done(client)
     assert status["incomplete"] is True
-    assert "after 2 of 5 files (2 imported)" in status["error"]
+    assert "reading ride3.fit, after 2 of 5 files (2 imported)" in status["error"]
     assert (status["imported"], status["skipped"]) == (2, 0)
     assert status["ftp_estimate"] is not None
 
@@ -289,6 +420,63 @@ def test_status_counts_unread_files_apart_from_skipped(client, backend, rides):
     status = _wait_done(client)
     assert (status["imported"], status["skipped"], status["unread"]) == (4, 0, 1)
     assert status["error"] is None
+
+
+def _interrupted(client, backend, rides, fail):
+    _register(client)
+    backend.fail = fail
+    client.post("/activities/rescan", data={"activities_dir": str(rides)})
+    return _wait_done(client)
+
+
+@pytest.mark.parametrize("error", [GONE, RpcError("too big")],
+                         ids=["incomplete", "unread"])
+def test_the_sweep_clears_an_earlier_scans_problem(client, backend, rides, error):
+    before = _interrupted(client, backend, rides, {"ride3.fit": error})
+    assert before["error"] or before["unread"]
+    backend.fail = {}
+    servermod.run_daily_maintenance()
+    after = client.get("/api/scan/status").json()
+    assert (after["error"], after["incomplete"], after["unread"]) == (None, False, 0)
+    assert after["found"] == 5
+
+
+def test_an_interrupted_sweep_keeps_the_earlier_message(client, backend, rides):
+    before = _interrupted(client, backend, rides, {"ride3.fit": GONE})
+    servermod.run_daily_maintenance()
+    assert client.get("/api/scan/status").json() == before
+
+
+def test_a_sweep_that_found_no_folder_keeps_the_earlier_message(
+    client, backend, rides, monkeypatch
+):
+    before = _interrupted(client, backend, rides, {"ride3.fit": GONE})
+    monkeypatch.setattr(importer, "_user_activities_dir",
+                        lambda *a, **k: str(rides / "gone"))
+    servermod.run_daily_maintenance()
+    assert client.get("/api/scan/status").json() == before
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_the_sweep_leaves_a_newer_scans_status_alone(
+    client, backend, rides, monkeypatch, running
+):
+    """``running``: the newer scan was already under way as the sweep began."""
+    _interrupted(client, backend, rides, {"ride3.fit": GONE})
+    uid = db.get_user_by_username("rider")["id"]
+    newer = {"running": running, "error": "newer", "incomplete": True}
+    if running:
+        servermod._scan_status[uid] = newer
+
+    def sweep():
+        newer["running"] = False
+        servermod._scan_status[uid] = newer
+        return {"completed": 0, "scans": {
+            uid: {"incomplete": False, "exists": True}}}
+
+    monkeypatch.setattr(importer, "run_auto_scan", sweep)
+    servermod.run_daily_maintenance()
+    assert client.get("/api/scan/status").json()["error"] == "newer"
 
 
 def test_an_unanswered_rpc_call_is_a_connector_timeout():

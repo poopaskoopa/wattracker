@@ -10,6 +10,7 @@ import re
 import sqlite3
 import struct
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as _ET
 from contextlib import contextmanager
@@ -527,10 +528,10 @@ _FIT_DATA_ERRORS = (
 
 
 @contextmanager
-def _fit_data_errors():
+def _fit_data_errors(*extra):
     try:
         yield
-    except _FIT_DATA_ERRORS as exc:
+    except _FIT_DATA_ERRORS + extra as exc:
         raise FitDataError(str(exc)) from exc
 
 
@@ -550,7 +551,9 @@ def ingest_file(
     ``db.IN_APP_FILENAME_SQL``), and cross-source duplicate linking reads it.
     """
     db.init_db()
-    with _fit_data_errors():
+    # fitdecode also asserts on corrupt bytes. Only here: in our own code a
+    # failed assertion is a bug, not a bad file.
+    with _fit_data_errors(AssertionError):
         parsed = parse_fit(path)
     if not db.activity_is_visible(user_id, parsed.get("start_time")):
         return None
@@ -574,7 +577,13 @@ def ingest_file(
     new_id = db.insert_activity(user_id, record)
     if new_id is not None:
         # The rider may have recorded this same ride in-app at the same time.
-        link_duplicate_activity(user_id, new_id)
+        # The ride is stored by now, so failing to link it is not a failure to
+        # import it; the link-duplicates action can still pair them later.
+        try:
+            link_duplicate_activity(user_id, new_id)
+        except Exception:
+            log.warning("could not check activity %s for a duplicate", new_id,
+                        exc_info=True)
         if ensure_curve:
             from ..metrics import curve_store
             curve_store.ensure(user_id)
@@ -790,6 +799,37 @@ def _user_activities_dir(user_id: int, backend=None) -> Optional[str]:
     return backend.default_activities_dir()
 
 
+# Files whose read last ended in a dropped or silent connector, per user, oldest
+# first. The next scan leaves them until the end: a file too slow to transfer
+# can take the connection down with it every time, and must not cost the rider
+# every ride listed after it. Memory only, because forgetting it is harmless.
+_MAX_STALLED_FILES = 100
+_stalled_files: Dict[int, Dict[str, None]] = {}
+_stalled_lock = threading.Lock()
+
+
+def _stalled_last(user_id: int, files: list) -> list:
+    """``files`` with this user's stalled ones moved to the end."""
+    listed = {entry.path for entry in files}
+    with _stalled_lock:
+        stalled = _stalled_files.get(user_id, {})
+        for path in [p for p in stalled if p not in listed]:
+            del stalled[path]
+        order = {path: i for i, path in enumerate(stalled, start=1)}
+    return sorted(files, key=lambda entry: order.get(entry.path, 0))
+
+
+def _note_read(user_id: int, path: str, stalled: bool) -> None:
+    with _stalled_lock:
+        paths = _stalled_files.setdefault(user_id, {})
+        # Re-added at the back, so several stalled files take turns.
+        paths.pop(path, None)
+        if stalled:
+            paths[path] = None
+            if len(paths) > _MAX_STALLED_FILES:
+                del paths[next(iter(paths))]
+
+
 def scan_activities(
     user_id: int,
     directory: Optional[str] = None,
@@ -806,7 +846,7 @@ def scan_activities(
     A file that could not be read or stored is not recorded, so the next scan
     retries it; it is counted in ``unread``, not ``skipped``. If the connector
     goes away the scan stops there, finishes its work on what it did import,
-    and returns ``incomplete: True``.
+    and returns ``incomplete: True`` with the file it was on as ``stopped_at``.
 
     ``progress`` (optional) is called with incremental field updates so a caller
     can surface live status: once with ``{"total": N}`` after listing, then
@@ -852,6 +892,7 @@ def scan_activities(
 
     unread = 0
     incomplete = False
+    stopped_at = None
     last_timed_out = False
 
     def _remember(entry) -> None:
@@ -864,7 +905,7 @@ def scan_activities(
                         exc_info=True)
 
     seen = db.seen_files(user_id)
-    for entry in listing.files:
+    for entry in _stalled_last(user_id, listing.files):
         found += 1
         prev = seen.get(entry.path)
         if prev is not None and prev[0] == entry.mtime and prev[1] == entry.size:
@@ -881,6 +922,7 @@ def scan_activities(
                     ensure_curve=False,
                 )
         except ConnectorUnavailable as exc:
+            _note_read(user_id, entry.path, stalled=True)
             # One slow file must not hide every file after it, so a single
             # timeout only costs that file. Two in a row is a dead connector.
             if isinstance(exc, ConnectorTimeout) and not last_timed_out:
@@ -892,13 +934,15 @@ def scan_activities(
                 continue
             found -= 1
             incomplete = True
-            log.warning("scan for user %s stopped after %d of %d files: %s",
-                        user_id, found, listing.skipped + len(listing.files),
-                        exc)
+            stopped_at = entry.name
+            log.warning("scan for user %s stopped at %s, after %d of %d files: %s",
+                        user_id, entry.path, found,
+                        listing.skipped + len(listing.files), exc)
             break
         except FitDataError:
             log.info("not a usable .fit file: %s", entry.path, exc_info=True)
             last_timed_out = False
+            _note_read(user_id, entry.path, stalled=False)
             _remember(entry)
             skipped += 1
             _report(processed=found, imported=imported, skipped=skipped)
@@ -910,6 +954,7 @@ def scan_activities(
             log.warning("could not import %s; will retry next scan",
                         entry.path, exc_info=True)
             last_timed_out = False
+            _note_read(user_id, entry.path, stalled=False)
             unread += 1
             _report(processed=found, unread=unread)
             continue
@@ -918,6 +963,7 @@ def scan_activities(
         # rescans skip it without parsing. Keyed by the path as the owning
         # machine sees it.
         last_timed_out = False
+        _note_read(user_id, entry.path, stalled=False)
         _remember(entry)
         if new_id is None:
             skipped += 1
@@ -960,6 +1006,7 @@ def scan_activities(
         "not_offered": listing.skipped,
         "unread": unread,
         "incomplete": incomplete,
+        "stopped_at": stopped_at,
         "completed": completed,
         "directory": directory,
         # Reported by whoever owns the folder. The server cannot answer this
@@ -2414,15 +2461,19 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
     Imports new .fit files from each user's watch folder (their activities_dir
     setting, defaulting to the OS Zwift Activities folder), re-evaluates FTP,
     and matches plan-workout completions. Safe to call repeatedly (idempotent).
+    ``scans`` in the result holds each user's own ``scan_activities`` result.
     """
     db.init_db()
-    totals = {"users": 0, "imported": 0, "completed": 0, "unreachable": 0}
+    scans: Dict[int, dict] = {}
+    totals = {"users": 0, "imported": 0, "completed": 0, "unreachable": 0,
+              "scans": scans}
     for uid in db.all_user_ids():
         totals["users"] += 1
         try:
             # scan_activities gates completion matching (and its own FTP
             # re-eval) on new imports and reports both back.
             result = scan_activities(uid)
+            scans[uid] = result
             totals["imported"] += int(result.get("imported", 0))
             totals["completed"] += int(result.get("completed", 0))
             if result.get("incomplete"):

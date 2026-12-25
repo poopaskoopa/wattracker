@@ -275,6 +275,33 @@ def _scan_status_snapshot(user_id: Optional[int]) -> Optional[dict]:
         return dict(st) if st else None
 
 
+def _finished_scan_statuses() -> "dict[int, dict]":
+    """The status rows of scans that are over, by user, as live objects."""
+    with _scan_lock:
+        return {uid: st for uid, st in _scan_status.items()
+                if not st.get("running")}
+
+
+def _settle_scan_statuses(before: "dict[int, dict]", scans: "dict[int, dict]") -> None:
+    """Replace an earlier scan's failure once the sweep has got through.
+
+    ``before`` was taken as the sweep began. Every interactive scan installs a
+    new status row, so a row that is still the same object belongs to a scan
+    older than the sweep, and anything newer is left alone.
+    """
+    with _scan_lock:
+        for uid, result in scans.items():
+            st = _scan_status.get(uid)
+            if (st is None or st is not before.get(uid)
+                    or result.get("incomplete") or not result.get("exists")):
+                continue
+            if st.get("error") or st.get("unread"):
+                st.update(error=None, incomplete=False, **{
+                    key: result.get(key, 0) for key in
+                    ("found", "imported", "skipped", "not_offered", "unread")
+                })
+
+
 def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
     """Begin an interactive rescan in a daemon thread.
 
@@ -331,6 +358,7 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                 if result.get("incomplete"):
                     st = _scan_status[user_id]
                     st["error"] = _SCAN_INCOMPLETE.format(
+                        stopped_at=result.get("stopped_at"),
                         found=st["found"], total=st["total"],
                         imported=st["imported"],
                     )
@@ -559,7 +587,9 @@ def run_daily_maintenance() -> dict:
     refresh, active-plan reflow and Zwift export sync. Each stage is
     fault-isolated per user.
     """
+    statuses = _finished_scan_statuses()
     totals = importer.run_auto_scan()
+    _settle_scan_statuses(statuses, totals.pop("scans", {}))
     totals["adapted"] = 0
     totals["races"] = 0
     totals["race_skipped"] = 0
@@ -999,9 +1029,10 @@ MAX_ONBOARDING_UPLOAD_FILES = 200
 ONBOARDING_WEIGHT_MIN_KG = WEIGHT_INPUT_MIN_KG
 ONBOARDING_WEIGHT_MAX_KG = WEIGHT_INPUT_MAX_KG
 _SCAN_INCOMPLETE = (
-    "the connector stopped responding after {found} of {total} files "
-    "({imported} imported). Check that the wattracker connector is running on "
-    "the machine where Zwift is installed, then scan again to import the rest."
+    "the connector stopped responding while reading {stopped_at}, after "
+    "{found} of {total} files ({imported} imported). Check that the wattracker "
+    "connector is running on the machine where Zwift is installed, then scan "
+    "again: the other files are tried before this one."
 )
 # Said when the connector goes away mid-wizard. Matches the wording
 # RemoteBackend.validate_dir uses for the same condition, so a rider who
