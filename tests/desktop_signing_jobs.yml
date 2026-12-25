@@ -1,0 +1,232 @@
+# The complete contents of the jobs that hold a desktop signing key, and of the
+# one that decides what ships (#575). tests/test_desktop_signing_boundary.py
+# requires the workflows to match this exactly, comments aside.
+#
+# This is a second copy on purpose. If a test sent you here, the question is not
+# how to make it pass but whether the new step may run beside the Developer ID
+# or Authenticode key. If it may, make the same change here by hand.
+macos-release.yml:
+  sign:
+    needs: build
+    runs-on: macos-latest
+    environment: macos-code-signing
+    timeout-minutes: 45
+    steps:
+    - name: Check out selected source
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Require the tagged commit to be on main
+      shell: bash
+      run: |-
+        set -euo pipefail
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+          echo "The tag points at a commit that is not an ancestor of origin/main." >&2
+          exit 1
+        fi
+    - name: Download the unsigned bundle
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: internal-macos-unsigned-handoff
+        path: handoff
+    - name: Unpack the unsigned bundle
+      run: |-
+        set -euo pipefail
+        mkdir dist
+        tar -xpzf handoff/wattracker-macos-unsigned.tar.gz -C dist
+        if [ "$(ls -A dist)" != "wattracker.app" ] || \
+           [ -L dist/wattracker.app ] || [ ! -d dist/wattracker.app ]; then
+          echo "The hand-off must contain exactly one wattracker.app directory" >&2
+          exit 1
+        fi
+    - name: Import Developer ID certificate into a temporary keychain
+      env:
+        WATTRACKER_MACOS_SIGNING_P12_B64: ${{ secrets.WATTRACKER_MACOS_SIGNING_P12_B64 }}
+        WATTRACKER_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.WATTRACKER_MACOS_SIGNING_P12_PASSWORD }}
+      run: |-
+        set -euo pipefail
+        umask 077
+        if [ -z "${WATTRACKER_MACOS_SIGNING_P12_B64:-}" ] || \
+           [ -z "${WATTRACKER_MACOS_SIGNING_P12_PASSWORD:-}" ]; then
+          echo "Signing material is required; no unsigned artifact will be produced" >&2
+          exit 1
+        fi
+        keychain="$RUNNER_TEMP/wattracker-signing.keychain-db"
+        keychain_password="$(openssl rand -hex 32)"
+        p12="$RUNNER_TEMP/wattracker-signing.p12"
+        trap 'rm -f "$p12"' EXIT
+        echo "WATTRACKER_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+        printf '%s' "$WATTRACKER_MACOS_SIGNING_P12_B64" | base64 --decode > "$p12"
+        security create-keychain -p "$keychain_password" "$keychain"
+        security set-keychain-settings -lut 3600 "$keychain"
+        security unlock-keychain -p "$keychain_password" "$keychain"
+        security import "$p12" -k "$keychain" \
+          -P "$WATTRACKER_MACOS_SIGNING_P12_PASSWORD" \
+          -T /usr/bin/codesign -x
+        security set-key-partition-list -S apple-tool:,apple: \
+          -k "$keychain_password" "$keychain" > /dev/null
+        security list-keychains -d user -s "$keychain" login.keychain-db
+    - name: Sign, notarize and staple the bundle
+      env:
+        WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
+        WATTRACKER_MACOS_NOTARY_KEY_B64: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_B64 }}
+        WATTRACKER_MACOS_NOTARY_KEY_ID: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_ID }}
+        WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
+      run: |-
+        set -euo pipefail
+        packaging/sign-macos-release.sh dist/wattracker.app
+    - name: Stage the DMG from the verified signed bundle
+      run: |-
+        set -euo pipefail
+        name="wattracker-macos-$(uname -m)-signed"
+        mkdir -p release staging
+        ditto dist/wattracker.app "staging/wattracker.app"
+        ln -s /Applications staging/Applications
+        hdiutil create -volname wattracker -srcfolder staging -ov -format UDZO \
+          -quiet "release/$name.dmg"
+        echo "WATTRACKER_RELEASE_DMG=release/$name.dmg" >> "$GITHUB_ENV"
+    - name: Sign, notarize and staple the DMG
+      env:
+        WATTRACKER_MACOS_SIGNING_IDENTITY: ${{ vars.WATTRACKER_MACOS_SIGNING_IDENTITY }}
+        WATTRACKER_MACOS_NOTARY_KEY_B64: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_B64 }}
+        WATTRACKER_MACOS_NOTARY_KEY_ID: ${{ secrets.WATTRACKER_MACOS_NOTARY_KEY_ID }}
+        WATTRACKER_MACOS_NOTARY_ISSUER: ${{ secrets.WATTRACKER_MACOS_NOTARY_ISSUER }}
+      run: |-
+        set -euo pipefail
+        packaging/sign-macos-release.sh "${WATTRACKER_RELEASE_DMG:?no staged DMG}"
+    - name: Checksum the signed DMG
+      run: |-
+        set -euo pipefail
+        dmg="${WATTRACKER_RELEASE_DMG:?no staged DMG}"
+        shasum -a 256 "$dmg" | \
+          awk -v n="$(basename "$dmg")" '{print $1 "  " n}' > "$dmg.sha256"
+    - name: Hand the signed DMG to the verify job
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: internal-macos-signed-candidate
+        path: |
+          release/*.dmg
+          release/*.dmg.sha256
+        if-no-files-found: error
+        retention-days: 7
+    - name: Remove the signing keychain
+      if: always()
+      run: |-
+        security list-keychains -d user -s login.keychain-db || true
+        if [ -n "${WATTRACKER_SIGNING_KEYCHAIN:-}" ]; then
+          security delete-keychain "$WATTRACKER_SIGNING_KEYCHAIN" || true
+        fi
+  verify:
+    needs: sign
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+    - name: Check out the smoke test
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        persist-credentials: false
+    - name: Download the signed DMG
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: internal-macos-signed-candidate
+        path: release
+    - name: Unpack the app from the signed DMG
+      run: |-
+        set -euo pipefail
+        dmg="$(ls release/*.dmg)"
+        (cd release && shasum -a 256 -c "$(basename "$dmg").sha256")
+        mount="$RUNNER_TEMP/wattracker-dmg"
+        mkdir -p "$mount" dist
+        hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+        ditto "$mount/wattracker.app" dist/wattracker.app
+        hdiutil detach "$mount"
+        codesign --verify --deep --strict --verbose=2 dist/wattracker.app
+    - name: Smoke-test the signed application
+      run: python3 packaging/smoke_frozen_macos.py dist/wattracker.app
+    - name: Upload signed artifact only
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: wattracker-macos-signed
+        path: |
+          release/*.dmg
+          release/*.dmg.sha256
+        if-no-files-found: error
+        retention-days: 30
+windows-release.yml:
+  sign:
+    if: ${{ false }}
+    needs: build
+    runs-on: windows-latest
+    environment: windows-code-signing
+    timeout-minutes: 45
+    steps:
+    - name: Check out selected source
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Require the tagged commit to be on main
+      shell: bash
+      run: |-
+        set -euo pipefail
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+          echo "The tag points at a commit that is not an ancestor of origin/main." >&2
+          exit 1
+        fi
+    - name: Download the unsigned binaries
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: internal-windows-unsigned-handoff
+        path: handoff
+    - name: Unpack the unsigned binaries
+      shell: bash
+      run: |-
+        set -euo pipefail
+        mkdir dist
+        tar -xzf handoff/wattracker-windows-unsigned.tar.gz -C dist
+        test -f dist/wattracker/wattracker.exe
+        test -f dist/WattrackerConnector.exe
+    - name: Sign and verify every frozen binary
+      shell: pwsh
+      env:
+        WATTRACKER_SIGNING_PFX_B64: ${{ secrets.WATTRACKER_SIGNING_PFX_B64 }}
+        WATTRACKER_SIGNING_PFX_PASSWORD: ${{ secrets.WATTRACKER_SIGNING_PFX_PASSWORD }}
+        WATTRACKER_SIGNING_THUMBPRINT: ${{ vars.WATTRACKER_SIGNING_THUMBPRINT }}
+      run: |-
+        if ([string]::IsNullOrWhiteSpace($env:WATTRACKER_SIGNING_THUMBPRINT)) {
+          throw "Protected signing thumbprint is required"
+        }
+        & "packaging\sign-windows.ps1" `
+          -ArtifactPath "dist\wattracker" `
+          -ExpectedThumbprint $env:WATTRACKER_SIGNING_THUMBPRINT
+        & "packaging\sign-windows.ps1" `
+          -ArtifactPath "dist\WattrackerConnector.exe" `
+          -ExpectedThumbprint $env:WATTRACKER_SIGNING_THUMBPRINT
+    - name: Package verified signed artifact and checksum
+      shell: pwsh
+      run: |-
+        New-Item -ItemType Directory -Path "release" | Out-Null
+        Compress-Archive -Path "dist\wattracker\*" `
+          -DestinationPath "release\wattracker-windows-x64-signed.zip"
+        $archive = Resolve-Path "release\wattracker-windows-x64-signed.zip"
+        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  wattracker-windows-x64-signed.zip" | `
+          Set-Content -Path "release\wattracker-windows-x64-signed.zip.sha256" -Encoding ascii
+        Copy-Item -LiteralPath "dist\WattrackerConnector.exe" `
+          -Destination "release\WattrackerConnector.exe"
+        $connector = Resolve-Path "release\WattrackerConnector.exe"
+        $connectorHash = (Get-FileHash -LiteralPath $connector -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$connectorHash  WattrackerConnector.exe" | `
+          Set-Content -Path "release\WattrackerConnector.exe.sha256" -Encoding ascii
+    - name: Upload signed artifact only
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: wattracker-windows-x64-signed
+        path: |
+          release/wattracker-windows-x64-signed.zip
+          release/wattracker-windows-x64-signed.zip.sha256
+          release/WattrackerConnector.exe
+          release/WattrackerConnector.exe.sha256
+        if-no-files-found: error
+        retention-days: 30

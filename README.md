@@ -580,9 +580,10 @@ build.
 What stays disabled is deliberate. The Windows *test* job remains gated because
 the full suite already runs on `ubuntu-24.04` in the `Cloud` workflow;
 duplicating it on hosted Windows buys little for the wall time it costs. The
-signed-release workflows (`windows-release.yml`, `macos-release.yml`) fire only
-on a `v*` tag and are gated for want of a code-signing certificate, so every
-shipped binary is still an unsigned local build. The containerized cloud checks
+signed-release workflows fire only on a `v*` tag. `windows-release.yml` is
+disabled for want of a code-signing certificate; `macos-release.yml` is enabled
+but stops at the certificate import until the signing secrets exist. So no
+shipped binary carries a publisher signature yet. The containerized cloud checks
 run on hosted `ubuntu-latest` Linux and build the `linux/amd64` image, verify
 its cloud imports, and report image/base provenance; Azure-backed startup still
 needs a protected deployment environment. Windows executables must be built on
