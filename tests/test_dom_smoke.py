@@ -1526,6 +1526,86 @@ def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
     _assert_clean(console_errors, "/ride sim finish")
 
 
+# A ride socket with no server behind it, so a simulation and a real ride can
+# each be held open, stopped and closed in turn on the same page.
+_FAKE_RIDE_SOCKET_JS = """
+(() => {
+    const Native = window.WebSocket;
+    window.__rideSockets = [];
+    function Fake(url) {
+        this.url = url;
+        this.readyState = Native.OPEN;
+        this.sent = [];
+        window.__rideSockets.push(this);
+    }
+    Fake.prototype.send = function (data) { this.sent.push(data); };
+    Fake.prototype.close = function () {
+        if (this.readyState === Native.CLOSED) return;
+        this.readyState = Native.CLOSED;
+        if (this.onclose) this.onclose({});
+    };
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Fake[k] = Native[k]; });
+    window.WebSocket = Fake;
+})();
+"""
+
+_REAL_STOP_WORDING = (
+    "End the ride now?",
+    "The rest of the workout is discarded and the ride is saved.",
+    "Finishing the ride and saving...",
+)
+_SIM_STOP_WORDING = (
+    "End the simulation now?",
+    "The simulation ends here. Nothing is saved.",
+    "Ending the simulation...",
+)
+
+
+@pytest.mark.parametrize("native_dialog", [True, False])
+def test_ride_stop_wording_says_whether_the_ride_is_saved(
+    page, live_server, console_errors, monkeypatch, native_dialog
+):
+    """Stopping a simulation must not promise a save, and a real ride started
+    afterwards on the same page must get its own wording back."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    confirms = []
+    page.on("dialog", lambda d: (confirms.append(d.message), d.accept()))
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    if not native_dialog:
+        page.evaluate(
+            "document.getElementById('endRideDialog').showModal = undefined")
+
+    rides = [
+        ("#simBtn", True, _SIM_STOP_WORDING),
+        ("#connectBtn", False, _REAL_STOP_WORDING),
+        ("#simBtn", True, _SIM_STOP_WORDING),
+    ]
+    for start, simulated, (title, text, status) in rides:
+        page.click(start)
+        page.wait_for_selector("#stopBtn:not([disabled])")
+        assert page.evaluate(
+            "window.__rideSockets.at(-1).url.includes('sim=1')") is simulated
+        page.click("#stopBtn")
+        if native_dialog:
+            page.wait_for_selector("#endRideDialog[open]")
+            assert page.locator("#endRideDialogTitle").inner_text() == title
+            assert page.locator("#endRideDialogText").inner_text() == text
+            page.click("#endRideConfirmBtn")
+        page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+        assert page.locator("#connectionStatus").inner_text() == status
+        page.evaluate("window.__rideSockets.at(-1).close()")
+        page.wait_for_selector("#stopBtn[disabled]")
+    expected = [] if native_dialog else [
+        f"{title} {text}" for _start, _sim, (title, text, _status) in rides]
+    assert confirms == expected
+    _assert_clean(console_errors, "/ride stop wording")
+
+
 # The ride socket is the only way a "connected" frame reaches the page, and a
 # simulated ride never produces one. This wraps the real WebSocket so the real
 # ride handler receives a real "connected" frame -- carrying the real workout

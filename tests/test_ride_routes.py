@@ -813,6 +813,20 @@ def _simulate_workout(client, workout_id):
         return _drain_until_close(ws)
 
 
+def test_ride_ws_simulated_ramp_test_saves_nothing_and_offers_no_ftp(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    ftp_before = db.ftp_history_list(uid)
+    with client.websocket_connect("/ride/ws?sim=1&type=ramp_test&minutes=30") as ws:
+        frames = _drain_until_close(ws)
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    assert not any("ramp_test" in f for f in frames)
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
 def _ride_on_faked_sensors(client, monkeypatch, query):
     """Pedal briefly on faked hardware, stop, and return the ride's frames."""
     _patch_real_ride(
