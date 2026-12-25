@@ -501,7 +501,10 @@ def test_failed_restores_keep_the_pre_restore_history(monkeypatch):
     assert [os.path.exists(p) for p in history] == [False, True, True, True, True]
 
 
-def test_snapshot_is_kept_when_a_wal_with_content_remains(monkeypatch):
+def test_leftover_wal_is_reported_as_uncertain_and_keeps_the_snapshot(
+    monkeypatch, capsys
+):
+    """After a disk failure the -wal may hold the complete restored DB."""
     db.init_db()
     db.create_user("original", "hash")
     chosen = _old_backup("daily")
@@ -519,7 +522,16 @@ def test_snapshot_is_kept_when_a_wal_with_content_remains(monkeypatch):
     monkeypatch.setattr(restore_backup, "_exclusive", exclusive)
     _fail_write(monkeypatch)
     assert _restore(chosen) == 1
-    assert [b["reason"] for b in backup.list_backups()] == ["pre-restore", "daily"]
+    pre, daily = backup.list_backups()
+    assert (pre["reason"], daily["path"]) == ("pre-restore", chosen)
+    out, err = capsys.readouterr()
+    assert err == (
+        "Error: the restore failed, and may or may not have taken effect: simulated\n"
+        f"The previous database is saved in your backups as {pre['name']}.\n"
+        "Do not open WatTracker yet. Check the disk and its free space, "
+        "then list the backups and run the restore again.\n"
+    )
+    assert "Removed" not in out
 
 
 @posix_only
@@ -1073,6 +1085,52 @@ def test_failed_move_into_place_leaves_nothing_behind(monkeypatch, capsys):
     assert _data_dir_files() == before
 
 
+CREATED_MEANWHILE = (
+    "Refusing to restore: another program created a database during the restore.\n"
+    "Quit that program and check its database before trying again: "
+    "its newest data may be lost.\n"
+)
+
+
+@pytest.mark.parametrize("deletable", [True, False])
+def test_db_created_before_the_leftovers_are_deleted_is_not_called_unchanged(
+    deletable, monkeypatch, capsys
+):
+    """Its -wal is taken for a leftover, so what it committed can be lost."""
+    chosen = _remove_live_db()
+    wal = os.path.realpath(db_path()) + "-wal"
+    real_install = restore_backup._install
+    real_remove = os.remove
+    newcomers = []
+    deleted = []
+
+    def install(staged, live):
+        db.init_db()
+        newcomers.append(db.connect())
+        db.create_user("newcomer", "hash")
+        assert os.path.getsize(wal) > 0
+        return real_install(staged, live)
+
+    def remove(path):
+        if path == wal:
+            if not deletable:  # as on Windows, where the file is open
+                raise PermissionError("in use")
+            deleted.append(path)
+            if os.name == "nt":
+                return
+        real_remove(path)
+
+    monkeypatch.setattr(restore_backup, "_install", install)
+    monkeypatch.setattr(restore_backup.os, "remove", remove)
+    try:
+        assert _restore(chosen) == 1
+    finally:
+        for conn in newcomers:
+            conn.close()
+    assert capsys.readouterr().err == CREATED_MEANWHILE
+    assert bool(deleted) is deletable
+
+
 @pytest.mark.parametrize("hard_links", [True, False])
 def test_db_created_meanwhile_is_not_overwritten(hard_links, monkeypatch, capsys):
     chosen = _remove_live_db()
@@ -1087,7 +1145,7 @@ def test_db_created_meanwhile_is_not_overwritten(hard_links, monkeypatch, capsys
 
     monkeypatch.setattr(restore_backup.os, "link", link)
     assert _restore(chosen) == 1
-    assert capsys.readouterr().err == IN_USE
+    assert capsys.readouterr().err == CREATED_MEANWHILE
     assert _usernames(db_path()) == {"newcomer"}
 
 

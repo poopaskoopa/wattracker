@@ -264,21 +264,18 @@ def _install(staged: str, live: str) -> List[str]:
     return removed
 
 
-def _discard_snapshot(pre: str, live: str) -> bool:
-    """Drop the backup of a DB that was not changed after all, if safe.
+def _write_may_survive(live: str) -> bool:
+    """After a failed write: could the next open still find the new data?
 
-    Kept if a -wal with content remains: the failed write may still be in it.
+    If the disk fails right after the commit record was written, the ``-wal``
+    may hold the complete new database, and SQLite would apply it.
     """
     try:
-        if os.path.getsize(live + "-wal") > 0:
-            return False
-    except OSError:
-        pass
-    try:
-        os.remove(pre)
-    except OSError:
+        return os.path.getsize(live + "-wal") > 0
+    except FileNotFoundError:
         return False
-    return True
+    except OSError:
+        return True
 
 
 def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
@@ -312,6 +309,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     staged = None
     pre = None
     written = False
+    missing = False
     step = f"backup {chosen['name']} is not usable"
     try:
         backup.remove_stale_temp(os.path.dirname(live), _TEMP_PREFIX)
@@ -328,7 +326,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
             step = "pre-restore backup failed"
             with closing(_open_staged(staged)) as new, _exclusive(live) as conn:
                 # Leaves the -wal empty, so anything in it after a failure can
-                # only come from the failed write (see _discard_snapshot).
+                # only come from the failed write (see _write_may_survive).
                 _fold_wal(conn)
                 pre = backup.snapshot(conn, "pre-restore", progress=_never_wait)
                 print(f"Saved current database to {os.path.basename(pre)} first.")
@@ -340,6 +338,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
                 written = True
                 _check_written(conn)
         else:
+            missing = True
             step = "could not replace the current database"
             removed = _install(staged, live)
     except Exception as e:
@@ -351,8 +350,31 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        if pre and _discard_snapshot(pre, live):
-            print(f"Removed {os.path.basename(pre)} again; it is not needed.")
+        if missing and (isinstance(e, _DatabaseInUse) or os.path.exists(live)):
+            # Its -wal may have been deleted as a leftover before it was noticed.
+            print(
+                "Refusing to restore: another program created a database during "
+                "the restore.\nQuit that program and check its database before "
+                "trying again: its newest data may be lost.",
+                file=sys.stderr,
+            )
+            return 1
+        if pre and _write_may_survive(live):
+            print(
+                f"Error: the restore failed, and may or may not have taken effect: {e}\n"
+                "The previous database is saved in your backups as "
+                f"{os.path.basename(pre)}.\n"
+                "Do not open WatTracker yet. Check the disk and its free space, "
+                "then list the backups and run the restore again.",
+                file=sys.stderr,
+            )
+            return 1
+        if pre:
+            try:
+                os.remove(pre)
+                print(f"Removed {os.path.basename(pre)} again; it is not needed.")
+            except OSError:
+                pass
         if isinstance(e, _DatabaseInUse):
             print(
                 "Refusing to restore: the database is in use by another program.\n"
