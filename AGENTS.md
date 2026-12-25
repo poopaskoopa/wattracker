@@ -90,9 +90,9 @@ Name a branch for the work it carries, and cut it from current `main`.
 
 ## Commit identity — set this in every clone and worktree, first thing
 
-This repo is **private**, but its history was deliberately rewritten once to
+This repo is **public**, and its history was deliberately rewritten once to
 strip the owner's personal identity — so treat every commit as if it will be
-published, because making the repo public must not re-expose the address.
+published, because it is, and it must not re-expose the address.
 The machine's *global* git config still
 carries a personal address, so any clone that doesn't override it locally
 re-publishes that address in every commit. This has already happened once.
@@ -396,6 +396,23 @@ assignee and is not on this queue.
 **One iOS issue at a time.** `project.pbxproj` conflicts on almost every
 concurrent edit — see `docs/agent-workflow.md` §4. This is why #258 waited for
 #256 rather than running alongside it.
+
+### Review findings — picked by label, when the owner asks
+
+The December 2026 review is filed as labelled issues under #594. They are not
+part of the numbered queue. Take one only when the owner asks for it, by number
+or by label ("the next `security` issue", "all `sev:high` `area:cloud`").
+
+- **Type:** `security`, `bug`, `performance`. **Severity:** `sev:critical`,
+  `sev:high`, `sev:medium`, `sev:low`. **Area:** `area:cloud`, `area:local`,
+  `area:ios`, `area:android`, `area:ci`.
+- "The next one" means the highest severity that is open, marked `ready` and has
+  no open PR; oldest first on a tie. `area:android` issues are taksmon's.
+- For `security`, check the draft advisories too, because they cannot carry
+  labels: `gh api 'repos/{owner}/{repo}/security-advisories?state=draft'`.
+- **This repo is public. Never describe an exploitable, unfixed weakness in an
+  issue, PR, commit message or branch name.** File it as a draft security
+  advisory instead, and keep the fix PR's wording neutral until it is released.
 
 ### Before starting any iOS issue that already has a PR
 

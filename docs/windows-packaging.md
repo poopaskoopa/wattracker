@@ -463,5 +463,5 @@ Still unobserved, and unchanged by the above:
   a `smoke_frozen_ble.py` step; the installer job does not, and neither proves a
   radio works. That is `docs/windows-ble-validation.md`, which is a manual
   checklist on physical hardware.
-- Like the rest of the workflows, GitHub-authored actions are referenced by
-  moving major tags rather than pinned commit SHAs.
+- `windows.yml` references GitHub-authored actions by moving major tags rather
+  than pinned commit SHAs (#576). `windows-release.yml` pins them.

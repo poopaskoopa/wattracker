@@ -175,18 +175,21 @@ final class MobileScreenDataTests: XCTestCase {
 
     func testCalendarTempoProgressionKeepsDistinctStepsDistinct() {
         let label = "1 x 9min on / 4min easy"
-        let steps = [0.78, 0.55, 0.80, 0.82].enumerated().map {
-            CalendarWorkoutProfileBlock(
-                start: Double($0.offset * 60),
-                end: Double(($0.offset + 1) * 60),
+        let targets: [Double] = [0.78, 0.55, 0.80, 0.82]
+        let steps: [CalendarWorkoutProfileBlock] = targets.enumerated().map { offset, target in
+            let start = Double(offset * 60)
+            let end = Double((offset + 1) * 60)
+            return CalendarWorkoutProfileBlock(
+                start: start,
+                end: end,
                 durationS: 60,
-                targetStart: $0.element,
-                targetEnd: $0.element,
+                targetStart: target,
+                targetEnd: target,
                 kind: "intervals",
                 label: label,
                 text: nil,
                 free: false,
-                segmentIndex: $0.offset
+                segmentIndex: offset
             )
         }
 
@@ -203,13 +206,16 @@ final class MobileScreenDataTests: XCTestCase {
 
     func testCalendarLegacyIntervalsStillGroupWithoutSegmentMarkers() {
         let label = "2 x 1min on / 1min easy"
-        let steps = [0.93, 0.55, 0.93].enumerated().map {
-            CalendarWorkoutProfileBlock(
-                start: Double($0.offset * 60),
-                end: Double(($0.offset + 1) * 60),
+        let targets: [Double] = [0.93, 0.55, 0.93]
+        let steps: [CalendarWorkoutProfileBlock] = targets.enumerated().map { offset, target in
+            let start = Double(offset * 60)
+            let end = Double((offset + 1) * 60)
+            return CalendarWorkoutProfileBlock(
+                start: start,
+                end: end,
                 durationS: 60,
-                targetStart: $0.element,
-                targetEnd: $0.element,
+                targetStart: target,
+                targetEnd: target,
                 kind: "intervals",
                 label: label,
                 text: nil,

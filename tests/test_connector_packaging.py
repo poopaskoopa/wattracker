@@ -324,8 +324,9 @@ def test_the_release_workflow_stays_tag_only_and_hard_disabled():
     """Mirrors test_macos_packaging.py: no certificate, so nothing may run."""
     assert 'tags:\n      - "v*"' in WORKFLOW
     assert "workflow_dispatch" not in WORKFLOW
-    job = WORKFLOW.split("  build-test-sign:\n", 1)[1]
-    assert "    if: ${{ false }}\n" in job.split("\n    steps:", 1)[0]
+    for name in ("build", "sign"):
+        job = WORKFLOW.split(f"\n  {name}:\n", 1)[1]
+        assert "    if: ${{ false }}\n" in job.split("\n    steps:", 1)[0], name
 
 
 def test_the_workflow_builds_smokes_and_signs_the_connector():
