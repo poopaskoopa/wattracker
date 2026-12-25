@@ -397,6 +397,8 @@ def test_installations_are_proven_before_any_is_revoked():
     """The list holds 64 rows and names nobody, so being on it proves nothing."""
     room = "disaster-recovery.md#check-for-room-first"
     before = RUNBOOK.split("## Before you start", 1)[1].split("\n## ", 1)[0]
+    rider = "a **rider** is one WatTracker account on one computer"
+    assert " ".join(before.split()).index(rider) < " ".join(before.split()).index(room)
     assert before.index(room) < before.index("cloud.admin list-installations")
 
     move = RUNBOOK.split("## Part E.", 1)[1].split("\n## ", 1)[0]
@@ -406,10 +408,16 @@ def test_installations_are_proven_before_any_is_revoked():
         "#after-revoking-check-it-was-the-right-one", "cloud.admin revoke-installation",
     )]
     assert order == sorted(order)
+    # A person's account that has not moved yet keeps its live handle.
+    revoke = " ".join(move.split("\n6. ", 1)[1].split())
+    assert "is **not the newest proven handle** of any rider you keep connected" in revoke
+    assert "the latest attempt of **every** rider you keep connected is proven" in revoke
 
+    # Once the names are gone, a desktop that moved can neither revoke nor pair.
     undo = RUNBOOK.split("- **Everything.**", 1)[1].split("\n### ", 1)[0]
     order = [undo.index(text) for text in (
-        "Point this terminal at the Azure hostname", room, "Set `readCustomDomain`",
+        "Point this terminal at the Azure hostname", room, "disaster-recovery.md#lost-or-stolen-phone",
+        "Set the iOS and Android release host", "Set `readCustomDomain`",
         "Part E step 4", "Part E step 5", "Part E step 6", "delete the DNS",
     )]
     assert order == sorted(order)
