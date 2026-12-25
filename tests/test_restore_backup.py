@@ -362,8 +362,8 @@ def test_full_disk_mid_write_keeps_live_db_including_wal_data(monkeypatch, capsy
     real_exclusive = restore_backup._exclusive
 
     @contextmanager
-    def exclusive(live, **kwargs):
-        with real_exclusive(live, **kwargs) as conn:
+    def exclusive(live, *args):
+        with real_exclusive(live, *args) as conn:
             # As large as the DB is now: SQLite reports "full" part way through.
             conn.execute("PRAGMA max_page_count=1").fetchall()
             yield conn
@@ -512,9 +512,9 @@ def test_leftover_wal_is_reported_as_uncertain_and_keeps_the_snapshot(
     real_exclusive = restore_backup._exclusive
 
     @contextmanager
-    def exclusive(live, **kwargs):
+    def exclusive(live, *args):
         try:
-            with real_exclusive(live, **kwargs) as conn:
+            with real_exclusive(live, *args) as conn:
                 yield conn
         finally:
             with open(live + "-wal", "wb") as f:
@@ -897,7 +897,7 @@ def test_locked_db_is_never_waited_for_without_limit(stage, short_lock_wait):
     setup = (
         "import sqlite3\nfrom contextlib import contextmanager\n"
         "@contextmanager\n"
-        "def exclusive(live, **kwargs):\n"
+        "def exclusive(live, *args):\n"
         "    yield sqlite3.connect(live, timeout=0.1)\n"
         "restore_backup._exclusive = exclusive\n"
         "restore_backup._fold_wal = lambda conn: None\n"
@@ -1100,16 +1100,28 @@ def _overfill_retention(chosen):
         )
 
 
-def _start_creator():
+def _start_creator(paused=False):
     """Another process creates the live DB and leaves a commit in its -wal.
 
     Returns once the commit is done. The process keeps the DB open until a line
-    arrives on stdin, then closes it.
+    arrives on stdin, then closes it. With ``paused``, returns once the app has
+    opened the DB, before it creates any tables: see ``_let_it_commit``.
     """
+    pause = (
+        "connect = db.connect\n"
+        "def connect_and_wait(*args, **kwargs):\n"
+        "    conn = connect(*args, **kwargs)\n"
+        "    db.connect = connect\n"
+        "    print('opened', flush=True)\n"
+        "    sys.stdin.readline()\n"
+        "    return conn\n"
+        "db.connect = connect_and_wait\n"
+    )
     child = _python(
         "import sys\n"
         "from wattracker import db\n"
-        "db.init_db()\n"
+        + (pause if paused else "")
+        + "db.init_db()\n"
         "conn = db.connect(sys.argv[1])\n"
         "conn.execute('PRAGMA wal_autocheckpoint=0')\n"
         + _ADD_USER.format(name="newcomer")
@@ -1118,10 +1130,32 @@ def _start_creator():
         "conn.close()\n"
         "print('closed', flush=True)\n"
     )
+    if paused:
+        assert child.stdout.readline() == "opened\n"
+        assert _tables_in_main_file(db_path()) == 0
+        assert os.path.getsize(db_path()) == 4096
+    else:
+        _wait_for_commit(child)
+    return child
+
+
+def _let_it_commit(child):
+    child.stdin.write("go\n")
+    child.stdin.flush()
+    _wait_for_commit(child)
+
+
+def _wait_for_commit(child):
     assert child.stdout.readline() == "committed\n"
     assert os.path.getsize(db_path() + "-wal") > 0
     assert _usernames(db_path()) == {"newcomer"}
-    return child
+
+
+def _tables_in_main_file(path):
+    """How many tables the main file has, without what is in the -wal."""
+    uri = db.read_only_uri(path) + "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        return conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
 
 
 def _end_creator(child, how):
@@ -1454,19 +1488,27 @@ def _empty_live_db():
 
 @pytest.mark.parametrize("creator", ["closes", "is killed", "stays open"])
 @pytest.mark.parametrize("when", ["after the copy", "just before the lock"])
-def test_db_that_was_still_empty_at_the_start_is_kept_once_it_has_content(
-    when, creator, monkeypatch, capsys
+@pytest.mark.parametrize("start", ["empty file", "header page"])
+def test_db_without_tables_at_the_start_is_kept_once_it_has_some(
+    start, when, creator, monkeypatch, capsys
 ):
-    chosen = _empty_live_db()
+    creators = []
+    if start == "empty file":
+        chosen = _empty_live_db()
+    else:
+        chosen = _remove_live_db()
     _overfill_retention(chosen)
     backups_before = _contents(backup.backups_dir())
-    creators = []
+    if start == "header page":
+        creators.append(_start_creator(paused=True))
 
     def create():
-        child = _start_creator()
-        creators.append(child)
+        if creators:
+            _let_it_commit(creators[0])
+        else:
+            creators.append(_start_creator())
         if creator != "stays open":
-            _end_creator(child, creator)
+            _end_creator(creators[0], creator)
 
     with monkeypatch.context() as patch:
         if when == "after the copy":
@@ -1493,15 +1535,19 @@ def test_db_that_was_still_empty_at_the_start_is_kept_once_it_has_content(
 
 
 @pytest.mark.parametrize("creator", ["closes", "is killed"])
-def test_content_of_a_db_that_was_empty_at_the_start_is_not_even_opened(
-    creator, monkeypatch, capsys
+@pytest.mark.parametrize("start", ["empty file", "header page"])
+def test_db_that_got_tables_meanwhile_is_not_even_opened(
+    start, creator, monkeypatch, capsys
 ):
     """Opening it could fold the -wal, though the refusal says "not changed"."""
-    chosen = _empty_live_db()
+    chosen = _empty_live_db() if start == "empty file" else _remove_live_db()
+    child = _start_creator(paused=True) if start == "header page" else None
     created = {}
 
     def create():
-        _end_creator(_start_creator(), creator)
+        if child:
+            _let_it_commit(child)
+        _end_creator(child or _start_creator(), creator)
         for name, data in _contents(os.path.dirname(db_path())).items():
             if name not in _temp_names():
                 created[name] = data
@@ -1510,6 +1556,120 @@ def test_content_of_a_db_that_was_empty_at_the_start_is_not_even_opened(
     assert _restore(chosen) == 1
     assert capsys.readouterr() == ("", CREATED_MEANWHILE)
     assert _contents(os.path.dirname(db_path())) == created
+
+
+def _header_page(page_size, journal_mode):
+    with closing(sqlite3.connect(db_path(), isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA page_size={page_size}")
+        if journal_mode == "wal":
+            conn.execute("PRAGMA journal_mode=WAL").fetchall()
+        else:
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("COMMIT")
+    assert os.path.getsize(db_path()) == page_size
+    assert _tables_in_main_file(db_path()) == 0
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+@pytest.mark.parametrize("page_size", [512, 4096, 65536])
+def test_header_page_of_any_kind_is_a_db_being_created(
+    page_size, journal_mode, monkeypatch, capsys
+):
+    chosen = _remove_live_db()
+    _header_page(page_size, journal_mode)
+
+    def create():
+        with closing(sqlite3.connect(db_path())) as conn:
+            conn.execute("CREATE TABLE users (username)")
+            conn.execute("INSERT INTO users VALUES ('newcomer')")
+            conn.commit()
+
+    with monkeypatch.context() as patch:
+        _during(patch, restore_backup, "_stage", "after", create)
+        assert _restore(chosen) == 1
+    assert capsys.readouterr() == ("", CREATED_MEANWHILE)
+    assert _usernames(db_path()) == {"newcomer"}
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_restore_over_a_header_page_that_gets_no_tables(journal_mode):
+    chosen = _remove_live_db()
+    _header_page(4096, journal_mode)
+    assert _restore(chosen) == 0
+    _assert_sound(db_path())
+    assert _usernames(db_path()) == {"original"}
+
+
+def _assert_restored_with_snapshot(chosen, describe, expected):
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
+    pre = backup.list_backups()[0]
+    assert pre["reason"] == "pre-restore"
+    assert describe(pre["path"]) == expected
+
+
+def test_tables_only_in_the_wal_make_an_ordinary_db():
+    """A crash can leave them beside a main file with just a header page."""
+    chosen = _remove_live_db()
+    child = _python(
+        "import os, sys\n"
+        "from wattracker import db\n"
+        "conn = db.connect(sys.argv[1])\n"
+        "conn.execute('PRAGMA wal_autocheckpoint=0')\n"
+        "conn.execute('CREATE TABLE users (username)')\n"
+        "conn.execute(\"INSERT INTO users VALUES ('in_wal')\")\n"
+        "conn.commit()\n"
+        "os._exit(0)\n"
+    )
+    child.communicate(timeout=30)
+    assert _tables_in_main_file(db_path()) == 0
+    _assert_restored_with_snapshot(chosen, _usernames, {"in_wal"})
+
+
+def test_one_page_db_with_a_schema_is_an_ordinary_db():
+    chosen = _remove_live_db()
+    with closing(sqlite3.connect(db_path())) as conn:
+        conn.execute("CREATE VIEW mine AS SELECT 1")
+    assert os.path.getsize(db_path()) == 4096
+    _assert_restored_with_snapshot(chosen, _tables_in_main_file, 1)
+
+
+def test_db_whose_bytes_cannot_be_read_is_an_ordinary_db(monkeypatch):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    live = os.path.realpath(db_path())
+
+    def refuse(path, *args, **kwargs):
+        if path == live:
+            raise PermissionError("simulated")
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(restore_backup, "open", refuse, raising=False)
+    _assert_restored_with_snapshot(chosen, _usernames, {"original", "added_later"})
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"SQLite format 3\0",
+        b"not a database".ljust(4096, b"\0"),
+        b"SQLite format 3\0".ljust(4096, b"\0"),
+    ],
+    ids=["magic only", "other file", "blank header"],
+)
+def test_file_that_is_not_quite_a_header_page_is_an_ordinary_db(content, capsys):
+    chosen = _remove_live_db()
+    with open(db_path(), "wb") as f:
+        f.write(content)
+    live = os.path.realpath(db_path())
+    assert not restore_backup._has_no_tables(live, len(content))
+    assert _restore(chosen) == 1
+    assert "pre-restore backup failed" in capsys.readouterr().err
+    with open(db_path(), "rb") as f:
+        assert f.read() == content
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")

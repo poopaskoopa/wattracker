@@ -32,11 +32,12 @@ Whether there is a live DB is decided once, before anything else, and never
 again. The steps below are for when there is one. If it goes away meanwhile, the
 restore refuses: opening it does not create an empty one in its place.
 
-SQLite creates a DB as an empty file, so a file that is empty at the start may be
-a DB that another program is just creating. If it has content once it is locked,
-the restore refuses and leaves it alone. A DB that had content at the start is
-not told apart from another one put in its place meanwhile: whatever is there
-once it is locked is saved in step 3 and then replaced.
+A file with no tables at the start is taken for a DB that another program is just
+creating: SQLite starts with an empty file, and WAL mode adds a header page before
+the first table. If it has any once it is locked, the restore refuses and leaves
+it alone. A DB that had tables at the start is not told apart from another one put
+in its place meanwhile: whatever is there once it is locked is saved in step 3 and
+then replaced.
 
 1. Copy the chosen backup to a temp file next to the live DB and check that copy
    (SQLite header + ``PRAGMA quick_check``). The backup itself is never opened.
@@ -95,6 +96,8 @@ ServerCheck = Callable[[], "tuple[bool, str]"]
 _LOCK_TIMEOUT_S = 5.0
 
 _TEMP_PREFIX = ".wattracker-restore-"
+
+_MAGIC = b"SQLite format 3\0"  # what every non-empty SQLite database starts with
 
 
 class _DatabaseInUse(Exception):
@@ -188,7 +191,7 @@ def _stage(src: str, dest: str) -> None:
         os.fsync(fout.fileno())
     # SQLite accepts a zero-byte file as a valid empty database; we must not.
     with open(dest, "rb") as f:
-        if f.read(16) != b"SQLite format 3\0":
+        if f.read(16) != _MAGIC:
             raise sqlite3.DatabaseError("file is not a SQLite database")
     with closing(_open_staged(dest)) as conn:
         _quick_check(conn)
@@ -223,26 +226,49 @@ def _size(live: str) -> Optional[int]:
         return None
 
 
-def _check_still_empty(live: str) -> None:
-    """Raise if ``live``, an empty file at the start, may hold a DB by now.
+def _has_no_tables(live: str, size: int) -> bool:
+    """Whether ``live``, of ``size`` bytes, is a DB without any tables yet.
 
-    Goes by the file size: in a transaction, PRAGMA page_count counts the page
-    that SQLite is about to add to an empty file.
+    True for an empty file or a lone header page. Only reads bytes: opening the
+    DB could change it. Anything doubtful is False, that is, an ordinary DB.
     """
+    if size == 0:
+        return True
+    # First: a commit after this check is noticed once the DB is locked.
+    if _wal_may_hold_data(live):
+        return False
+    try:
+        with open(live, "rb") as f:
+            page = f.read(65537)  # one more than the largest page
+    except OSError:
+        return False
+    page_size = int.from_bytes(page[16:18], "big")
+    return (
+        page[:16] == _MAGIC
+        and len(page) == (65536 if page_size == 1 else page_size)
+        and page[28:32] == b"\0\0\0\1"  # the DB is one page long
+        and page[100:101] == b"\x0d"  # which is the whole schema table
+        and page[103:105] == b"\0\0"  # with no rows
+    )
+
+
+def _check_still_no_tables(live: str) -> None:
+    """Raise if ``live``, which had no tables at the start, may have some now."""
     # First, because SQLite writes to the main file before it writes to a -wal.
     # So a -wal seen here beside a file that is empty below was left behind.
     wal_left = _wal_may_hold_data(live)
-    if os.path.getsize(live):
-        raise _NotInstalled(_CREATED_MEANWHILE)
-    if wal_left:  # SQLite would delete it on opening the empty file
+    size = os.path.getsize(live)
+    if size == 0 and wal_left:  # SQLite would delete it on opening the empty file
         raise _sidecar_refusal(
             f"the database in {os.path.dirname(live)} is empty, but a file that "
             f"belongs to one is still there: {os.path.basename(live)}-wal."
         )
+    if not _has_no_tables(live, size):
+        raise _NotInstalled(_CREATED_MEANWHILE)
 
 
 @contextmanager
-def _exclusive(live: str, was_empty: bool = False) -> Iterator[sqlite3.Connection]:
+def _exclusive(live: str, had_tables: bool = True) -> Iterator[sqlite3.Connection]:
     """Hold the existing ``live`` locked against every other connection, or raise.
 
     A checkpoint alone cannot tell that the DB is in use: with an empty -wal it
@@ -251,11 +277,11 @@ def _exclusive(live: str, was_empty: bool = False) -> Iterator[sqlite3.Connectio
     lock shuts out this process too, so use the yielded connection for all
     access to the live DB.
 
-    ``was_empty``: the file was empty at the start, and must still be.
+    ``had_tables``: if False, ``live`` had none at the start, and must not now.
     """
-    if was_empty:
+    if not had_tables:
         # Before opening it, which could already fold or delete a -wal.
-        _check_still_empty(live)
+        _check_still_no_tables(live)
     # A plain connect would create a missing DB, and SQLite would then delete any
     # -wal beside it.
     uri = read_only_uri(live).replace("?mode=ro", "?mode=rw")
@@ -268,9 +294,11 @@ def _exclusive(live: str, was_empty: bool = False) -> Iterator[sqlite3.Connectio
             # Must come before the first read, which would take a shared lock.
             conn.execute("PRAGMA locking_mode=EXCLUSIVE")
             conn.execute("BEGIN EXCLUSIVE")
-            if was_empty:
-                # Nobody else can write now. The COMMIT adds the first page.
-                _check_still_empty(live)
+            # Nobody else can write from here on.
+            if not had_tables and conn.execute(
+                "SELECT 1 FROM sqlite_master LIMIT 1"
+            ).fetchone():
+                raise _NotInstalled(_CREATED_MEANWHILE)
             conn.execute("COMMIT")
         except sqlite3.OperationalError as e:
             # The low byte is the primary code; the rest is an extended code.
@@ -392,6 +420,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     # Decided first and only here. A DB that appears later is not ours to replace.
     try:
         size = _size(live)
+        had_tables = size is not None and not _has_no_tables(live, size)
     except OSError as e:
         print(
             f"Refusing to restore: could not check for a current database: {e}\n"
@@ -440,7 +469,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
             # A damaged live DB can already fail at the lock.
             step = "pre-restore backup failed"
             with closing(_open_staged(staged)) as new, _exclusive(
-                live, was_empty=size == 0
+                live, had_tables
             ) as conn:
                 # Leaves the -wal empty, so anything in it after a failure can
                 # only come from the failed write (see the handler below).
