@@ -257,6 +257,8 @@ def test_a_ride_starting_between_two_files_defers_the_second(
             assert evaluated == [rider.uid], "the import missed its follow-up"
             assert [os.path.basename(p) for p in db.seen_files(rider.uid)] == [
                 "ride1.fit"]
+            assert not importer._stalled_files[rider.uid]
+            assert not importer._scan_cursors.get(rider.uid)
             assert rider.reads == 1
             stop(ws)
         _until(lambda: len(rider.imported()) == 2, "the second import")
@@ -327,6 +329,7 @@ def test_a_hung_transfer_is_cut_off_for_the_ride(
 ):
     """Also when the scan gave up on it: the connector is still sending it."""
     monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 0.1)
+    monkeypatch.setattr(transfergate, "REDIAL_WAIT_S", 5.0)
     if answered_late:
         from wattracker.backend import remote
         monkeypatch.setattr(remote, "_READ_TIMEOUT_S", 0.05)
