@@ -28,6 +28,10 @@ corrupts the restored DB. Writing in place keeps it one file, so whoever waited
 sees the restored data. All-or-nothing then comes from SQLite's ``-wal``: until
 the commit is on disk, reopening the DB finds the old data.
 
+Whether there is a live DB is decided once, before anything else, and never
+again. The steps below are for when there is one. If it goes away meanwhile, the
+restore refuses: opening it does not create an empty one in its place.
+
 1. Copy the chosen backup to a temp file next to the live DB and check that copy
    (SQLite header + ``PRAGMA quick_check``). The backup itself is never opened.
 2. Lock the live DB exclusively, or refuse because it is in use, and fold its
@@ -41,14 +45,16 @@ the commit is on disk, reopening the DB finds the old data.
    SQLite's backup API, in a single step.
 5. Fold the ``-wal`` into the live DB and check the result.
 
-If there is no live DB, there is nothing to lock, and another program may create
-one at any moment. So this path never overwrites or deletes a file it did not
-make. It refuses, and leaves everything as it was, when:
+If there was no live DB at the start, there is nothing to lock, and another
+program may create one at any moment, even while the backup is being copied and
+checked. So this path never overwrites or deletes a file it did not make. It
+refuses, and leaves everything as it was, when:
 
 * a ``-wal`` / ``-shm`` / ``-journal`` file is there. SQLite would apply it to the
   restored file, and it may be in use or hold the only copy of someone's data.
-* a DB has appeared meanwhile. The temp file is hard-linked into place, which
-  fails if the name is taken, however late that happens.
+* a DB has appeared since the start, whether or not it is still open. The temp
+  file is hard-linked into place, which fails if the name is taken, however early
+  or late that happened.
 * the hard link fails otherwise, for example because the filesystem has none.
   There is no fallback: checking first and then replacing could lose a DB created
   between the two.
@@ -193,9 +199,21 @@ def _never_wait(status: int, remaining: int, total: int) -> None:
         raise _DatabaseInUse
 
 
+def _is_there(live: str) -> bool:
+    """Whether a DB has the name ``live``. Raises ``OSError`` if unknown.
+
+    ``os.path.exists`` would report any error as "not there".
+    """
+    try:
+        os.lstat(live)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 @contextmanager
 def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
-    """Hold ``live`` locked against every other connection, or raise.
+    """Hold the existing ``live`` locked against every other connection, or raise.
 
     A checkpoint alone cannot tell that the DB is in use: with an empty -wal it
     reports success while other connections are still open. In exclusive locking
@@ -203,8 +221,13 @@ def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
     lock shuts out this process too, so use the yielded connection for all
     access to the live DB.
     """
+    # A plain connect would create a missing DB, and SQLite would then delete any
+    # -wal beside it.
+    uri = read_only_uri(live).replace("?mode=ro", "?mode=rw")
     with closing(
-        sqlite3.connect(live, timeout=_LOCK_TIMEOUT_S, isolation_level=None)
+        sqlite3.connect(
+            uri, uri=True, timeout=_LOCK_TIMEOUT_S, isolation_level=None
+        )
     ) as conn:
         try:
             # Must come before the first read, which would take a shared lock.
@@ -331,6 +354,19 @@ def _write_may_survive(live: str) -> bool:
 
 def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     """Restore the 1-based ``index`` backup over the live DB. Returns exit code."""
+    # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB.
+    live = os.path.realpath(db_path())
+    # Decided first and only here. A DB that appears later is not ours to replace.
+    try:
+        had_live = _is_there(live)
+    except OSError as e:
+        print(
+            f"Refusing to restore: could not check for a current database: {e}\n"
+            "Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 1
+
     check = server_check or _server_running
     running, why = check()
     if running:
@@ -353,9 +389,6 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
         return 2
 
     chosen = backups[index - 1]
-    # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB.
-    live = os.path.realpath(db_path())
-
     staged = None
     pre = None
     written = False
@@ -370,7 +403,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
         _restrict(staged, 0o600)
         _stage(chosen["path"], staged)
 
-        if os.path.exists(live):
+        if had_live:
             # A damaged live DB can already fail at the lock.
             step = "pre-restore backup failed"
             with closing(_open_staged(staged)) as new, _exclusive(live) as conn:

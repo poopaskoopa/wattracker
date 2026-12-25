@@ -1085,6 +1085,10 @@ def _contents(folder):
     return found
 
 
+def _temp_names():
+    return [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
+
+
 def _overfill_retention(chosen):
     """Add newer backups, so that any prune would delete one."""
     for i in range(backup.RETENTION["daily"] + 1):
@@ -1290,7 +1294,169 @@ def test_db_created_just_before_publication_is_not_overwritten(
     _assert_sound(db_path())
     assert (rc, out, err) == (1, "", CREATED_MEANWHILE)
     assert _contents(backup.backups_dir()) == backups_before
-    assert not [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
+    assert _temp_names() == []
+
+
+def _during(monkeypatch, owner, name, when, action):
+    """Run ``action`` once, just before or after the first ``owner.name`` call."""
+    real = getattr(owner, name)
+    pending = [action]
+
+    def call(*args, **kwargs):
+        if when == "before" and pending:
+            pending.pop()()
+        result = real(*args, **kwargs)
+        if when == "after" and pending:
+            pending.pop()()
+        return result
+
+    monkeypatch.setattr(owner, name, call)
+
+
+@pytest.mark.parametrize("creator", ["closes", "is killed", "stays open"])
+@pytest.mark.parametrize(
+    "owner, name, when",
+    [
+        (backup, "list_backups", "after"),
+        (backup, "remove_stale_temp", "before"),
+        (restore_backup, "_stage", "before"),
+        (restore_backup, "_stage", "after"),
+    ],
+    ids=["listing", "before-temp", "before-copy", "after-copy"],
+)
+def test_db_created_while_the_copy_is_prepared_is_kept(
+    owner, name, when, creator, monkeypatch, capsys
+):
+    """There was no DB at the start, so none may be overwritten later."""
+    chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    index = _index_of(chosen)
+    backups_before = _contents(backup.backups_dir())
+    data_before = _data_dir_files()
+    creators = []
+
+    def create():
+        child = _start_creator()
+        creators.append(child)
+        if creator != "stays open":
+            _end_creator(child, creator)
+        if creator == "closes":
+            assert _data_dir_files() - data_before <= {
+                os.path.basename(db_path()), *_temp_names()
+            }
+
+    with monkeypatch.context() as patch:
+        _during(patch, owner, name, when, create)
+        touched = _watch_removals(patch)
+        try:
+            rc = restore_backup.restore(index, server_check=_server_down)
+            out, err = capsys.readouterr()
+            assert len(creators) == 1
+            # The live DB itself, not a copy of it in a backup.
+            assert _usernames(db_path()) == {"newcomer"}
+            assert touched == []
+        finally:
+            for child in creators:
+                if child.poll() is None:
+                    _end_creator(child, "closes")
+    assert _usernames(db_path()) == {"newcomer"}
+    _assert_sound(db_path())
+    assert (rc, out, err) == (1, "", CREATED_MEANWHILE)
+    assert _contents(backup.backups_dir()) == backups_before
+    assert _temp_names() == []
+
+
+def test_db_created_during_the_server_check_is_kept(capsys):
+    chosen = _remove_live_db()
+    index = _index_of(chosen)
+
+    def server_check():
+        _end_creator(_start_creator(), "closes")
+        return _server_down()
+
+    assert restore_backup.restore(index, server_check=server_check) == 1
+    assert capsys.readouterr() == ("", CREATED_MEANWHILE)
+    assert _usernames(db_path()) == {"newcomer"}
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
+def test_target_of_a_symlinked_db_created_meanwhile_is_kept(
+    tmp_path, monkeypatch, capsys
+):
+    chosen = _remove_live_db()
+    real = tmp_path / "elsewhere" / "real.db"
+    real.parent.mkdir()
+    os.symlink(real, db_path())
+
+    def create():
+        db.init_db()
+        db.create_user("newcomer", "hash")
+
+    _during(monkeypatch, restore_backup, "_stage", "after", create)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr() == ("", CREATED_MEANWHILE)
+    assert os.readlink(db_path()) == str(real)
+    assert os.listdir(real.parent) == ["real.db"]
+    assert _usernames(real) == {"newcomer"}
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+@pytest.mark.parametrize("wal_left", [True, False])
+def test_db_that_goes_away_meanwhile_is_not_made_up(wal_left, monkeypatch, capsys):
+    """Opening it must not create an empty DB, nor drop a -wal left behind."""
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    live = os.path.realpath(db_path())
+    data_before = _data_dir_files()
+
+    def take_away():
+        os.remove(live)
+        if wal_left:
+            with open(live + "-wal", "wb") as f:
+                f.write(b"orphan")
+
+    with monkeypatch.context() as patch:
+        _during(patch, restore_backup, "_stage", "after", take_away)
+        assert _restore(chosen) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("Refusing to restore: pre-restore backup failed: ")
+    left = {os.path.basename(live) + "-wal"} if wal_left else set()
+    assert _data_dir_files() == data_before - {os.path.basename(live)} | left
+    if wal_left:
+        with open(live + "-wal", "rb") as f:
+            assert f.read() == b"orphan"
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+def test_db_that_cannot_be_looked_for_stops_the_restore(monkeypatch, capsys):
+    """Not being able to tell is not the same as there being no DB."""
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    index = _index_of(chosen)
+    live = os.path.realpath(db_path())
+    before = _contents(os.path.dirname(live))
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path == live:
+            raise PermissionError("simulated")
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_backup.os, "lstat", lstat)
+        assert restore_backup.restore(index, server_check=_server_down) == 1
+    assert capsys.readouterr() == (
+        "",
+        "Refusing to restore: could not check for a current database: simulated\n"
+        "Nothing was changed.\n",
+    )
+    assert _contents(os.path.dirname(live)) == before
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
 
 
 def test_no_overwriting_fallback_without_hard_links(monkeypatch, capsys):
