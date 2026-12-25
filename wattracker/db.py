@@ -31,7 +31,7 @@ from .timeutil import (
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 
 
 def _restrict_db_files(path: str) -> None:
@@ -313,6 +313,21 @@ def _migrate_cloud_sync_endpoints(conn: sqlite3.Connection) -> None:
         )
 
 
+def _retire_rpe_suggestions(conn: sqlite3.Connection) -> None:
+    """v42 -> v43: supersede what the retired RPE feedback left pending.
+
+    The weekly check is the only source of FTP suggestions (#540). A pending
+    'rpe' row never passed its evidence gates or its cap, so it must not be
+    accepted. Only the status and its timestamp change: the row and its
+    evidence stay as history, and no FTP, check or resolved row is touched.
+    """
+    conn.execute(
+        "UPDATE ftp_suggestions SET status='superseded',resolved=? "
+        "WHERE status='pending' AND source='rpe'",
+        (utc_now().isoformat(),),
+    )
+
+
 # In-place migrations: version N -> N+1 statement lists. A database whose
 # version has an unbroken chain here is upgraded without losing live data.
 # (Brand-new tables need no ALTERs - init_db runs _SCHEMA after migrating - but
@@ -549,6 +564,9 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         # override its manual row, dated today.
         lambda conn: _backfill_override_rows(conn),
     ],
+    # Its own version, not part of 39, so that a database that already ran an
+    # earlier revision of #540 is corrected too.
+    42: [_retire_rpe_suggestions],
 }
 
 
@@ -842,8 +860,8 @@ CREATE TABLE IF NOT EXISTS ftp_suggestions (
     status        TEXT NOT NULL DEFAULT 'pending',
     created       TEXT NOT NULL,
     resolved      TEXT,
-    -- 'rpe' (RPE feedback against a manual/measured FTP) or 'weekly' (the
-    -- weekly test-free re-estimation, see ftp_checks).
+    -- 'weekly' (the weekly test-free re-estimation, see ftp_checks) or 'rpe'
+    -- (the retired RPE feedback: history only, never shown or accepted).
     source        TEXT NOT NULL DEFAULT 'rpe',
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
@@ -2998,6 +3016,14 @@ def ftp_history_all(user_id: int, path: Optional[str] = None) -> List[dict]:
 
 _ANY_CHECK = object()
 
+# The only suggestion a rider can see or accept: pending, and filed by a
+# recorded weekly check (``record_ftp_check`` writes both in one transaction).
+_ACTIONABLE_SUGGESTION = (
+    "status='pending' AND source='weekly' AND EXISTS ("
+    "SELECT 1 FROM ftp_checks c WHERE c.suggestion_id=ftp_suggestions.id "
+    "AND c.user_id=ftp_suggestions.user_id AND c.kind='check')"
+)
+
 
 def set_rider_ftp(
     user_id: int,
@@ -3029,9 +3055,10 @@ def set_rider_ftp(
     still that (None: no row yet). Every FTP change writes one. Returns the
     reset row's id otherwise.
 
-    Given ``accept_suggestion_id``, that pending suggestion is marked accepted
-    in the same transaction; if it is no longer pending (not this rider's, or
-    resolved meanwhile) nothing is written and None is returned.
+    Given ``accept_suggestion_id``, that pending weekly suggestion is marked
+    accepted in the same transaction; if it is not actionable (not this
+    rider's, not from a weekly check, or resolved meanwhile) nothing is written
+    and None is returned.
     """
     value = float(watts)
     if not math.isfinite(value) or value <= 0:
@@ -3047,7 +3074,7 @@ def set_rider_ftp(
             return None
         if accept_suggestion_id is not None and conn.execute(
             "UPDATE ftp_suggestions SET status='accepted',resolved=? "
-            "WHERE id=? AND user_id=? AND status='pending'",
+            f"WHERE id=? AND user_id=? AND {_ACTIONABLE_SUGGESTION}",
             (stamp, accept_suggestion_id, user_id),
         ).rowcount != 1:
             conn.rollback()
@@ -4281,11 +4308,12 @@ def _suggestion_row(row: sqlite3.Row) -> dict:
 def pending_ftp_suggestion(
     user_id: int, path: Optional[str] = None
 ) -> Optional[dict]:
-    """The rider's live FTP suggestion, if any."""
+    """The rider's live weekly FTP suggestion, if any."""
     conn = connect(path)
     try:
         row = conn.execute(
-            "SELECT * FROM ftp_suggestions WHERE user_id=? AND status='pending' "
+            "SELECT * FROM ftp_suggestions "
+            f"WHERE user_id=? AND {_ACTIONABLE_SUGGESTION} "
             "ORDER BY id DESC LIMIT 1",
             (user_id,),
         ).fetchone()
@@ -4297,12 +4325,12 @@ def pending_ftp_suggestion(
 def pending_ftp_suggestion_by_id(
     user_id: int, suggestion_id: int, path: Optional[str] = None
 ) -> Optional[dict]:
-    """Return one of this rider's still-pending FTP suggestions."""
+    """Return one of this rider's still-pending weekly FTP suggestions."""
     conn = connect(path)
     try:
         row = conn.execute(
             "SELECT * FROM ftp_suggestions WHERE id=? AND user_id=? "
-            "AND status='pending'",
+            f"AND {_ACTIONABLE_SUGGESTION}",
             (suggestion_id, user_id),
         ).fetchone()
         return _suggestion_row(row) if row else None

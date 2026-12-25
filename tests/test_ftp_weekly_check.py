@@ -808,7 +808,7 @@ def test_v39_migration_adds_ftp_checks_and_suggestion_source(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 43
         assert conn.execute(
             "SELECT source, suggested_ftp FROM ftp_suggestions"
         ).fetchall() == [("rpe", 255.0)]
@@ -1037,9 +1037,15 @@ def test_every_check_supersedes_a_pending_suggestion(user_id):
             (user_id,),
         )
         conn.commit()
-    assert db.pending_ftp_suggestion(user_id) is not None
     row = ftp_check.run_weekly_check(user_id, utc_now())
     assert row["direction"] == "unchanged"
+    assert db.pending_ftp_suggestion(user_id) is None
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM ftp_suggestions WHERE user_id=?",
+                            (user_id,)).fetchone()[0] == "superseded"
+    weekly = _check(user_id, "up", 247.0)["suggestion_id"]
+    assert db.pending_ftp_suggestion(user_id)["id"] == weekly
+    ftp_check.run_weekly_check(user_id, utc_now(), force=True)
     assert db.pending_ftp_suggestion(user_id) is None
 
 
@@ -1167,7 +1173,7 @@ def test_first_cut_v40_database_gains_rpe_feedback_and_checks_work(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 43
         cols = {r[1] for r in conn.execute("PRAGMA table_info(ftp_checks)")}
         assert "rpe_feedback" in cols
         assert conn.execute("SELECT count(*) FROM ftp_checks").fetchone()[0] == 1
@@ -1733,7 +1739,7 @@ def test_v41_database_gains_the_confirm_column(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 43
         assert conn.execute(
             "SELECT ftp_confirm_answered FROM users WHERE id=?", (uid,)
         ).fetchone() == (None,)
