@@ -218,6 +218,11 @@ must be able to reach the app, which Part F prevents
    param restrictIngressToCloudflare = false
    ```
 
+   Keep this file simple: `//` comments, and one `param NAME = VALUE` on each
+   line. The tools stop if they cannot be sure which settings count, for example
+   when a line is inside `/* */`. The exact rules are in
+   [DEPLOY.md](../infra/azure/DEPLOY.md#what-the-parameter-file-may-contain).
+
    Write bare hostnames, without `https://`. The first three go together. If one
    is missing or malformed, the deployment stops before it changes anything.
    From now on keep them in the file: a deployment without
@@ -240,9 +245,14 @@ must be able to reach the app, which Part F prevents
    .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP" --always-deploy
    ```
 
+   You are done when the last line is `cloud deployment completed`. The script
+   prints it only after the read app reports the build it should be running. It
+   waits about two minutes for that.
+
    If it says the deployment **succeeded** but the version could not be
-   confirmed, do not undo anything. Run the check it prints. The app may still
-   have been starting.
+   confirmed, do not undo anything. The app may still be starting. Wait a few
+   minutes, run the check it prints, and compare the commit with the one it
+   names. Running the same deployment command again is safe too.
 
    **Unverified:** that Azure accepts the names with only the TXT records, before
    the CNAME records of Part D exist. If the deployment **failed**, nobody is
@@ -541,7 +551,8 @@ Only start when every desktop and phone works through the new names.
    ```
 
 3. Deploy. The script checks the running version through
-   `cloud.wattracker.com`, because the Azure hostname no longer answers.
+   `cloud.wattracker.com`, because the Azure hostname no longer answers. The
+   last line must be `cloud deployment completed`, as in Part B step 5.
 
    ```sh
    .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP" --always-deploy
@@ -654,19 +665,28 @@ the same minutes. If the 20 requests appear there, assume they count toward the
 
   2. Make the change in `infra/azure/main.local.bicepparam`. Then check that the
      file names the images Azure runs now. After a failed deployment it can hold
-     older ones. This must print `match`, with no error above it:
+     older ones, and deploying it would bring them back. This only reads:
 
      ```sh
-     diff <(for app in read sync; do az containerapp show --name "wattracker-$app" --resource-group "$RESOURCE_GROUP" --query "properties.template.containers[0].image" --output tsv; done) <(for app in read sync; do sed -nE "s/^[[:space:]]*param[[:space:]]+${app}Image[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" infra/azure/main.local.bicepparam; done) && echo match
+     .venv/bin/python scripts/check_running_images.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP"
      ```
 
-     If it does not, the lines starting with `<` are what Azure runs, read app
-     first. Put them in `readImage` and `syncImage`, and check again.
+     The last line must be `match`. **If the last line is anything else, stop.**
+     Do not do steps 4 and 5.
+     - `the parameter file names another image than Azure runs`: it prints what
+       each app runs. If both lines show the same image, put it in `readImage`
+       and `syncImage`.
+     - `the two apps run different images`, or `readImage and syncImage must be
+       the same image reference`: go to
+       [The two apps run different images](#the-two-apps-run-different-images).
+     - Anything else: fix what it names.
+
+     Run this check again after every edit of the file, until it prints `match`.
   3. The file reads `WATTRACKER_CLOUD_SERVER_SECRET` and
      `WATTRACKER_OPERATOR_TOKEN` from this terminal, as the script does. In a new
      window, repeat [Before you start](#before-you-start) until it prints
      `ready`. Never put them in a command.
-  4. Check. Go on only if this prints `Succeeded`.
+  4. Validate. Go on only if this prints `Succeeded`.
 
      ```sh
      az deployment group validate --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
@@ -678,7 +698,8 @@ the same minutes. If the 20 requests appear there, assume they count toward the
      az deployment group create --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
      ```
 
-  6. Check the result: Part F step 4 for the lock (`404` and `401` mean it is
+  6. Run the check from step 2 once more. It must still print `match`. Then check
+     the result: Part F step 4 for the lock (`404` and `401` mean it is
      off), or [Keeping it working](#keeping-it-working) for the ranges. Use the
      script again next time.
 - **Everything.** Do this in order. Phones must stop using the names before the
@@ -701,6 +722,78 @@ the same minutes. If the 20 requests appear there, assume they count toward the
      ```sh
      az containerapp env certificate delete --name wattracker-aca-env --resource-group "$RESOURCE_GROUP" --certificate wattracker-cloudflare-origin
      ```
+
+### The two apps run different images
+
+A deployment that stopped halfway can leave a new image on one app and an old
+one on the other. Do not copy one app's image to the other: neither is known to
+be good. Do not use the emergency steps above until both apps run one published
+build again. Choose that build yourself and deploy it to both.
+
+1. Make sure that no deployment is still going. Continue when this no longer says
+   `Running`.
+
+   ```sh
+   az deployment group show --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --query properties.provisioningState --output tsv
+   ```
+
+2. Find the newest published build. Open that run on GitHub's **Actions** page.
+   Its **Summary** shows the full image, ending in `@sha256:` and 64 characters.
+   Note the commit too.
+
+   ```sh
+   /opt/homebrew/bin/gh run list --workflow cloud-publish.yml --branch main --status success --limit 1 --json headSha,url
+   ```
+
+   ```sh
+   export IMAGE_REF='TODO_FULL_IMAGE_FROM_THE_SUMMARY'
+   ```
+
+3. Check that this repository published it. This must end without an error.
+
+   ```sh
+   cosign verify --certificate-identity-regexp '^https://github\.com/poopaskoopa/wattracker/\.github/workflows/cloud-publish\.yml@refs/heads/main$' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$IMAGE_REF"
+   ```
+
+4. Put that image in both `readImage` and `syncImage`. Then check that it was
+   built from the commit you noted. If GitHub is down and this cannot run, wait
+   for it: an image you cannot check is not worth deploying.
+
+   ```sh
+   .venv/bin/python scripts/check_cloud_image_drift.py infra/azure/main.local.bicepparam --deployment-commit TODO_COMMIT_FROM_STEP_2
+   ```
+
+5. Deploy to both apps. The secrets must be set in this window, as in
+   [Before you start](#before-you-start). Each command must print `Succeeded`
+   before you go on.
+
+   ```sh
+   az deployment group validate --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
+   ```
+
+   ```sh
+   az deployment group create --name wattracker-cloud --resource-group "$RESOURCE_GROUP" --parameters infra/azure/main.local.bicepparam --query properties.provisioningState --output tsv
+   ```
+
+6. Both apps must now be set to that image. This must print `match`:
+
+   ```sh
+   .venv/bin/python scripts/check_running_images.py infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP"
+   ```
+
+7. Both must run it. Each command must show the commit from step 2. If the lock is
+   off and the custom names do not work, use `https://` and the Azure hostnames of
+   `wattracker-read` and `wattracker-sync` from Part D step 1.
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin version --endpoint https://cloud.wattracker.com
+   ```
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin version --endpoint https://sync.wattracker.com
+   ```
+
+Only then go back to `scripts/deploy_cloud.py`.
 
 ## What an error means
 

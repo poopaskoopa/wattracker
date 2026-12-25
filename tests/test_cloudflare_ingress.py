@@ -6,7 +6,11 @@ CI compiles the template but nothing here evaluates it.
 
 import importlib.util
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -328,13 +332,37 @@ def test_the_emergency_deployment_validates_first_and_names_no_secret():
     assert validate.startswith(f"az deployment group validate {common} --query ")
     assert create.startswith(f"az deployment group create --name wattracker-cloud {common} --query ")
     # A failed deployment puts the old pins back, so the file is compared with Azure first.
-    images = next(c for c in commands if "containers[0].image" in c)
-    assert "${app}Image" in images and images.strip().endswith("&& echo match")
-    assert step.index(images) < step.index(validate) < step.index(create)
+    assert _documented_image_check() == (
+        ".venv/bin/python scripts/check_running_images.py "
+        'infra/azure/main.local.bicepparam --resource-group "$RESOURCE_GROUP"'
+    )
+    assert step.index(_documented_image_check()) < step.index(validate) < step.index(create)
+    flat = " ".join(step.split())
+    assert "**If the last line is anything else, stop.**" in flat
+    assert "Run this check again after every edit" in flat
     for command in commands:
         assert "SECRET" not in command and "TOKEN" not in command
     for name in ("WATTRACKER_CLOUD_SERVER_SECRET", "WATTRACKER_OPERATOR_TOKEN", "readImage", "syncImage"):
         assert f"`{name}`" in step, name
+
+
+def test_two_different_images_are_reconciled_from_a_verified_build():
+    """Neither app's image is copied to the other; both are checked afterwards."""
+    section = RUNBOOK.split("### The two apps run different images", 1)[1].split("\n## ", 1)[0]
+    order = [section.index(text) for text in (
+        "gh run list --workflow cloud-publish.yml --branch main --status success",
+        "cosign verify",
+        "check_cloud_image_drift.py infra/azure/main.local.bicepparam --deployment-commit",
+        "az deployment group validate", "az deployment group create",
+        _documented_image_check(),
+    )]
+    assert order == sorted(order)
+    for app in ("wattracker-read", "wattracker-sync"):
+        assert section.index("version --endpoint") > order[-1]
+        assert app in section
+    # The checker prints this name.
+    source = (ROOT / "scripts/check_running_images.py").read_text()
+    assert '\\"The two apps run different images\\"' in source
 
 
 def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():
@@ -390,6 +418,160 @@ def test_the_deployment_runbooks_link_here():
         assert "cloudflare-front-door.md" in path.read_text(), path
 
 
+# --- the image check before an emergency deployment ------------------------
+
+IMAGE_A = "ghcr.io/poopaskoopa/wattracker-cloud@sha256:" + "a" * 64
+IMAGE_B = "ghcr.io/poopaskoopa/wattracker-cloud@sha256:" + "b" * 64
+
+FAKE_AZ = """
+import json, os, sys
+from pathlib import Path
+here = Path(__file__).parent
+with (here / "calls").open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+app = sys.argv[sys.argv.index("--name") + 1]
+code, out = json.loads((here / "answers").read_text())[app]
+sys.stdout.write(out)
+sys.stderr.write("az-diagnostic")
+raise SystemExit(code)
+"""
+
+
+def _pins(read, sync=None):
+    return f"param readImage = '{read}'\nparam syncImage = '{sync or read}'\n"
+
+
+def _documented_image_check():
+    """The command the emergency steps give for comparing the file with Azure."""
+    step = RUNBOOK.split("**The deployment script refuses to run", 1)[1].split("\n- **", 1)[0]
+    before_validate = step.split("az deployment group validate", 1)[0]
+    commands = re.findall(r"```sh\n(.*?)```", before_validate, re.DOTALL)
+    return commands[-1].strip()
+
+
+def _run_image_check(tmp_path, text, read, sync, *, az=True):
+    """Run the documented command in a copy of the checkout, with a fake `az`."""
+    checkout, tools = tmp_path / "checkout", tmp_path / "tools"
+    (checkout / "infra/azure").mkdir(parents=True)
+    (checkout / ".venv/bin").mkdir(parents=True)
+    tools.mkdir()
+    shutil.copytree(ROOT / "scripts", checkout / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    parameters = checkout / "infra/azure/main.local.bicepparam"
+    parameters.write_text("using './main.bicep'\n" + text)
+    before = parameters.read_bytes()
+    (tools / "answers").write_text(json.dumps({"wattracker-read": read, "wattracker-sync": sync}))
+    (tools / "fake_az.py").write_text(FAKE_AZ)
+    python = checkout / ".venv/bin/python"
+    python.write_text(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n")
+    python.chmod(0o755)
+    if az:
+        (tools / "az").write_text(f"#!/bin/sh\nexec '{sys.executable}' '{tools}/fake_az.py' \"$@\"\n")
+        (tools / "az").chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-c", _documented_image_check()], cwd=checkout, text=True,
+        capture_output=True, timeout=60,
+        env={
+            # Without the fake, nothing else on PATH may answer as `az`.
+            "PATH": f"{tools}:/usr/bin:/bin" if az else str(tools),
+            "HOME": str(tmp_path), "RESOURCE_GROUP": "rg",
+        },
+    )
+    assert parameters.read_bytes() == before
+    log = tools / "calls"
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    for call in calls:
+        assert call[:2] == ["containerapp", "show"], call
+        assert call[call.index("--resource-group") + 1] == "rg"
+    return result, calls
+
+
+needs_shell = pytest.mark.skipif(sys.platform == "win32", reason="runs the documented zsh/bash command")
+OK_A, OK_B = (0, IMAGE_A + "\n"), (0, IMAGE_B + "\n")
+
+
+def _refused(result):
+    assert result.returncode != 0, result.stdout
+    assert "match" not in result.stdout + result.stderr
+    assert "az-diagnostic" not in result.stdout + result.stderr
+
+
+@needs_shell
+def test_the_image_check_passes_when_both_apps_run_the_file(tmp_path):
+    result, calls = _run_image_check(tmp_path, _pins(IMAGE_A), OK_A, OK_A)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "match"
+    assert [call[call.index("--name") + 1] for call in calls] == ["wattracker-read", "wattracker-sync"]
+
+
+@needs_shell
+@pytest.mark.parametrize("text", [
+    f"/*\n{_pins(IMAGE_A)}*/\nvar image = '{IMAGE_B}'\nparam readImage = image\nparam syncImage = image\n",
+    f"/*\n{_pins(IMAGE_A)}*/\n{_pins(IMAGE_B)}",
+    f"param notes = '''\n{_pins(IMAGE_A)}'''\n",
+    "extends 'base.bicepparam'\n" + _pins(IMAGE_A),
+    f"param readImage = '{IMAGE_A}'\n",
+    _pins(IMAGE_A, IMAGE_B),
+    "",
+], ids=["commented and variable", "commented and literal", "multi-line string", "inherited",
+        "one missing", "split in the file", "none"])
+def test_the_image_check_refuses_a_file_it_cannot_read_with_certainty(text, tmp_path):
+    result, calls = _run_image_check(tmp_path, text, OK_A, OK_A)
+    _refused(result)
+    assert calls == []
+
+
+@needs_shell
+@pytest.mark.parametrize("read, sync", [
+    (OK_B, OK_A), (OK_A, OK_B), (OK_B, OK_B),
+    ((1, ""), OK_A), (OK_A, (1, "")), (OK_A, (1, IMAGE_A + "\n")), ((1, IMAGE_A + "\n"), OK_A),
+    ((0, ""), OK_A), (OK_A, (0, "")), ((0, ""), (0, "")), ((0, "\n"), (0, "\n")),
+    (OK_A, (0, "None\n")), (OK_A, (0, IMAGE_A + "\n" + IMAGE_A + "\n")),
+    ((0, IMAGE_A + "\n" + IMAGE_A + "\n"), (0, "")),
+    (OK_A, (0, IMAGE_A[:-1] + "\n")), (OK_A, (0, "ghcr.io/poopaskoopa/wattracker-cloud:latest\n")),
+    (OK_A, (0, f"\"{IMAGE_A}\"\n")), (OK_A, (0, IMAGE_A + " extra\n")),
+])
+def test_the_image_check_needs_a_correct_answer_from_each_app(read, sync, tmp_path):
+    result, calls = _run_image_check(tmp_path, _pins(IMAGE_A), read, sync)
+    _refused(result)
+    assert len(calls) <= 2
+
+
+@needs_shell
+def test_the_image_check_says_when_the_apps_run_different_images(tmp_path):
+    result, _calls = _run_image_check(tmp_path, _pins(IMAGE_A), OK_A, OK_B)
+    _refused(result)
+    assert "the two apps run different images" in result.stderr
+    assert IMAGE_A in result.stderr and IMAGE_B in result.stderr
+
+
+@needs_shell
+def test_the_image_check_stops_without_the_azure_cli(tmp_path):
+    result, calls = _run_image_check(tmp_path, _pins(IMAGE_A), OK_A, OK_A, az=False)
+    _refused(result)
+    assert calls == []
+
+
+def test_the_image_check_can_only_read(monkeypatch, tmp_path, capsys):
+    """It has one Azure command, and a stuck one times out."""
+    module = _load("check_running_images")
+    source = (ROOT / "scripts/check_running_images.py").read_text()
+    assert source.count('"az"') == 1
+    assert '"create"' not in source and '"update"' not in source
+
+    def stuck(command, **kwargs):
+        assert command[:3] == ["az", "containerapp", "show"]
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", stuck)
+    path = _params(tmp_path, _pins(IMAGE_A))
+    assert module.main([str(path), "--resource-group", "rg"]) == 1
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("ran az"))
+    monkeypatch.delenv("RESOURCE_GROUP", raising=False)
+    for group in ("", "--all", "a b"):
+        assert module.main([str(path), f"--resource-group={group}"]) == 1
+    assert "match" not in "".join(capsys.readouterr())
+
+
 # --- the tools that call the apps ------------------------------------------
 
 
@@ -411,25 +593,27 @@ LOCKED = (
     "param readCustomDomain = 'cloud.example.com'\nparam syncCustomDomain = 'sync.example.com'\n",
 ])
 def test_deploy_keeps_the_operators_endpoint_when_ingress_is_open(text, tmp_path):
-    assert _load("deploy_cloud")._restricted_read_endpoint(_params(tmp_path, text)) is None
+    assert _load("deploy_cloud")._read_parameters(_params(tmp_path, text)).locked_read_endpoint is None
 
 
 def test_deploy_checks_the_version_through_the_custom_domain_when_locked(tmp_path, monkeypatch):
-    """The Azure host in the operator's shell would 403 and roll the pins back."""
+    """The Azure host in the operator's shell would answer 403."""
     module = _load("deploy_cloud")
     monkeypatch.setenv("WATTRACKER_CLOUD_READ_ENDPOINT", "https://old.example.net")
     monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: "")
     seen = []
 
     def run(command, **kwargs):
-        assert "env" not in kwargs  # the child inherits os.environ
-        seen.append(module.os.environ["WATTRACKER_CLOUD_READ_ENDPOINT"])
-        return module.subprocess.CompletedProcess(command, 0, json.dumps({"commit": "a" * 40}), "")
+        assert "env" not in kwargs
+        seen.append(command[-2:])
+        return subprocess.CompletedProcess(command, 0, json.dumps({"commit": "a" * 40}), "")
 
-    module._run_azure_deployment(_params(tmp_path, LOCKED), "rg", "name")
-    monkeypatch.setattr(module.subprocess, "run", run)
-    assert module._running_commit() == "a" * 40
-    assert seen == ["https://cloud.example.com"]
+    endpoint = module._run_azure_deployment(_params(tmp_path, LOCKED), "rg", "name")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert module._running_commit(endpoint) == "a" * 40
+    assert seen == [["--endpoint", "https://cloud.example.com"]]
+    # The next deployment in this process must not inherit it.
+    assert os.environ["WATTRACKER_CLOUD_READ_ENDPOINT"] == "https://old.example.net"
 
 
 @pytest.mark.parametrize("text", [
@@ -521,8 +705,6 @@ def test_admin_cli_explains_a_403_from_in_front_of_the_app(command, monkeypatch,
 
 
 def _load_migrate():
-    import sys
-
     path = ROOT / "scripts" / "migrate_budget_hook.py"
     spec = importlib.util.spec_from_file_location("migrate_budget_hook_ingress", path)
     module = importlib.util.module_from_spec(spec)

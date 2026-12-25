@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -21,17 +22,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPOSITORY_ROOT = SCRIPT_DIR.parent
 GH_PATH = Path("/opt/homebrew/bin/gh")
 _DEPLOYMENT_PARAMETER = Path("infra/azure/main.local.bicepparam")
+_DEPLOYMENT_NAME = "wattracker-cloud"
 _IMAGE_PATHS = ("Dockerfile.cloud", "wattracker/")
-_PARAM_LINE_RE = re.compile(
-    rb"(?m)^(?P<prefix>[ \t]*param[ \t]+(?P<name>readImage|syncImage)"
-    rb"[ \t]*=[ \t]*)(?P<quote>['\"])(?P<value>[^'\"]*)"
-    rb"(?P=quote)(?P<suffix>[ \t]*(?:\r?\n|$))"
-)
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
-_HOST_RE = re.compile(
-    r"\A(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"
-)
+# After `create`, the old build keeps answering until the new one has started, and
+# an app that was scaled to zero needs about 20 seconds more.
+_CONFIRM_ATTEMPTS = 10
+_CONFIRM_SECONDS = 90.0
+_CONFIRM_PAUSE_SECONDS = 10.0
+_VERSION_TIMEOUT_SECONDS = 45.0  # the admin command itself gives up after 30
 
 
 class DeployError(RuntimeError):
@@ -52,6 +51,7 @@ def _load_drift_checker():
 
 
 drift_checker = _load_drift_checker()
+cloud_parameters = drift_checker.cloud_parameters
 _IMAGE_REF_IN_LOG_RE = re.compile(
     (
         re.escape(drift_checker.IMAGE)
@@ -234,76 +234,34 @@ def _replace_image_pins(path: Path, image_ref: str) -> tuple[bytes, int]:
     except OSError as exc:
         raise DeployError("could not read the deployment parameter file") from exc
 
-    matches = list(_PARAM_LINE_RE.finditer(original))
-    names = [match.group("name").decode("ascii") for match in matches]
-    if sorted(names) != ["readImage", "syncImage"]:
-        raise DeployError("deployment parameter file must define readImage and syncImage once")
-
-    updated = bytearray(original)
-    replacement = image_ref.encode("ascii")
-    for match in reversed(matches):
-        start, end = match.span("value")
-        updated[start:end] = replacement
-    _atomic_write(path, bytes(updated), mode)
+    try:
+        updated = cloud_parameters.replace_images(original, image_ref)
+    except cloud_parameters.ParameterError as exc:
+        raise DeployError(f"cannot use the parameter file: {exc}") from None
+    _atomic_write(path, updated, mode)
     return original, mode
 
 
-def _literal_parameter(text: str, name: str, value_re: str) -> str | None:
-    """A parameter's literal value, or None when the file does not set it."""
-
-    lines = re.findall(rf"(?m)^[ \t]*param[ \t]+{name}\b[^\r\n]*", text)
-    if not lines:
-        return None
-    match = re.fullmatch(
-        rf"[ \t]*param[ \t]+{name}[ \t]*=[ \t]*({value_re})[ \t]*(?://.*)?", lines[0]
-    )
-    if len(lines) != 1 or match is None:
-        raise DeployError(f"the parameter file must set {name} once, to a plain literal")
-    return match.group(1)
-
-
-def _custom_domain(text: str, name: str) -> str | None:
-    """A custom domain parameter as a lower-case hostname, or None when unset."""
-
-    host = (_literal_parameter(text, name, "'[^']*'") or "").strip("'").lower()
-    if host and not _HOST_RE.fullmatch(host):
-        raise DeployError(
-            f"{name} must be a bare hostname such as cloud.example.com, "
-            "without a scheme, port, path or spaces"
-        )
-    return host or None
-
-
-def _restricted_read_endpoint(parameter_file: Path) -> str | None:
-    """The only read endpoint that answers when the file restricts ingress.
-
-    ``None`` when the restriction is off.  With it on, Azure refuses the
-    generated hostname from anywhere but Cloudflare, so the custom domain is
-    the one address the version check below can reach.  Malformed custom
-    domains are refused either way, before Azure sees them.
-    """
+def _read_parameters(parameter_file: Path):
+    """The active settings, or a refusal.  Nothing else interprets the file."""
 
     try:
-        text = parameter_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None  # `az` reports a missing file itself.
-    except (OSError, UnicodeDecodeError) as exc:
-        raise DeployError("could not read the deployment parameter file") from exc
-    read_host = _custom_domain(text, "readCustomDomain")
-    _custom_domain(text, "syncCustomDomain")
-    if _literal_parameter(text, "restrictIngressToCloudflare", "true|false") != "true":
-        return None
-    if read_host is None:
-        raise DeployError("restrictIngressToCloudflare needs readCustomDomain")
-    return f"https://{read_host}"
+        return cloud_parameters.load(parameter_file)
+    except cloud_parameters.ParameterError as exc:
+        raise DeployError(f"cannot use the parameter file: {exc}") from None
 
 
-def _run_azure_deployment(parameter_file: Path, resource_group: str, deployment_name: str) -> None:
-    endpoint = _restricted_read_endpoint(parameter_file)
+def _run_azure_deployment(
+    parameter_file: Path, resource_group: str, deployment_name: str
+) -> str | None:
+    """Validate and create.
+
+    Returns the endpoint for the version check when the file restricts ingress,
+    and ``None`` when the operator's own configured endpoint is the right one.
+    """
+
+    endpoint = _read_parameters(parameter_file).locked_read_endpoint
     if endpoint is not None:
-        # Inherited by the `admin version` child in _running_commit. An Azure
-        # hostname left in the shell would get 403 there.
-        os.environ["WATTRACKER_CLOUD_READ_ENDPOINT"] = endpoint
         print(f"ingress is restricted to Cloudflare; checking the version through {endpoint}")
     common = [
         "--resource-group",
@@ -345,6 +303,7 @@ def _run_azure_deployment(parameter_file: Path, resource_group: str, deployment_
             file=sys.stderr,
         )
         raise
+    return endpoint
 
 
 def _format_azure_commands(
@@ -370,44 +329,96 @@ def _format_azure_commands(
     )
 
 
-def _confirm_running(parameter_file: Path) -> str:
-    """The running commit, or an error saying that the deployment itself worked."""
+def _expected_commit(drift: dict[str, Any]) -> str:
+    """The commit that the pinned image was published from, checked before use."""
 
-    try:
-        return _running_commit()
-    except DeployError as exc:
-        command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
-        endpoint = _restricted_read_endpoint(parameter_file)
-        if endpoint is not None:
-            command += ["--endpoint", endpoint]
-        raise DeployError(
+    commit = drift.get("published_sha")
+    if not isinstance(commit, str) or _COMMIT_RE.fullmatch(commit.lower()) is None:
+        raise DeployError("the commit of the pinned image is unknown; nothing was deployed")
+    return commit.lower()
+
+
+def _confirm_running(expected: str, endpoint: str | None, deploy_command: Sequence[str]) -> None:
+    """Wait for the expected build, or say that the deployment itself worked."""
+
+    version_command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
+    address = "It asks the address in WATTRACKER_CLOUD_READ_ENDPOINT.\n"
+    if endpoint is not None:
+        version_command += ["--endpoint", endpoint]
+        address = ""
+
+    def unconfirmed(reason: str) -> str:
+        return (
             "the Azure deployment SUCCEEDED, but the running version could not be "
-            f"confirmed ({exc}). The parameter file matches what was deployed; do not "
-            f"undo it. Check with:\n  {shlex.join(command)}\n"
-            "If the endpoint it uses is unreachable, pass another with --endpoint."
-        ) from exc
+            f"confirmed ({reason}).\n"
+            "The parameter file matches what was deployed; do not change it back.\n"
+            f"Wait a few minutes, then run:\n  {shlex.join(version_command)}\n"
+            f"{address}It must show this commit:\n  {expected}\n"
+            "To deploy and check again, which is safe, run:\n"
+            f"  {shlex.join(deploy_command)}"
+        )
+
+    deadline = time.monotonic() + _CONFIRM_SECONDS
+    try:
+        for attempt in range(1, _CONFIRM_ATTEMPTS + 1):
+            try:
+                running = _running_commit(endpoint)
+            except DeployError as exc:
+                reason = str(exc)
+            else:
+                if running.lower() == expected:
+                    return
+                reason = (
+                    "the app does not know its own build"
+                    if running == "source"
+                    else "the app still runs another build"
+                )
+            if (
+                attempt == _CONFIRM_ATTEMPTS
+                or time.monotonic() + _CONFIRM_PAUSE_SECONDS >= deadline
+            ):
+                break
+            if attempt == 1:
+                print("Azure deployment done; waiting for the new build to answer")
+            time.sleep(_CONFIRM_PAUSE_SECONDS)
+    except BaseException:
+        print(f"warning: {unconfirmed('the check was interrupted')}", file=sys.stderr)
+        raise
+    raise DeployError(unconfirmed(reason))
 
 
-def _running_commit() -> str:
+def _running_commit(endpoint: str | None = None) -> str:
+    """Ask the read app for its commit, at ``endpoint`` or the configured one."""
+
+    command = [sys.executable, "-m", "wattracker.cloud.admin", "version"]
+    if endpoint is not None:
+        # An argument, not the environment: a later deployment in this process
+        # must not inherit it.
+        command += ["--endpoint", endpoint]
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "wattracker.cloud.admin", "version"],
+            command,
             cwd=REPOSITORY_ROOT,
             capture_output=True,
             text=True,
             check=False,
+            timeout=_VERSION_TIMEOUT_SECONDS,
         )
-    except OSError as exc:
-        raise DeployError("could not run the cloud admin version command") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DeployError("the version check took too long") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DeployError("could not run the version check") from exc
     if result.returncode:
-        raise DeployError("cloud admin version command failed; inspect its diagnostics and retry")
+        raise DeployError("the version check failed")
     try:
         payload = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError) as exc:
-        raise DeployError("cloud admin version command returned invalid data") from exc
+        raise DeployError("the version check returned invalid data") from exc
     commit = payload.get("commit") if isinstance(payload, dict) else None
-    if not isinstance(commit, str) or (commit != "source" and _COMMIT_RE.fullmatch(commit) is None):
-        raise DeployError("cloud admin version command returned invalid data")
+    if not isinstance(commit, str) or (
+        commit != "source" and _COMMIT_RE.fullmatch(commit.lower()) is None
+    ):
+        raise DeployError("the version check returned invalid data")
     return commit
 
 
@@ -422,15 +433,57 @@ def _validate_cli_value(value: str, label: str) -> str:
     return value
 
 
+def _deploy_command(
+    parameter_file: Path, resource_group: str, deployment_name: str
+) -> list[str]:
+    """This deployment again.  ``--always-deploy`` makes it check the build too."""
+
+    try:
+        shown = parameter_file.relative_to(REPOSITORY_ROOT)
+    except ValueError:
+        shown = parameter_file
+    command = [
+        ".venv/bin/python", "scripts/deploy_cloud.py", str(shown),
+        "--resource-group", resource_group,
+    ]
+    if deployment_name != _DEPLOYMENT_NAME:
+        command += ["--deployment-name", deployment_name]
+    return [*command, "--always-deploy"]
+
+
+def _report_completed(
+    expected: str,
+    endpoint: str | None,
+    parameter_file: Path,
+    resource_group: str,
+    deployment_name: str,
+) -> int:
+    """The only place that reports a completed deployment."""
+
+    _confirm_running(
+        expected, endpoint, _deploy_command(parameter_file, resource_group, deployment_name)
+    )
+    print(f"running commit: {expected}")
+    print("cloud deployment completed")
+    return 0
+
+
 def _deploy_existing_pins(
-    parameter_file: Path, resource_group: str, deployment_name: str, *, dry_run: bool
+    parameter_file: Path,
+    resource_group: str,
+    deployment_name: str,
+    drift: dict[str, Any],
+    *,
+    dry_run: bool,
 ) -> int:
     """Validate and create with the image pins already in the file.
 
     Used only by ``--always-deploy``: a template or parameter change (for
     example a new ``budgetHookPrincipalId`` after the #339 Function recreation)
     must reach Azure even when no image re-pin is needed.  The parameter file
-    is not modified on this path, so there is nothing to restore.
+    is not modified on this path, so there is nothing to restore.  The build to
+    expect is the one the pins name: after documentation changes, ``main`` is ahead
+    of it.
     """
 
     if dry_run:
@@ -441,10 +494,11 @@ def _deploy_existing_pins(
         print(validate_command)
         print(create_command)
         return 0
-    _run_azure_deployment(parameter_file, resource_group, deployment_name)
-    running = _confirm_running(parameter_file)
-    print(f"cloud deployment completed; running commit: {running}")
-    return 0
+    expected = _expected_commit(drift)
+    endpoint = _run_azure_deployment(parameter_file, resource_group, deployment_name)
+    return _report_completed(
+        expected, endpoint, parameter_file, resource_group, deployment_name
+    )
 
 
 def deploy(
@@ -468,6 +522,8 @@ def deploy(
         if dry_run
         else _require_clean_main(parameter_file)
     )
+    # Before GitHub, Azure or the running app is asked anything.
+    _read_parameters(parameter_file)
     initial = _check_drift(parameter_file)
     main_sha = str(initial["main_sha"]).lower()
     if local_head != main_sha:
@@ -483,9 +539,10 @@ def deploy(
         if always_deploy:
             print("cloud image is current; --always-deploy keeps the existing image pins")
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, dry_run=dry_run
+                parameter_file, resource_group, deployment_name, initial, dry_run=dry_run
             )
         print("cloud image is current; no deployment needed")
+        print("this compares the parameter file only; --always-deploy also checks the running app")
         return 0
 
     changed = _changed_paths(initial["published_sha"], main_sha)
@@ -503,7 +560,7 @@ def deploy(
                 "existing image pins"
             )
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, dry_run=dry_run
+                parameter_file, resource_group, deployment_name, initial, dry_run=dry_run
             )
         print("drift contains no image changes; docs/tests/infra-only drift needs no deployment")
         return 0
@@ -535,12 +592,13 @@ def deploy(
         confirmed = _check_drift(parameter_file, deployment_commit=main_sha)
         if confirmed["main_ahead"] or confirmed["main_behind"]:
             raise DeployError("updated image did not reconcile the cloud image drift")
-        _run_azure_deployment(parameter_file, resource_group, deployment_name)
-        # Azure runs the new pins now, so nothing below may put the old ones back.
+        expected = _expected_commit(confirmed)
+        endpoint = _run_azure_deployment(parameter_file, resource_group, deployment_name)
+        # Azure has the new pins now, so nothing below may put the old ones back.
         updated = False
-        running = _confirm_running(parameter_file)
-        print(f"cloud deployment completed; running commit: {running}")
-        return 0
+        return _report_completed(
+            expected, endpoint, parameter_file, resource_group, deployment_name
+        )
     except BaseException:
         if updated and original is not None and mode is not None:
             _atomic_write(parameter_file, original, mode)
@@ -556,7 +614,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _ArgumentParser(description=__doc__)
     parser.add_argument("parameter_file", type=Path)
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP", ""))
-    parser.add_argument("--deployment-name", default="wattracker-cloud")
+    parser.add_argument("--deployment-name", default=_DEPLOYMENT_NAME)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--always-deploy",

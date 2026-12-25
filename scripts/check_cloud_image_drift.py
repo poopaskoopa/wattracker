@@ -2,6 +2,7 @@
 """Check that the deployed cloud image was published from the intended commit."""
 
 import argparse
+import importlib.util
 import json
 import re
 import subprocess
@@ -11,13 +12,25 @@ from pathlib import Path
 IMAGE = "ghcr.io/poopaskoopa/wattracker-cloud"
 REPOSITORY = "poopaskoopa/wattracker"
 WORKFLOW = "cloud-publish.yml"
-_PARAM_RE = re.compile(r"^\s*param\s+(readImage|syncImage)\s*=\s*(['\"])(.*?)\2\s*$")
 _IMAGE_RE = re.compile(rf"^{re.escape(IMAGE)}@sha256:([0-9a-fA-F]{{64}})$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class DriftError(Exception):
     """A safe, user-facing checker failure."""
+
+
+def _load_cloud_parameters():
+    """The module beside this file, however this file itself was loaded."""
+
+    path = Path(__file__).resolve().parent / "cloud_parameters.py"
+    spec = importlib.util.spec_from_file_location("cloud_parameters", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cloud_parameters = _load_cloud_parameters()
 
 
 def run_gh(args):
@@ -33,25 +46,18 @@ def run_gh(args):
 
 
 def read_image_reference(parameter_file):
-    values = {}
-    counts = {"readImage": 0, "syncImage": 0}
     try:
-        lines = Path(parameter_file).read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise DriftError(f"cannot read parameter file: {exc.strerror or 'I/O error'}") from exc
-    for line in lines:
-        match = _PARAM_RE.match(line)
-        if match:
-            values[match.group(1)] = match.group(3)
-            counts[match.group(1)] += 1
-    if set(values) != {"readImage", "syncImage"} or any(count != 1 for count in counts.values()):
+        parameters = cloud_parameters.load(parameter_file)
+    except cloud_parameters.ParameterError as exc:
+        raise DriftError(f"cannot use the parameter file: {exc}") from None
+    if parameters.read_image is None or parameters.sync_image is None:
         raise DriftError("parameter file must define readImage and syncImage")
-    if values["readImage"] != values["syncImage"]:
+    if parameters.read_image != parameters.sync_image:
         raise DriftError("readImage and syncImage must be the same image reference")
-    match = _IMAGE_RE.fullmatch(values["readImage"])
+    match = _IMAGE_RE.fullmatch(parameters.read_image)
     if not match:
         raise DriftError("image reference must be the exact GHCR image with a full sha256 digest")
-    return values["readImage"], match.group(1).lower()
+    return parameters.read_image, match.group(1).lower()
 
 
 def _run_records():
