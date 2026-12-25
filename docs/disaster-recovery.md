@@ -392,9 +392,46 @@ operator token leaked, keep the public API off and
 [contain it](#contain-a-missing-device). Do not guess, and do not delete anything just
 to make room.
 
+#### The three handle rules
+
+Every step in this guide that records or revokes a handle follows these. A "rider" here
+is one WatTracker account on one computer.
+
+<a id="rule-1"></a>**Rule 1. An attempt is proven, or it proves nothing.** An attempt is
+one click on **Save cloud settings** with an invitation in the box. A click with the box
+empty is not an attempt. It is proven only if **all** of this is true:
+
+- Right after that click, Settings came back with **no error message**. The message shows
+  only once, so a page that did not load, or a rider who is not sure, means not proven.
+- On that same page, **Last successful push** said `Never`, or a different time than
+  before the click. If it said `Never`, a time appeared later.
+- The owner's lists from before and after are complete (fewer than 64 rows), and
+  **exactly one** handle is new. That handle is this rider's.
+
+**Enrolled**, a pairing code or a recent push is not proof: an older enrollment can give
+all three after a failed attempt.
+
+<a id="rule-2"></a>**Rule 2. A rider's notes count only while their latest attempt is
+proven.** After an unproven attempt they may be using the old handle or the new one. Leave
+both alone, and do not use your notes for that rider. One exception: if the invitation has
+expired and a complete list shows no new handle, that attempt changed nothing: ignore it.
+
+<a id="rule-3"></a>**Rule 3. Revoke only these:**
+
+- **A handle in your notes,** if Rule 2 lets you use them: one the rider has since
+  replaced, or the one a missing device used. The list does not have to show it.
+- **Every `active` handle that is not some rider's newest proven one,** but only if the
+  list has fewer than 64 rows and the latest attempt of **every** rider you want to keep
+  connected is proven. Leave out a rider whose device is missing: they are cut off too
+  and must enroll again.
+
+**In any other case do not guess.** If a device is missing or the operator token may have
+leaked, [contain it](#contain-a-missing-device). If not, leave every handle alone: the
+riders keep working.
+
 #### Write each handle down
 
-Do this for one desktop at a time.
+Do this for one rider at a time, and finish it before you invite the next.
 
 1. [Check for room](#check-for-room-first). Go on only if there is.
 2. List, and keep the full output:
@@ -403,83 +440,44 @@ Do this for one desktop at a time.
    .venv/bin/python -m wattracker.cloud.admin list-installations
    ```
 
-3. Create one invitation and send it as in
+3. In your private notes, write the rider's name, the date and "not proven".
+4. Create one invitation, and send it as in
    [section 4](#4-connect-a-desktop-to-the-cloud):
 
    ```sh
    .venv/bin/python -m wattracker.cloud.admin invite
    ```
 
-4. <a id="check-the-enrollment"></a>**Ask the rider if it worked.** Both must be true:
-   - After they clicked **Save cloud settings**, Settings came back with **no error
-     message**. If the page did not load, or they are not sure, count it as an error.
-   - **Last successful push** now shows a time **later than that click**. `Never` means
-     not yet: wait up to 15 minutes and reload.
+5. When the rider reports back, list again.
+6. Proven by [Rule 1](#rule-1)? Replace "not proven" with the new handle and the number of
+   rows, and save this list: you cannot list while the cloud is off. Now
+   [Rule 3](#rule-3) lets you revoke the handle it replaced, if there was one.
 
-   Nothing less is proof. If enrolling fails, the old enrollment can keep working:
-   Settings still says **Enrolled**, still gives pairing codes, and can even push again
-   later.
-5. List again. Write the new handle down **only if** step 4 passed, both lists have fewer
-   than 64 rows, every old handle is still there and **exactly one** is new.
-6. Note, somewhere private, the rider's name, the new handle, the date and the number of
-   rows. Save this list too: you cannot list while the cloud is off.
+**Not proven?** Find what happened:
 
-**No new handle?** It did not enroll, or not yet. Let the invitation expire, then
-[check for room](#check-for-room-first) again before sending another.
+| What you see | What to do |
+|---|---|
+| No error, but still `Never` | Send no new invitation. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait: when a time appears, go back to step 6. If **Enrollment** says **Not enrolled**, count it as an error instead. |
+| An error, and the 15 minutes are not over | The rider may enter the **same** invitation again. That is a new attempt: judge only that one. If it fails too, use a line below. |
+| Invitation expired, no new handle | Nothing changed. Start again at step 1. |
+| Invitation expired, one new handle | Note it as "unknown". It may be this rider's, or a stranger's who used the invitation. Start again at step 1. |
+| Two or more new handles | Note them all as "unknown". Let every invitation expire, then start again at step 1, one rider at a time. |
+| More new handles than invitations you sent | Someone else can invite. Treat it as a [leaked operator token](#if-the-operator-token-leaks). |
 
-<a id="unattributed-handle"></a>**One new handle, but an error or no later push?** The
-rider may still be using their old enrollment, and the new handle may belong to someone
-else who used the invitation.
+An unknown handle counts as a row. If there is no room to start again, leave everything as
+it is. Once an attempt is proven, Rule 3 says when the unknown handles can go.
 
-- Do not write it down as this rider's, and **do not revoke their old handle**.
-- Note it as "unknown, from an attempt on this date". Do not assume nobody uses it.
-- Let the invitation expire, then [check for room](#check-for-room-first) again before
-  another try. The unknown handle counts as a row.
-- Once **every** rider has a handle in your notes that passed step 4, and the list has
-  fewer than 64 rows, an unknown `active` handle is not any rider's: revoke it.
-- **If the operator token may have leaked, you think a stranger enrolled, or a device is
-  missing and you cannot name its handle,** do not wait for that: an unknown handle means
-  you must [contain it](#contain-a-missing-device).
-
-**Two or more new handles? Stop.** You cannot tell which is whose. Send no more
-invitations, and do not revoke by guessing. First find out who used an invitation:
-
-- **You can name everyone, all of them passed step 4,** there are exactly as many new
-  handles as people, and no device is missing: nobody needs cutting off. Note that these
-  handles belong to these riders together. To settle it, and only if there is
-  [room](#check-for-room-first) for all of them, have each [enroll
-  again](#enrolling-again), one at a time. Once each has a new handle in your notes, the
-  ones you noted together are all old: revoke them. Without room, leave the note as it is.
-- **You can name everyone, but someone did not pass step 4:** write none of the handles
-  down as anyone's, and revoke nobody's old handle. Treat them all as
-  [unknown](#unattributed-handle).
-- **Otherwise** someone else may have enrolled. Treat it as a
-  [leaked operator token](#if-the-operator-token-leaks).
-
-**No notes yet?** If you have only ever invited one rider, none of their enrollments
-ended in an error, the list has fewer than 64 rows and exactly one handle is `active`,
-that handle is theirs. If you have ever invited anyone else, one `active` handle proves
-nothing. Then [check for room](#check-for-room-first) for **all** the riders. If there
-is room, have them [enroll again](#enrolling-again) one at a time, and [note each new
-handle](#write-each-handle-down). They must also pair every phone again. Once **every**
-rider has enrolled again and is in your notes, and the list has fewer than 64 rows,
-every `active` handle that is not in your notes is an old one: revoke it.
-
-<a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is in
-your notes under that one rider's name, or the list has fewer than 64 rows and your
-notes name the owner of every other `active` handle **and** you are certain that only
-this rider is missing from them. One `active` handle being left over is not proof by
-itself. A handle in your notes can be revoked even when the list does not show it.
-
-**Otherwise you do not know which one it is. Do not guess.** If a phone or computer
-is missing, [contain it](#contain-a-missing-device). If not, leave it.
+**No notes yet?** If you have only ever invited one rider, the list has fewer than 64 rows,
+exactly one handle is `active` and their desktop can generate a new pairing code, that
+handle is theirs. In any other case, one `active` handle proves nothing.
+[Check for room](#check-for-room-first) for **all** the riders. If there is room, have each
+[enroll again](#enrolling-again), one at a time, and pair every phone again. Once all are
+proven, use Rule 3 to revoke the rest.
 
 ### After revoking, check it was the right one
 
-**Did this rider enroll again?** Revoke the old handle only if the new enrollment
-[passed the check](#check-the-enrollment) and its handle is in your notes. If not, they
-may still be using the old one: getting a pairing code does not show which one they use.
-Once you have revoked it, they are one of the riders in step 2.
+**First make sure [Rule 3](#rule-3) allows it.** A rider who has enrolled again since
+counts as one of the riders in step 2.
 
 **Before you revoke,** if you can reach the affected rider, have them turn cloud
 sync on and click **Generate pairing code**. They must get a code. If they do not,
@@ -497,7 +495,7 @@ In steps 2 and 3, ignore an older code still on the page and read the message:
 If **Enrollment** says `Busy with another cloud operation. Reload this page in a minute.`,
 do that before you trust anything on the page.
 
-1. The command must print `"status": "revoked"` with the handle from your notes.
+1. The command must print `"status": "revoked"` with the handle you meant.
 2. **Every other rider:** first check that the API is on (the
    [kill switch check](#kill-switch) prints `404`). With **Enable cloud sync**
    ticked and saved, each clicks **Generate pairing code**. A new code with no
@@ -514,7 +512,7 @@ do that before you trust anything on the page.
    must still say **Enrolled**. A greyed-out button proves nothing. If they still have
    another phone paired from the same installation, it must stop updating.
 4. **If step 3 is not possible,** nothing can test it directly. Rely on it only if
-   the handle came from your notes and step 2 passed. Otherwise treat it as not cut
+   [Rule 3](#rule-3) allowed the revoke and step 2 passed. Otherwise treat it as not cut
    off.
 
 ### Contain a missing device
@@ -529,14 +527,13 @@ downloaded stays on it.
 2. While it is off, `list-installations`, `invite` and `revoke-installation` do not
    work, and a revoke misleadingly says `no such installation`. So look for your
    notes and have your commands ready first. **Do not turn the API on just to count.**
-3. **If you find the handle:** turn the API on, wait until the check prints `404`,
-   then revoke immediately. `no such installation` before then only means the API
-   is still off. Then [check](#after-revoking-check-it-was-the-right-one). The
+3. **If you find the handle** and [Rule 2](#rule-2) lets you use your notes: turn the API
+   on, wait until the check prints `404`, then revoke immediately. `no such installation`
+   before then only means the API is still off. Then [check](#after-revoking-check-it-was-the-right-one). The
    missing device can read, and send any changes it is allowed to, from the moment the
    API is on until the revoke succeeds. If any check fails, turn it off again. The number
    of rows does not matter here.
-4. **If you cannot find it, stay off.** That is always safe. You can also start everyone
-   again. Both ways below cut off **every** desktop and phone: each rider must then
+4. **If not, stay off.** That is always safe. You can also start everyone again. Both ways below cut off **every** desktop and phone: each rider must then
    [enroll again](#enrolling-again), one at a time, and pair every phone again.
    Warn them first.
    - **Revoke everyone,** only if **all** of this is true:
@@ -621,13 +618,12 @@ other riders' data with it, or turn the public API back on.
    while the API is off.
 3. Wait 15 minutes for any stolen invitation to expire, then turn the API on.
 4. Count the rows and list, **before you send any invitation. The 64-row limit applies
-   here too.** Only if there are fewer than 64, and your notes name every handle that
-   belongs to a real rider, with no [unknown one](#unattributed-handle) left, is any
-   other `active` handle the intruder's: revoke it, then
+   here too.** If the second part of [Rule 3](#rule-3) is met, revoke every handle it
+   names, the intruder's among them. Then
    [check](#after-revoking-check-it-was-the-right-one).
 5. A rider the intruder revoked needs a new invitation. First
    [check for room](#check-for-room-first) for **all** of them.
-6. If the list is full, your notes do not cover every real rider, or there is too little
+6. If the list is full, some rider's latest attempt is not proven, or there is too little
    room for everyone who needs a new invitation, turn the API off again. Do not guess
    which handle is the intruder's. Use step 4 of
    [Contain a missing device](#contain-a-missing-device).
@@ -690,9 +686,10 @@ start, may still run the old build, or, if you replaced the operator token, may 
 hold the old one. `main.local.bicepparam` already matches what is deployed: do not change
 it back.
 
-1. Wait a few minutes, then run the command that the script printed.
-2. If it still fails, restart the active revision of both container apps in the Azure
-   portal and try again.
+1. Wait a few minutes, then run the version command that the script printed. It must
+   show the commit that the script named.
+2. If it fails or shows another commit, restart the active revision of both container apps
+   in the Azure portal and try again.
 3. Run the same `deploy_cloud.py` command again until it ends with `cloud deployment
    completed`. Repeating it is safe.
 
@@ -818,7 +815,8 @@ Compare the new address with the one you had, and follow the first line that fit
 
 - **Your phones use a custom domain through Cloudflare:** do not change the apps. Point
   the domain's DNS records at the new Azure hostnames as in
-  `docs/cloudflare-front-door.md`, then go to step 3.
+  `docs/cloudflare-front-door.md`. With new storage, go to step 3. With the old storage,
+  you are done.
 - **Same address, new storage:** the phone apps are fine, but every enrollment is gone.
   Go to step 3.
 - **Same address, old storage:** there is nothing to do here.
@@ -893,19 +891,18 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 
 1. **Owner:** [check for room](#check-for-room-first) for everyone you plan to enroll,
    not just this rider. Then follow [Write each handle down](#write-each-handle-down) from
-   its step 2: list, create one invitation, and send the rider the invitation and the read
-   endpoint privately. The invitation works once, for 15 minutes. Enroll one desktop at a
-   time.
-2. **Rider:** in **Settings > Cloud sync**, fill in **Cloud read endpoint** and
-   **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
-   cloud settings**.
-3. **Rider:** Settings must come back with **no error message**. Then wait until **Last
-   successful push** shows a time **later than your click**, reloading the page. Sync runs
-   every 15 minutes. Tell the owner whether **both** happened. **Enrolled** or a pairing
-   code is not enough: an older enrollment can give you those.
-4. **Owner:** list again. [Write the new handle down](#write-each-handle-down) as this
-   rider's only if both happened and exactly one handle is new. If not, follow that
-   section before sending another invitation, and do not revoke anything yet.
+   its step 2, and send the rider the invitation and the read endpoint privately. The
+   invitation works once, for 15 minutes.
+2. **Rider:** open Settings in **one** tab only, and write down what **Last successful
+   push** says now: a time, or `Never`. In **Settings > Cloud sync**, fill in **Cloud read
+   endpoint** and **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
+   cloud settings** once.
+3. **Rider:** when the page comes back, **before you click or reload anything,** write down
+   any error message and what **Last successful push** says now. No error? Reload until it
+   shows a new time. Sync runs every 15 minutes. Tell the owner all of this. After an
+   error, do not click **Save cloud settings** with the invitation box empty: that looks
+   fine but does not enroll you.
+4. **Owner:** follow [Write each handle down](#write-each-handle-down) from its step 5.
 
 ### Enrolling again
 
@@ -925,9 +922,8 @@ enroll again:
 1. **Is a phone or computer lost or stolen, or should a phone lose access?** Follow
    [Lost or stolen phone](#lost-or-stolen-phone) **now, before you enroll**.
    Afterwards this desktop can no longer do it.
-2. **Owner, required, but only after the new enrollment
-   [passed the check](#check-the-enrollment)** and its handle is written down: revoke the
-   old handle as soon as you are [sure which one it is](#find-the-old-handle), with
+2. **Owner, required:** once the new enrollment is [proven](#rule-1), and not before,
+   revoke the old handle as [Rule 3](#rule-3) allows, with
    `admin revoke-installation HANDLE`, then
    [check](#after-revoking-check-it-was-the-right-one). This cuts off the old
    phones. It does not delete the old installation's cloud data, and there is no
@@ -989,21 +985,21 @@ rider's desktop made the code, so there is no user ID to re-enter.
 
 Do this first. Until it is cut off, the phone can keep reading that rider's data.
 
-- **The desktop has not enrolled again since that phone was paired:** on the
-  desktop, **Settings > Cloud sync > Refresh paired devices**, then **Revoke**
-  beside the phone. This works even with sync turned off.
-- **The computer is missing, or the desktop has enrolled again, or does not list the
-  phone:** only the cloud's owner can cut it off. Call them now. **Owner:**
-  - **You wrote down the handle the phone was paired under:** run
-    `admin revoke-installation HANDLE`, then
+- **On the desktop,** open **Settings > Cloud sync > Refresh paired devices**, then
+  **Revoke** beside the phone. This works even with sync turned off. It must say `Paired
+  device revoked.`
+- **The computer is missing, the desktop does not list the phone, or revoking fails:**
+  only the cloud's owner can cut it off. Call them now. **Owner:**
+  - **You noted the handle the phone was paired under, and [Rule 2](#rule-2) lets you use
+    your notes:** run `admin revoke-installation HANDLE`, then
     [check it was the right one](#after-revoking-check-it-was-the-right-one). If the
     rider's desktop still uses that handle, it is cut off too:
     [enroll it again](#enrolling-again), after
     [checking for room](#check-for-room-first). If your notes show several
-    old handles for that rider and you are unsure which, revoke all of theirs.
-  - **You did not, or are not sure:** [contain it](#contain-a-missing-device) first,
-    then work out which it is. Do not revoke by guessing: that can cut off other
-    riders and leave the missing phone working.
+    handles for that rider and you are unsure which, revoke all of theirs.
+  - **Otherwise** [contain it](#contain-a-missing-device) first, then work out which it is.
+    Do not revoke by guessing: that can cut off other riders and leave the missing phone
+    working.
 
 ### Set up a phone
 
@@ -1023,8 +1019,8 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
 5. **Check** that the phone shows your latest ride.
 6. **Replacing a phone?** On the desktop, **Refresh paired devices**, then
    **Revoke** beside the old one. A phone paired before this desktop last
-   enrolled is not listed; the owner must
-   [revoke the old handle](#find-the-old-handle) once sure which it is.
+   enrolled is not listed; the owner must revoke the old handle as
+   [Rule 3](#rule-3) allows.
 
 To let the phone set RPE, tick **Allow this device to edit rides** beside it.
 
