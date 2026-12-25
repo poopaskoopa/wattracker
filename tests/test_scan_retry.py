@@ -299,6 +299,17 @@ def test_dead_files_that_time_out_do_not_starve_the_rest(
     assert _imported(uid) == ALL
 
 
+def test_a_new_file_behind_the_cursor_is_read_before_a_stalled_one(
+    uid, backend, rides
+):
+    backend.fail = {"ride1.fit": GONE, "ride3.fit": GONE}
+    importer.scan_activities(uid, directory=str(rides))
+    importer.scan_activities(uid, directory=str(rides))
+    (rides / "ride16.fit").write_bytes(b"dummy")  # after 1, before 2 and 3
+    importer.scan_activities(uid, directory=str(rides))
+    assert "ride16.fit" in _imported(uid)
+
+
 def test_each_user_and_folder_has_its_own_place(uid, backend, rides):
     other = db.create_user("other", auth.hash_password("password123"))
     second = rides.parent / "Second"

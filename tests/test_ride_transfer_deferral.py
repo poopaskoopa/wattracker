@@ -175,6 +175,7 @@ def test_no_scan_reads_a_file_while_the_connector_records(client, rider):
         assert rider.status()["deferred"] is False
         with riding(client) as ws:
             stop(ws)
+        rider.scanned()
         assert len(rider.calls) == 2, "the next ride's end ran it again"
 
 
@@ -388,8 +389,7 @@ def test_a_call_that_timed_out_reports_when_it_is_really_over(
         with pytest.raises(rpc.ConnectorTimeout):
             await peer.call("activities.read", timeout=0.01,
                             on_late=lambda: over.append(1))
-        if ending != "just in time":
-            assert over == []
+        assert over == ([1] if ending == "just in time" else [])
         if ending == "answer":
             peer.resolve({"id": 1, "result": {}})
         peer.abandon()
