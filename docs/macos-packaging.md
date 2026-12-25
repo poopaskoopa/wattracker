@@ -195,25 +195,55 @@ before the run and compared after; a mismatch fails the smoke test.
 
 ## CI
 
-`.github/workflows/macos-release.yml` mirrors `windows-release.yml`: tag-push
-only, protected `macos-code-signing` environment, full test suite, wheel smoke,
-frozen build, sign, smoke the *signed* artifact, DMG + checksum, upload. It is
-hard-disabled with `if: ${{ false }}` for the same reason as every other
-GitHub-hosted job here: hosted minutes are exhausted, and macOS runners are
-billable on a private repo at a 10x multiplier. Actions itself is enabled - the
-constraint is billing, not access - so the real gate is a local
-`packaging/build-macos.sh`.
+`.github/workflows/macos-release.yml` runs on a `v*` tag push only, and is
+enabled. No desktop signing secret exists yet, so a tag pushed today would stop
+at the certificate import. It is three jobs, so that the code that builds the
+app is never on the same machine as the signing key (#575):
 
-A self-hosted runner is not billed, which is how the `Cloud` workflow's test
-job runs today. This one has not followed it because signing is the point of
-this workflow: it imports a Developer ID key into a keychain it creates and
-deletes, and a self-hosted runner would be doing that on the developer's own
-machine, next to the login keychain the script is written never to touch.
+| Job | Environment | Does |
+|---|---|---|
+| `build` | none, no secrets | tag, ancestry and version checks, dependency install, full test suite, wheel smoke, frozen build, smoke of the unsigned bundle |
+| `sign` | `macos-code-signing` | ancestry check, certificate import, sign and notarize the bundle, DMG, sign and notarize the DMG, checksum |
+| `verify` | none, no secrets | smoke the app taken out of the signed DMG, then publish the DMG as `wattracker-macos-signed` |
+
+`sign` installs nothing and never launches the app. The bundle reaches it as a
+tar archive, because `upload-artifact` drops executable bits and the symlinks a
+framework needs; the `build` smoke test runs a copy unpacked from that same
+archive. Artifacts named `internal-*` are hand-offs between jobs, not releases:
+the unsigned bundle, and the signed DMG before it has been smoke-tested. They
+expire after 7 days, so an approval that takes longer needs a fresh run.
+
+`build` and `sign` both refuse a tag whose commit is not an ancestor of
+`refs/remotes/origin/main` (in full: a tag named `origin/main` would shadow the
+short name), in `sign` before any step that names a secret. That check lives
+in the tagged commit's own copy of the workflow, so it stops a mistake rather
+than somebody tagging an altered workflow. The controls for that are repository
+settings, created 2026-12-25:
+
+- Environment `macos-code-signing` (and `windows-code-signing`, for the
+  disabled Windows workflow): the owner is the required reviewer, self-review is
+  allowed, administrators cannot bypass the protection rules, and the only
+  deployment policy is the tag pattern `v*`. No branch can deploy to either.
+- Tag ruleset "Desktop release tag policy" (id 30497980), active on
+  `refs/tags/v*`: only the repository Admin role can create, move or delete
+  such a tag.
+
+`packaging/` and `pyproject.toml` need owner review through
+`.github/CODEOWNERS`. The preview publisher is unaffected: its tags are
+`preview-*`.
+
+Do not move the `sign` job to a self-hosted runner: it imports a Developer ID
+key into a keychain it creates and deletes, and on a developer's own machine
+that would happen next to the login keychain the script is written never to
+touch.
 
 The Developer ID key is imported in the workflow rather than in
 `sign-macos.sh`, into a dedicated keychain created and deleted on the runner.
 Locally the identity already lives in the developer's login keychain and the
-script must not touch it. Configure:
+script must not touch it. The `.p12` is written with a 077 umask and removed by
+a trap however the import ends, and the keychain's path is exported before the
+keychain is created, so the cleanup step deletes it after a failed import too.
+Configure, on the `macos-code-signing` environment and not on the repository:
 
 - secrets `WATTRACKER_MACOS_SIGNING_P12_B64` and
   `WATTRACKER_MACOS_SIGNING_P12_PASSWORD`;
@@ -237,9 +267,9 @@ notarized, and still uploaded as `wattracker-macos-signed`; the end-of-step
 check fails the signing step on any such regression, so the checksum and
 upload steps never run.
 
-Secrets are scoped to the steps that need them: checkout, dependency
-installation, tests, the frozen build, the smoke test, DMG staging, the
-checksum and upload never see them.
+Within the `sign` job, secrets are scoped to the steps that need them: checkout,
+the hand-off, DMG staging, the checksum and upload never see them. Dependency
+installation, tests, the frozen build and the smoke tests are in other jobs.
 
 **Residual, and it is not fixable in shell:** `security import` accepts the p12
 passphrase only through `-P` - its only alternative is an interactive GUI
@@ -275,6 +305,8 @@ and *was* fixable, has been moved off argv entirely.
   macOS; on an older release without that flag the LaunchServices half of the
   smoke test would run against the real `HOME`, which is why it must never be
   weakened into a non-isolated fallback.
-- Like the Windows workflow, GitHub-authored actions are referenced by moving
-  major tags rather than pinned commit SHAs. That residual supply-chain risk
-  should be closed before any production release.
+- **The three-job release has never run on a real tag.** The hand-off, the
+  ancestry check and the certificate import's cleanup are exercised by
+  `tests/test_desktop_signing_boundary.py` with fake tools; the environment
+  approval, the artifact transfer and everything Apple's side does are not.
+- Python dependencies in the `build` job are not hash-locked.

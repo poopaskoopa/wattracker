@@ -51,6 +51,16 @@ OWNED = [
     "Dockerfile",
     "Dockerfile.cloud",
     "AGENTS.md",
+    # The desktop release path (#575): the signing scripts run beside the
+    # certificate, the rest decides what is built and handed to them.
+    "packaging/sign-macos-release.sh",
+    "packaging/sign-macos.sh",
+    "packaging/sign-windows.ps1",
+    "packaging/macos-entitlements.plist",
+    "packaging/wattracker.spec",
+    "packaging/smoke_frozen_macos.py",
+    "packaging/new/helper.sh",
+    "pyproject.toml",
     # The Android build graph, run by the android-code-signing release job
     # (#507) with the upload keystore and the Play service account in reach.
     "android/build.gradle.kts",
@@ -289,7 +299,7 @@ def test_matcher_follows_gitignore_directory_semantics(pattern, path, expected):
     assert _matches(pattern, path) is expected
 
 
-@pytest.mark.parametrize("pattern", ["/ios", "/ios/", "/.github", "/.github/", "/android", "/android/"])
+@pytest.mark.parametrize("pattern", ["/ios", "/ios/", "/.github", "/.github/", "/android", "/android/", "/packaging", "/packaging/"])
 def test_appended_ownerless_directory_rule_is_caught(pattern):
     # GitHub resolves the last match, so an ownerless directory rule at the end
     # strips ownership from the whole tree whether or not it ends in `/`.

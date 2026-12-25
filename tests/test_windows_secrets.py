@@ -164,8 +164,9 @@ def test_version_derived_workflow_jobs_fetch_full_tag_history():
             ".github/workflows/windows.yml",
             ("windows-real", "package-unsigned", "macos-preview", "publish-preview"),
         ),
-        (".github/workflows/macos-release.yml", ("build-test-sign",)),
-        (".github/workflows/windows-release.yml", ("build-test-sign",)),
+        # The macOS verify job after these derives no version.
+        (".github/workflows/macos-release.yml", ("build", "sign")),
+        (".github/workflows/windows-release.yml", ("build", "sign")),
     ):
         workflow = Path(path).read_text()
         for index, job_name in enumerate(job_names):
@@ -211,8 +212,9 @@ def test_windows_signed_release_job_is_hard_disabled():
     release_workflow = Path(
         ".github/workflows/windows-release.yml"
     ).read_text()
-    release_job = release_workflow.split("  build-test-sign:\n", 1)[1]
-    assert release_job.startswith("    if: ${{ false }}\n")
+    for job in ("build", "sign"):
+        release_job = release_workflow.split(f"\n  {job}:\n", 1)[1]
+        assert release_job.startswith("    if: ${{ false }}\n"), job
 
 
 def test_signing_script_requires_rfc3161_timestamp_verification():
