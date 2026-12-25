@@ -1619,6 +1619,9 @@ def create_app() -> FastAPI:
     # Pairing codes are bearer secrets. Keep them server-side, scoped to the
     # authenticated user, instead of placing them in the signed session cookie.
     app.state.cloud_pairings = {}
+    # Guards every access to the codes above.  Innermost, and held only for
+    # that: never while calling the cloud, the keyring or the database.
+    app.state.cloud_pairings_lock = threading.Lock()
     # In-process brute-force throttle for /login (per lowercased username).
     app.state.login_throttle = auth.LoginThrottle()
     # Hard ceiling on concurrent scrypt hashes (~128 MiB each). Shared by
@@ -4734,6 +4737,32 @@ def create_app() -> FastAPI:
             and installation == cloud_sync.get("installation")
         )
 
+    # A request can finish after another one has replaced the installation and
+    # cached a code for the new one.  So nothing below changes a rider's code
+    # without comparing it, under the lock, with what the caller meant.
+    def _cached_pairing(uid: int) -> Optional[dict]:
+        with app.state.cloud_pairings_lock:
+            return app.state.cloud_pairings.get(uid)
+
+    def _replace_pairing(
+        uid: int, expected: Optional[dict], pairing: Optional[dict],
+    ) -> bool:
+        """Store ``pairing``, or drop on None, if ``expected`` is still cached."""
+        with app.state.cloud_pairings_lock:
+            if app.state.cloud_pairings.get(uid) is not expected:
+                return False
+            app.state.cloud_pairings.pop(uid, None)
+            if pairing is not None:
+                app.state.cloud_pairings[uid] = pairing
+            return True
+
+    def _forget_pairing(uid: int, field: str, value: Optional[str]) -> None:
+        """Drop the rider's code if its ``field`` names this installation."""
+        with app.state.cloud_pairings_lock:
+            pairing = app.state.cloud_pairings.get(uid)
+            if pairing is not None and value and pairing.get(field) == value:
+                app.state.cloud_pairings.pop(uid)
+
     def _settings_ctx(request: Request, uid: int, saved: bool,
                       cred_message: Optional[str] = None,
                       backup_message: Optional[str] = None,
@@ -4768,7 +4797,8 @@ def create_app() -> FastAPI:
             llm_endpoint_display, llm_custom_url_display = (
                 "custom", llm_endpoint_raw,
             )
-        pairing = app.state.cloud_pairings.get(uid)
+        # Read before the status, so a code found stale below stays stale.
+        pairing = cached_pairing = _cached_pairing(uid)
         now = _time.time()
         cloud_sync = _cloud_status(uid)
         cloud_sync["last_success_display"] = _format_cloud_last_success(
@@ -4784,7 +4814,7 @@ def create_app() -> FastAPI:
             and _math.isfinite(pairing["expires_at"])
             and pairing["expires_at"] > now
         ):
-            app.state.cloud_pairings.pop(uid, None)
+            _replace_pairing(uid, cached_pairing, None)
             pairing = None
         elif pairing is not None:
             pairing = {
@@ -5007,7 +5037,9 @@ def create_app() -> FastAPI:
                 if not read_endpoint:
                     raise ValueError("Enter the cloud read endpoint with the invitation.")
                 sync.enroll(uid, read_endpoint, invitation.strip())
-                app.state.cloud_pairings.pop(uid, None)
+                # The replaced installation's code only: this may run late, and
+                # Settings never shows a code of any other old installation.
+                _forget_pairing(uid, "installation", stored.get("installation"))
             # Enrollment must succeed before enabling sync.
             if requested_enabled:
                 sync.set_enabled(uid, True)
@@ -5053,8 +5085,7 @@ def create_app() -> FastAPI:
             expires_at = result.get("expires_at")
             installation = result.get("installation")
             if not (
-                _is_current_installation(installation, _cloud_status(uid))
-                and isinstance(code, str)
+                isinstance(code, str)
                 and code
                 and isinstance(expires_at, (int, float))
                 and not isinstance(expires_at, bool)
@@ -5062,11 +5093,21 @@ def create_app() -> FastAPI:
                 and expires_at > _time.time()
             ):
                 raise ValueError("invalid pairing response")
-            app.state.cloud_pairings[uid] = {
-                "code": code,
-                "expires_at": float(expires_at),
-                "installation": installation,
-            }
+            while True:
+                # In this order, a code cached for a newer installation after
+                # the check makes the store fail, and is then checked against.
+                cached = _cached_pairing(uid)
+                cloud_sync = _cloud_status(uid)
+                if not _is_current_installation(installation, cloud_sync):
+                    raise ValueError("pairing code for a replaced installation")
+                if _replace_pairing(uid, cached, {
+                    "code": code,
+                    "expires_at": float(expires_at),
+                    "installation": installation,
+                    # How a wipe names the same installation.
+                    "installation_reference": cloud_sync.get("installation_reference"),
+                }):
+                    break
         except CloudInstallationUnavailable as exc:
             message = str(exc)
         except Exception:
@@ -5163,8 +5204,9 @@ def create_app() -> FastAPI:
             return _cloud_settings_redirect(request, str(exc))
         except Exception:
             result = None
-        # Even an unconfirmed wipe may have reached the cloud.
-        app.state.cloud_pairings.pop(uid, None)
+        # Even an unconfirmed wipe may have reached the cloud.  A code of an
+        # installation enrolled since then is not affected by it.
+        _forget_pairing(uid, "installation_reference", installation)
         if result is True:
             message = "Cloud data permanently deleted."
         elif result is False:

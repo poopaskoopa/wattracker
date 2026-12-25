@@ -1180,6 +1180,57 @@ def test_wipe_ahead_of_an_enrollment_deletes_only_the_old_installation(settings)
     assert clouds.misdirected == []
 
 
+@pytest.mark.parametrize("late", ["wipe", "enroll", "enroll-twice"])
+def test_late_cleanup_keeps_the_new_installations_pairing_code(
+    settings, monkeypatch, late,
+):
+    """The route's own cleanup runs only after a replacement and a new code."""
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    pairings = settings.app.state.cloud_pairings
+    mint = desktop.mint_pairing_code
+    # The test cloud's clock stands still in 1970.
+    monkeypatch.setattr(desktop, "mint_pairing_code", lambda user_id: {
+        **mint(user_id), "expires_at": time.time() + 900,
+    })
+
+    def pair():
+        settings.web.post("/settings/cloud/pairing", follow_redirects=False)
+        assert pairings[user_id]["installation"] == settings.stored_writer(user_id).credential_id
+        return pairings[user_id]["code"]
+
+    def enroll(cloud):
+        settings.web.post("/settings/cloud", data={
+            "enabled": "on", "read_endpoint": cloud.read_endpoint,
+            "invitation": cloud.invite(),
+        }, follow_redirects=False)
+
+    name = "wipe_cloud_data" if late == "wipe" else "enroll"
+    finish, codes = getattr(desktop, name), [pair()]
+
+    def finish_late(*args):
+        result = finish(*args)
+        monkeypatch.setattr(desktop, name, finish)
+        if late != "enroll":
+            enroll(clouds.old)
+        codes.append(pair())
+        return result
+
+    monkeypatch.setattr(desktop, name, finish_late)
+    if late == "wipe":
+        settings.submit(settings.form())
+        assert len(settings.wipes()) == 1
+    else:
+        enroll(clouds.new)
+
+    old_code, new_code = codes
+    assert pairings[user_id]["code"] == new_code != old_code
+    page = settings.page()
+    assert new_code in page and old_code not in page
+    # Its own wipe does remove it, before any page is rendered.
+    settings.submit(settings.form())
+    assert pairings == {}
+
+
 class HeldCache(dict):
     """A device cache whose reads go through ``hold``."""
 

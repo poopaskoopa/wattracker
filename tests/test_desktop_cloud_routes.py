@@ -37,14 +37,20 @@ class FakeSync:
         self.enroll_error = None
         self.installations = {}
         self.during_pairing = lambda: None
+        # Runs once, between the next status read and the use of its result.
+        self.after_status = None
 
     def start(self): pass
     def stop(self): pass
     def status(self, uid):
         installation = self.installations.get(uid, "first")
         reference = f"{installation}-reference" if self.state["enrolled"] else None
-        return {**self.state, "installation": installation,
-                "installation_reference": reference}
+        status = {**self.state, "installation": installation,
+                  "installation_reference": reference}
+        after, self.after_status = self.after_status, None
+        if after is not None:
+            after()
+        return status
     def set_enabled(self, uid, enabled): self.calls.append(("enabled", enabled)); self.state["enabled"] = enabled
     def request_sync(self, uid): self.calls.append(("request", uid))
     def sync_once(self, uid): self.calls.append(("sync", uid))
@@ -593,10 +599,78 @@ def test_delayed_pairing_response_is_not_kept_for_the_new_installation(client):
 def test_wipe_drops_the_pairing_code(client, monkeypatch, result):
     web, sync = client
     monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
-    web.post("/settings/cloud/pairing")
+    sync.state["enrolled"] = True
+    page = web.post("/settings/cloud/pairing").text
+    assert len(web.app.state.cloud_pairings) == 1
     sync.wipe_result = result
-    web.post("/settings/cloud/wipe", data={"confirmation": "DELETE ALL CLOUD DATA"})
+    web.post("/settings/cloud/wipe", data=_wipe_form(page), follow_redirects=False)
     assert web.app.state.cloud_pairings == {}
+
+
+def _pair(web):
+    web.post("/settings/cloud/pairing", follow_redirects=False)
+
+
+def test_page_that_found_a_stale_code_keeps_the_one_generated_meanwhile(client):
+    web, sync = client
+    _pair(web)
+    (uid, stale), = web.app.state.cloud_pairings.items()
+    sync.installations[uid] = "second"
+    sync.after_status = lambda: _pair(web)
+    web.get("/settings")
+    assert web.app.state.cloud_pairings[uid] is not stale
+    assert _shows_code(web)
+
+
+@pytest.mark.parametrize("delayed", ["pairing", "page"])
+def test_delayed_request_keeps_the_new_installations_code(client, delayed):
+    """Its status is from before the replacement, the cached code from after."""
+    web, sync = client
+
+    def replace_and_pair():
+        _enroll_again(web)
+        _pair(web)
+
+    sync.after_status = replace_and_pair
+    _pair(web) if delayed == "pairing" else web.get("/settings")
+    pairing, = web.app.state.cloud_pairings.values()
+    assert pairing["installation"] == "second"
+    assert _shows_code(web)
+
+
+def test_old_installations_late_code_does_not_displace_the_current_one(client):
+    web, sync = client
+    _pair(web)
+    (uid, old), = web.app.state.cloud_pairings.items()
+    _enroll_again(web)
+    sync.after_status = lambda: web.app.state.cloud_pairings.update({uid: old})
+    _pair(web)
+    assert web.app.state.cloud_pairings[uid]["installation"] == "second"
+    assert _shows_code(web)
+
+
+def test_every_pairing_cache_access_holds_the_lock(client, monkeypatch):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    sync.state["enrolled"] = True
+    accesses = []
+
+    class Guarded(dict):
+        def _locked(name):
+            def access(self, *args):
+                accesses.append((name, web.app.state.cloud_pairings_lock.locked()))
+                return getattr(dict, name)(self, *args)
+            return access
+
+        get, pop, __setitem__ = map(_locked, ("get", "pop", "__setitem__"))
+
+    web.app.state.cloud_pairings = Guarded()
+    _pair(web)
+    _enroll_again(web)
+    _pair(web)
+    web.post("/settings/cloud/wipe", data=_wipe_form(web.get("/settings").text))
+    assert {name for name, _ in accesses} == {"get", "pop", "__setitem__"}
+    assert all(locked for _, locked in accesses), accesses
 
 
 def test_enrolling_again_keeps_another_riders_pairing_code(client, monkeypatch):
