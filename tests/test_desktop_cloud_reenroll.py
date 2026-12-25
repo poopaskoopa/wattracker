@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from wattracker import config, db, server
 from wattracker.cloud import client as cloud_client
+from wattracker.cloud import desktop_sync
 from wattracker.cloud.api import CloudConfig, CloudState, create_cloud_app
 from wattracker.cloud.client import CloudEnrollmentError
 from wattracker.cloud.credentials import CloudCredentialStore, CloudCredentialUnavailable
@@ -28,6 +29,10 @@ WIPE_ROUTE = "/api/v1/account/wipe"
 STALE_CONFIRMATION = (
     "Cloud enrollment changed or this page is out of date, so this request did "
     "not delete anything. Review the current installation before confirming again."
+)
+UNREADABLE_CREDENTIAL = (
+    "The cloud credential could not be read, so this request did not delete "
+    "anything. If the system credential store is locked, unlock it and try again."
 )
 
 pytest.importorskip("cryptography")
@@ -1175,19 +1180,48 @@ def test_wipe_ahead_of_an_enrollment_deletes_only_the_old_installation(settings)
     assert clouds.misdirected == []
 
 
-def test_status_never_mixes_two_installations(settings, monkeypatch):
+class HeldCache(dict):
+    """A device cache whose reads go through ``hold``."""
+
+    def get(self, *args):
+        return self.hold(super().get)(*args)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("read", ["endpoints", "writer", "devices", "pending"])
+def test_status_never_mixes_two_installations(settings, monkeypatch, read, when):
+    """Whichever read a replacement would overtake, all belong to one cloud."""
     clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
-    desktop._devices_cache[user_id] = [{"credential_id": "old-phone"}]
-    store = desktop.credential_store
-    stored_writer_id, reading, resume = store.stored_writer_id, threading.Event(), threading.Event()
+    _add_ride(settings.path, user_id, 9)
+    assert snapshot_batch(settings.path, user_id, include_derived=False) is not None
+    phone = {"credential_id": "old-phone"}
+    desktop._devices_cache[user_id] = [phone]
+    old_pending = desktop.status(user_id).pending
+    assert old_pending > 0
+    reading, resume = threading.Event(), threading.Event()
 
-    def held_read(user_id=None):
-        if not reading.is_set():
+    def hold(real):
+        """Pause the first call, just before or just after it reads."""
+        def held(*args, **kwargs):
+            if reading.is_set():
+                return real(*args, **kwargs)
             reading.set()
+            result = real(*args, **kwargs) if when == "after" else None
             assert resume.wait(20)
-        return stored_writer_id(user_id=user_id)
+            return result if when == "after" else real(*args, **kwargs)
+        return held
 
-    monkeypatch.setattr(store, "stored_writer_id", held_read)
+    if read == "devices":
+        cache = HeldCache(desktop._devices_cache)
+        cache.hold = hold
+        desktop._devices_cache = cache
+    else:
+        target, name = {
+            "endpoints": (db, "get_cloud_sync_state"),
+            "writer": (desktop.credential_store, "stored_writer_id"),
+            "pending": (desktop_sync, "pending_snapshot_objects"),
+        }[read]
+        monkeypatch.setattr(target, name, hold(getattr(target, name)))
     status_read, statuses = _in_thread(desktop.status, user_id)
     try:
         assert reading.wait(10)
@@ -1195,7 +1229,7 @@ def test_status_never_mixes_two_installations(settings, monkeypatch):
             desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
         )
         # Without the lock the whole replacement fits in here.
-        enrolling.join(1)
+        enrolling.join(0.5)
     finally:
         resume.set()
     status_read.join(10)
@@ -1204,11 +1238,14 @@ def test_status_never_mixes_two_installations(settings, monkeypatch):
     new_writer = settings.stored_writer(user_id)
     assert enrolled[0].installation == new_writer.credential_id
     shown = statuses[0]
-    assert (shown.read_endpoint, shown.sync_endpoint, shown.installation, shown.devices) in [
+    assert (
+        shown.read_endpoint, shown.sync_endpoint, shown.installation,
+        shown.devices, shown.pending,
+    ) in [
         (clouds.old.read_endpoint, clouds.old.sync_endpoint,
-         settings.writer.credential_id, [{"credential_id": "old-phone"}]),
+         settings.writer.credential_id, [phone], old_pending),
         (clouds.new.read_endpoint, clouds.new.sync_endpoint,
-         new_writer.credential_id, []),
+         new_writer.credential_id, [], 0),
     ]
 
 
@@ -1267,6 +1304,32 @@ def test_wipe_needs_the_reference_from_the_riders_own_page(settings, reference):
     assert STALE_CONFIRMATION in settings.page()
 
 
+@pytest.mark.parametrize("differs", ["rider", "endpoint"])
+def test_wipe_reference_covers_more_than_the_writer(settings, differs):
+    """The same writer id elsewhere is not the installation the rider saw."""
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    form = settings.form()
+    if differs == "endpoint":
+        db.save_cloud_sync_state(
+            user_id, {"read_endpoint": clouds.new.read_endpoint}, path=settings.path,
+        )
+    else:
+        other_web = TestClient(settings.app)
+        other = settings.register(other_web, "second")
+        desktop.credential_store.save_writer(settings.writer, user_id=other)
+        db.save_cloud_sync_state(other, {
+            "read_endpoint": clouds.old.read_endpoint,
+            "sync_endpoint": clouds.old.sync_endpoint,
+        }, path=settings.path)
+        form = settings.form(other_web)
+    before = settings.local_state(user_id)
+    clouds.sent.clear()
+    settings.submit(form)
+    assert clouds.sent == []
+    assert settings.local_state(user_id) == before
+    assert STALE_CONFIRMATION in settings.page()
+
+
 def test_wipe_confirmation_names_its_cloud_and_keeps_the_writer_id_private(settings):
     page, writer = settings.page(), settings.writer
     section = page.split('class="cloud-wipe-settings"', 1)[1].split("</section>", 1)[0]
@@ -1289,17 +1352,28 @@ def test_migrated_read_only_installation_can_still_be_wiped(settings):
     ]
 
 
-def test_unreadable_credential_offers_and_performs_no_wipe(settings):
-    form = settings.form()
+@pytest.mark.parametrize("problem", ["locked", "damaged"])
+def test_unreadable_credential_offers_and_performs_no_wipe(settings, problem):
+    form, secrets = settings.form(), settings.secrets
+    settings.cache_pairing(settings.user_id, settings.writer)
     before = settings.local_state(settings.user_id)
-    settings.secrets.mode = "locked"
-    assert settings.form() is None
+    account = f"writer-credentials:user:{settings.user_id}"
+    stored = secrets.values[account]
+    if problem == "locked":
+        secrets.mode = "locked"
+    else:
+        secrets.values[account] = "damaged"
     settings.clouds.sent.clear()
     settings.submit(form)
-    assert STALE_CONFIRMATION in settings.page()
+    assert settings.app.state.cloud_pairings[settings.user_id] == before[-1]
+    page = settings.page()
+    # Not "enrollment changed", which would invite the rider to enroll again.
+    assert UNREADABLE_CREDENTIAL in page and STALE_CONFIRMATION not in page
+    assert "/settings/cloud/wipe" not in page
     assert settings.clouds.sent == []
-    settings.secrets.mode = None
-    assert settings.local_state(settings.user_id) == before
+    secrets.mode, secrets.values[account] = None, stored
+    # The page drops a pairing code it cannot match, so leave that out here.
+    assert settings.local_state(settings.user_id)[:-1] == before[:-1]
     # The confirmation is valid again: nothing was replaced meanwhile.
     assert settings.form() == form
 

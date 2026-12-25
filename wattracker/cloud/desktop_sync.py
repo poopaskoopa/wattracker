@@ -85,6 +85,21 @@ class CloudInstallationChanged(CloudInstallationUnavailable):
         )
 
 
+class CloudCredentialUnreadable(CloudInstallationUnavailable):
+    """A wipe could not tell which installation is enrolled."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The cloud credential could not be read, so this request did not "
+            "delete anything. If the system credential store is locked, unlock "
+            "it and try again."
+        )
+
+
+class _NoStoredWriter(CloudCredentialUnavailable):
+    """The credential store answered, and holds no writer for this rider."""
+
+
 class EditPullSchedule:
     """In-memory pull cadence with bounded idle polling and injectable time."""
 
@@ -344,11 +359,11 @@ class DesktopCloudSync:
         self._installation_locks: dict[int, threading.Lock] = {}
         self._installation_waiters: Counter[int] = Counter()
         self._deferred_syncs: set[int] = set()
-        # A second lock per rider makes the endpoints, the stored writer and
-        # the device cache change, and be read by ``status``, as one.  It is
-        # held only for that, never during a network call, so opening Settings
-        # neither waits for an upload nor interrupts it.  Always taken after
-        # the installation lock, never before it.
+        # A second lock per rider makes the endpoints, the stored writer, the
+        # device cache and the pending batch change, and be read by ``status``,
+        # as one.  It is held only for that, never during a network call, so
+        # opening Settings neither waits for an upload nor interrupts it.
+        # Always taken after the installation lock, never before it.
         self._identity_locks: dict[int, threading.Lock] = {}
         # Forgotten at exit: a page from an earlier run has to be reloaded.
         self._reference_key = secrets.token_bytes(32)
@@ -514,6 +529,9 @@ class DesktopCloudSync:
                 if state["read_endpoint"]:
                     installation = self._writer_id(user_id)
                 devices = [dict(d) for d in self._devices_cache.get(user_id, [])]
+            # While busy this is still what the database holds; like the rest
+            # of ``state`` it is then not attributed to any installation.
+            pending = self._pending_count(user_id)
         finally:
             if not busy:
                 lock.release()
@@ -531,7 +549,7 @@ class DesktopCloudSync:
             read_endpoint=state["read_endpoint"],
             sync_endpoint=state["sync_endpoint"],
             last_success=state["last_success_at"],
-            pending=self._pending_count(user_id),
+            pending=pending,
             retry=state["retry_count"],
             next_retry_at=state["next_retry_at"],
             last_error=state["last_error"],
@@ -759,7 +777,7 @@ class DesktopCloudSync:
             sync_endpoint = validate_cloud_endpoint(sync_endpoint)
         credentials = self.credential_store.load_writer(user_id=user_id)
         if credentials is None:
-            raise CloudCredentialUnavailable("cloud credentials are unavailable")
+            raise _NoStoredWriter("cloud credentials are unavailable")
         return self.client_factory(
             read_endpoint,
             credentials,
@@ -1107,6 +1125,7 @@ class DesktopCloudSync:
         ``reference`` is the ``installation_reference`` of the status the rider
         confirmed.  Anything else than the installation enrolled when the wipe
         gets its turn raises ``CloudInstallationChanged`` and sends nothing.
+        ``CloudCredentialUnreadable`` says that this could not be determined.
         """
         user_id = self._user_id(user_id)
         if not isinstance(reference, str) or not _REFERENCE_RE.fullmatch(reference):
@@ -1121,9 +1140,13 @@ class DesktopCloudSync:
             client = self._client(user_id)
         except CloudInstallationIncomplete:
             raise
-        except Exception:
-            # Without a readable credential nothing can be compared or sent.
+        except (_NoStoredWriter, ValueError):
+            # Nothing usable is enrolled, for example because it was wiped.
             raise CloudInstallationChanged() from None
+        except Exception:
+            # Perhaps only locked, so do not suggest that enrollment changed:
+            # enrolling again would give up access to the old installation.
+            raise CloudCredentialUnreadable() from None
         # Compared with what signs and receives the wipe, not with a second read.
         current = self._installation_reference(
             user_id, client.read_endpoint, client.credentials.credential_id,

@@ -15,6 +15,7 @@ from wattracker import db
 from wattracker.cloud.client import SyncCredentials
 from wattracker.cloud.credentials import CloudCredentialStore
 from wattracker.cloud.desktop_sync import (
+    CloudCredentialUnreadable,
     CloudInstallationBusy,
     CloudInstallationChanged,
     CloudInstallationIncomplete,
@@ -311,7 +312,8 @@ def test_cloud_action_errors_survive_redirect_once(client, monkeypatch, path, me
 
 
 @pytest.mark.parametrize("error", [
-    CloudInstallationBusy, CloudInstallationChanged, CloudInstallationIncomplete,
+    CloudCredentialUnreadable, CloudInstallationBusy, CloudInstallationChanged,
+    CloudInstallationIncomplete,
 ])
 @pytest.mark.parametrize("path,method,data", [
     ("/settings/cloud", "enroll",
