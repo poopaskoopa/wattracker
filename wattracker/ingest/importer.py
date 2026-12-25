@@ -1348,6 +1348,74 @@ def set_ride_rpe(
     return updated
 
 
+def _training_ftp_watts(user_id: int, path: Optional[str] = None) -> Optional[float]:
+    """The FTP that FTP feedback judges against: manual setting, else history."""
+    settings = db.get_user_settings(user_id, path=path)
+    if settings.get("ftp") and float(settings["ftp"]) > 0:
+        return round(float(settings["ftp"]), 1)
+    latest = db.latest_ftp(user_id, path=path)
+    if latest and latest.get("ftp_watts"):
+        return round(float(latest["ftp_watts"]), 1)
+    return None
+
+
+def rate_ride(
+    user_id: int, activity_id: int, rpe: int, *, path: Optional[str] = None,
+) -> dict:
+    """Rate a ride via ``set_ride_rpe`` and report what the rating recalculated.
+
+    The recalculation itself is ``set_ride_rpe``'s (synchronous FTP feedback for
+    a verified workout); this only reads the training FTP and the pending FTP
+    suggestion either side of it, so the caller can tell the rider whether the
+    rating moved their FTP, filed a suggestion, or was banked as evidence.
+    """
+    ftp_before = _training_ftp_watts(user_id, path)
+    suggestion_before = db.pending_ftp_suggestion(user_id, path=path)
+    target = set_ride_rpe(user_id, activity_id, rpe, path=path)
+    outcome = {
+        "id": activity_id,
+        "rpe": target.current,
+        "rated": target.kind,
+        "tunes_ftp": target.tunes_ftp,
+        "ftp_feedback_applied": False,
+        "ftp_evidence_banked": False,
+        "ftp_before": ftp_before,
+        "ftp_after": ftp_before,
+        "ftp_changed": False,
+        "ftp_suggestion": None,
+    }
+    if not target.tunes_ftp:
+        return outcome
+    if target.kind == "plan":
+        workout = db.get_plan_workout(user_id, target.record_id, path=path)
+    else:
+        workout = db.get_standalone_workout(user_id, target.record_id, path=path)
+    ftp_after = _training_ftp_watts(user_id, path)
+    suggestion = db.pending_ftp_suggestion(user_id, path=path)
+    outcome["ftp_feedback_applied"] = bool(workout and workout.get("feedback_applied"))
+    if not outcome["ftp_feedback_applied"]:
+        # Still unconsumed: is it evidence a later rating can combine with,
+        # by the same rules apply_rpe_ftp_feedback just used? An endurance
+        # ride, a low-compliance one, or a neutral rating never moves FTP.
+        outcome["ftp_evidence_banked"] = any(
+            item.get("kind") == target.kind
+            and int(item["id"]) == target.record_id
+            and _evidence_direction(item) != 0
+            for item in _ftp_feedback_evidence(user_id, utc_now(), path=path)
+        )
+    outcome["ftp_after"] = ftp_after
+    outcome["ftp_changed"] = ftp_after != ftp_before
+    if suggestion and (
+        suggestion_before is None or suggestion["id"] != suggestion_before["id"]
+    ):
+        outcome["ftp_suggestion"] = {
+            "id": suggestion["id"],
+            "current_ftp": round(float(suggestion["current_ftp"]), 1),
+            "suggested_ftp": round(float(suggestion["suggested_ftp"]), 1),
+        }
+    return outcome
+
+
 def _clear_cloud_rpe_feedback_pending(
     user_id: int, edit_id: str, *, path: Optional[str] = None,
 ) -> None:
@@ -2069,6 +2137,46 @@ def _neutral_rpe(workout_type: str, hard_s: Optional[int] = None) -> int:
     return max(base - NEUTRAL_RPE_MAX_DISCOUNT, min(base, scaled))
 
 
+def _ftp_feedback_evidence(
+    user_id: int, now: _dt.datetime, *, path: Optional[str] = None,
+) -> List[dict]:
+    """Unconsumed ratings that FTP feedback may use, each with its neutral RPE."""
+    since = (now.date() - _dt.timedelta(days=FTP_FEEDBACK_WINDOW_DAYS)).isoformat()
+    evidence = []
+    for item in db.unused_feedback_evidence(user_id, since, path=path):
+        if float(item.get("compliance") or 0) < PROFILE_MIN_COMPLIANCE:
+            continue
+        # Plan completions must still verify (linked activity, matching date,
+        # duration and objective profile) before their RPE can move FTP; a stale
+        # or weak completion link is treated as unverified rather than trusted.
+        if item.get("kind") == "plan":
+            workout = db.get_plan_workout(user_id, int(item["id"]), path=path)
+            if not plan_workout_completion_verified(
+                user_id, workout or {}, path=path,
+            ):
+                continue
+        item["neutral_rpe"] = _neutral_rpe(
+            item["type"], _zwo_hard_seconds(item.get("zwo"))
+        )
+        evidence.append(item)
+    return evidence
+
+
+def _evidence_direction(item: dict) -> int:
+    """-1 felt easy, +1 felt hard, 0 neutral (moves nothing).
+
+    One point either side of the session's own neutral. At a full dose these
+    are the same fixed bands as before (7/9 for threshold and sweet spot,
+    8/10 for VO2max); a truncated session simply expects less.
+    """
+    rpe = int(item["rpe"])
+    if rpe <= item["neutral_rpe"] - 1:
+        return -1
+    if rpe >= item["neutral_rpe"] + 1:
+        return 1
+    return 0
+
+
 def apply_rpe_ftp_feedback(
     user_id: int, now: Optional[_dt.datetime] = None, *,
     path: Optional[str] = None,
@@ -2118,29 +2226,9 @@ def apply_rpe_ftp_feedback(
             return None
         current = float(latest["ftp_watts"])
         ftp_date = latest["date"]
-    since = (now.date() - _dt.timedelta(days=FTP_FEEDBACK_WINDOW_DAYS)).isoformat()
-    evidence = []
-    for item in db.unused_feedback_evidence(user_id, since, path=path):
-        if float(item.get("compliance") or 0) < PROFILE_MIN_COMPLIANCE:
-            continue
-        # Plan completions must still verify (linked activity, matching date,
-        # duration and objective profile) before their RPE can move FTP; a stale
-        # or weak completion link is treated as unverified rather than trusted.
-        if item.get("kind") == "plan":
-            workout = db.get_plan_workout(user_id, int(item["id"]), path=path)
-            if not plan_workout_completion_verified(
-                user_id, workout or {}, path=path,
-            ):
-                continue
-        item["neutral_rpe"] = _neutral_rpe(
-            item["type"], _zwo_hard_seconds(item.get("zwo"))
-        )
-        evidence.append(item)
-    # One point either side of the session's own neutral. At a full dose these
-    # are the same fixed bands as before (7/9 for threshold and sweet spot,
-    # 8/10 for VO2max); a truncated session simply expects less.
-    low = [e for e in evidence if int(e["rpe"]) <= e["neutral_rpe"] - 1]
-    high = [e for e in evidence if int(e["rpe"]) >= e["neutral_rpe"] + 1]
+    evidence = _ftp_feedback_evidence(user_id, now, path=path)
+    low = [e for e in evidence if _evidence_direction(e) < 0]
+    high = [e for e in evidence if _evidence_direction(e) > 0]
     chosen: List[dict]
     if len(low) >= FTP_FEEDBACK_MIN_WORKOUTS:
         chosen = low

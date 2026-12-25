@@ -3196,17 +3196,21 @@ def create_app() -> FastAPI:
     def api_activity_rpe(
         request: Request, activity_id: int, rpe: object = Body(None, embed=True)
     ):
-        """Rate the activity or its eligible workout through the shared resolver."""
+        """Rate the activity or its eligible workout through the shared resolver.
+
+        ``id`` and ``rpe`` are the original contract; the rest reports the
+        FTP feedback the rating ran, for the ride page's post-ride prompt.
+        """
         uid = _uid(request)
         try:
-            target = importer.set_ride_rpe(
+            outcome = importer.rate_ride(
                 uid, activity_id, rpe, path=config.db_path(),
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
             return JSONResponse({"error": "activity not found"}, status_code=404)
-        return JSONResponse({"id": activity_id, "rpe": target.current})
+        return JSONResponse(outcome)
 
     @app.post("/api/activity/{activity_id}/weight")
     def api_activity_weight(
@@ -5718,6 +5722,8 @@ def create_app() -> FastAPI:
             "profile": profile,
         }
 
+    _RAMP_UNSET = object()
+
     def _ramp_test_result(controller) -> Optional[dict]:
         """The ramp-test result for a finished ride, or None if it was not one.
 
@@ -6651,6 +6657,7 @@ def create_app() -> FastAPI:
                 offline_s = 0.0
                 resumed = False
                 revoked = False
+                ramp_result = _RAMP_UNSET
                 while controller.status != "finished":
                     # Re-asked every tick, not just at the handshake. See
                     # _end_revoked_ride: without this a socket opened one
@@ -6813,7 +6820,18 @@ def create_app() -> FastAPI:
                                             ),
                                         }
                                     )
-                    await websocket.send_json(controller.state())
+                    frame = controller.state()
+                    if controller.status == "finished":
+                        # The ride just ended inside poll (the rider stopped
+                        # pedalling). This frame reaches the page about a
+                        # tick before the closing one, so it must already
+                        # carry the ramp-test result - the page presents the
+                        # end of the ride from the first finished frame.
+                        if ramp_result is _RAMP_UNSET:
+                            ramp_result = _ramp_test_result(controller)
+                        if ramp_result is not None:
+                            frame["ramp_test"] = ramp_result
+                    await websocket.send_json(frame)
                     if controller.current_power > 0:
                         inactive_s = 0.0
                     else:
@@ -6854,7 +6872,8 @@ def create_app() -> FastAPI:
                     # decide every workout they are prescribed from here on.
                     # It is only ever OFFERED - see the accept route, which is
                     # the only thing that writes.
-                    ramp_result = _ramp_test_result(controller)
+                    if ramp_result is _RAMP_UNSET:
+                        ramp_result = _ramp_test_result(controller)
                     if ramp_result is not None:
                         final_state["ramp_test"] = ramp_result
                     await websocket.send_json(final_state)
@@ -6957,7 +6976,9 @@ def create_app() -> FastAPI:
                     await _end_revoked_ride(websocket, controller)
                     return
                 controller.tick(power=pedal, dt=step_dt)
-                await websocket.send_json(controller.state())
+                # "simulated" tells the ride page not to ask for an RPE: a
+                # number nobody pedalled for must not feed FTP feedback.
+                await websocket.send_json({**controller.state(), "simulated": True})
                 frames += 1
                 await asyncio.sleep(0.01)
             if controller.status != "finished":
@@ -6965,7 +6986,7 @@ def create_app() -> FastAPI:
             # No ramp-test result here, deliberately. Simulate is a preview of
             # the ride screen at a fixed wattage; a number produced by nobody
             # pedalling must never be put in front of the rider as their FTP.
-            await websocket.send_json(controller.state())
+            await websocket.send_json({**controller.state(), "simulated": True})
         except Exception:
             pass
         finally:

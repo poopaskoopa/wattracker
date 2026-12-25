@@ -592,6 +592,9 @@ class RideController:
             "ftp": self.ftp,
             "name": self.session.name,
             "activity_id": self.activity_id,
+            # Lets the ride page tell "finished, not saved" (autosave off, or
+            # the save failed) from "ended before the first pedal stroke".
+            "started": self._ever_started,
             "workout_id": self.workout_id,
             "erg_available": self.erg_available,
             "erg_enabled": self.erg_enabled,
