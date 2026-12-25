@@ -1032,7 +1032,8 @@ def test_an_edit_during_the_first_github_check_is_not_overwritten(question, extr
     assert ("--dry-run" in _printed_deploy_command(captured.err)) == (extra == ["--dry-run"])
 
 
-def test_an_edit_while_the_image_is_looked_up_is_not_overwritten(world):
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_an_edit_while_the_image_is_looked_up_is_not_overwritten(extra, world):
     """The second list of publishing runs comes after the first check has ended."""
     world.write(LOCK_ON)
     real, lists = world._gh, []
@@ -1046,7 +1047,7 @@ def test_an_edit_while_the_image_is_looked_up_is_not_overwritten(world):
 
     world._gh = gh
     before = world.path.read_bytes()
-    assert world.deploy() == 1
+    assert world.deploy(*extra) == 1
     assert world.path.read_bytes() == before.replace(b"cloud.example.com", b"moved.example.com")
     assert "az" not in world.children
 
