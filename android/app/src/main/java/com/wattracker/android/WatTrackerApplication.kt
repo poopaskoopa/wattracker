@@ -29,8 +29,10 @@ import com.wattracker.android.cloud.StoreHealth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -154,6 +156,12 @@ object WatTrackerApp {
     fun start(context: Context) {
         ensureStarted(context)
     }
+
+    /**
+     * Run a pairing or removal operation on the process-wide scope so screen
+     * rotation or leaving Settings cannot cancel it mid-flight (#588).
+     */
+    fun <T> launchAppScoped(block: suspend () -> T): Deferred<T> = scope.async { block() }
 
     suspend fun readModel(context: Context): ReadModel {
         ensureStarted(context).await()

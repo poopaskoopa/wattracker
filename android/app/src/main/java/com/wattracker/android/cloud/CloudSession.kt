@@ -13,6 +13,7 @@ import kotlin.math.pow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -143,24 +144,32 @@ class CloudSession(
     private var pendingRefresh: CompletableDeferred<ReaderToken>? = null
 
     init {
-        // An unfinished removal from a prior start -- a credential wipe that
-        // failed, leaving the device paired with an empty cache -- is completed
-        // now. Runs on the construction thread, which the app keeps off main.
-        // The flag is read, not consumed, and is cleared only after the wipe
-        // succeeds: a process death in the middle of this block leaves it set,
-        // so the start after that retries instead of resuming as paired.
+        // Complete an unfinished removal from a prior launch off the main
+        // thread. Wipe the cache before the credential, and keep the device
+        // removed without loading credentials if the wipe fails again.
+        var pendingRemovalFailed = false
         if (removalGate.isPending()) {
             try {
-                credentials.clear()
                 cache.removeAll(lifecycleGeneration.toLong())
+                credentials.clear()
                 removalGate.clearPending()
             } catch (_: Exception) {
-                removalGate.markPending()
+                try {
+                    removalGate.markPending()
+                } catch (_: Exception) {
+                    // Gate is already pending from the prior launch.
+                }
+                pendingRemovalFailed = true
             }
         }
-        val stored = credentials.load()
-        device = stored
-        state = if (stored == null) DeviceState.unpaired else DeviceState.paired
+        if (pendingRemovalFailed) {
+            device = null
+            state = DeviceState.removed
+        } else {
+            val stored = credentials.load()
+            device = stored
+            state = if (stored == null) DeviceState.unpaired else DeviceState.paired
+        }
     }
 
     // MARK: - What the app asks
@@ -266,42 +275,46 @@ class CloudSession(
             is CloudApiResult.Failure -> throw Failure.Server(result.status)
             is CloudApiResult.Success -> result.value
         }
-        val newGeneration = mutex.withLock {
-            if (lifecycleGeneration != beforeGeneration) throw lifecycleFailure()
-            lifecycleGeneration += 1
-            lifecycleGeneration
-        }
-        onIo { cache.removeAll(newGeneration.toLong()) }
-        onIo { credentials.save(pairing.device) }
-        onIo { removalGate.clearPending() }
-        val expiresIn = pairing.expiresIn?.takeIf { it > 0.0 } ?: defaultContextLifetime
-        val effectiveExpiresIn = min(expiresIn, maximumContextLifetime)
-        return mutex.withLock {
-            if (lifecycleGeneration != newGeneration) throw lifecycleFailure()
-            device = pairing.device
-            state = DeviceState.paired
-            mintCount += 1
-            token = ReaderToken(
-                value = pairing.initialReaderContext,
-                generation = mintCount,
-                expiresAt = now() + (effectiveExpiresIn * 1000).toLong(),
-            )
-            consecutiveFailures = 0
-            consecutiveRejections = 0
-            nextAttemptAllowedAt = null
-            gateIsColdStart = false
-            activityObjects.clear()
-            activityObjectLru.clear()
-            activityObjectGenerations.clear()
-            activityCollectionRevisions.clear()
-            pairing.device
+        return withContext(NonCancellable) {
+            val newGeneration = mutex.withLock {
+                if (lifecycleGeneration != beforeGeneration) throw lifecycleFailure()
+                lifecycleGeneration += 1
+                lifecycleGeneration
+            }
+            onIo { cache.removeAll(newGeneration.toLong()) }
+            onIo { credentials.save(pairing.device) }
+            onIo { removalGate.clearPending() }
+            val expiresIn = pairing.expiresIn?.takeIf { it > 0.0 } ?: defaultContextLifetime
+            val effectiveExpiresIn = min(expiresIn, maximumContextLifetime)
+            mutex.withLock {
+                if (lifecycleGeneration != newGeneration) throw lifecycleFailure()
+                device = pairing.device
+                state = DeviceState.paired
+                mintCount += 1
+                token = ReaderToken(
+                    value = pairing.initialReaderContext,
+                    generation = mintCount,
+                    expiresAt = now() + (effectiveExpiresIn * 1000).toLong(),
+                )
+                consecutiveFailures = 0
+                consecutiveRejections = 0
+                nextAttemptAllowedAt = null
+                gateIsColdStart = false
+                activityObjects.clear()
+                activityObjectLru.clear()
+                activityObjectGenerations.clear()
+                activityCollectionRevisions.clear()
+                pairing.device
+            }
         }
     }
 
     /** Forget this device locally: credential, token and cache. */
     suspend fun signOut() {
-        val newGeneration = mutex.withLock { signOutState() }
-        removeDisk(newGeneration)
+        withContext(NonCancellable) {
+            val newGeneration = mutex.withLock { signOutState() }
+            removeDisk(newGeneration)
+        }
     }
 
     /** Revoke this device on the server and forget it locally. */
@@ -315,7 +328,7 @@ class CloudSession(
             throw Failure.Offline()
         }
         return when (result) {
-            is CloudApiResult.Success -> {
+            is CloudApiResult.Success -> withContext(NonCancellable) {
                 val newGeneration = mutex.withLock {
                     if (lifecycleGeneration != generation) throw lifecycleFailure()
                     signOutState()
@@ -326,12 +339,14 @@ class CloudSession(
             is CloudApiResult.Failure -> {
                 if (removalCompletesLocally(result.status, result.serverDateMillis, now())) {
                     // Complete removal locally only if the session hasn't re-paired mid-flight
-                    val newGeneration = mutex.withLock {
-                        if (lifecycleGeneration != generation) throw lifecycleFailure()
-                        signOutState()
+                    withContext(NonCancellable) {
+                        val newGeneration = mutex.withLock {
+                            if (lifecycleGeneration != generation) throw lifecycleFailure()
+                            signOutState()
+                        }
+                        removeDisk(newGeneration)
+                        RemoveDeviceResult.LocalFallback
                     }
-                    removeDisk(newGeneration)
-                    RemoveDeviceResult.LocalFallback
                 } else {
                     throw Failure.Server(result.status)
                 }
@@ -603,24 +618,44 @@ class CloudSession(
     }
 
     /**
-     * The durable half of a removal, run off the state lock. The rider's
-     * cached data goes first -- so a failed credential wipe still leaves
-     * nothing readable -- then the credential. A credential wipe that fails is
-     * recorded so the next start finishes it.
+     * Wipe cached rider data and credentials off the state lock.
+     *
+     * Marks the removal pending before touching disk and clears it only after
+     * both wipes succeed. Runs under [NonCancellable] so caller cancellation
+     * cannot leave credentials on disk while memory already shows removed.
      */
     private suspend fun removeDisk(generation: Int) {
-        onIo { cache.removeAll(generation.toLong()) }
-        try {
-            onIo { credentials.clear() }
-        } catch (e: Exception) {
-            // The flag write can be refused too; report it, but keep the
-            // original wipe failure as the primary exception.
+        withContext(NonCancellable) {
+            var gateError: Exception? = null
             try {
-                removalGate.markPending()
-            } catch (gateFailure: Exception) {
-                e.addSuppressed(gateFailure)
+                onIo { removalGate.markPending() }
+            } catch (e: Exception) {
+                gateError = e
             }
-            throw e
+            var cacheError: Exception? = null
+            try {
+                onIo { cache.removeAll(generation.toLong()) }
+            } catch (e: Exception) {
+                cacheError = e
+            }
+            try {
+                onIo { credentials.clear() }
+            } catch (e: Exception) {
+                if (cacheError != null) e.addSuppressed(cacheError)
+                if (gateError != null) e.addSuppressed(gateError)
+                throw e
+            }
+            if (cacheError != null) {
+                if (gateError != null) cacheError.addSuppressed(gateError)
+                throw cacheError
+            }
+            if (gateError == null) {
+                try {
+                    onIo { removalGate.clearPending() }
+                } catch (_: Exception) {
+                    // Cache and credentials are already gone; next start clears the gate.
+                }
+            }
         }
     }
 

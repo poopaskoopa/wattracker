@@ -2,10 +2,12 @@ package com.wattracker.android.cloud
 
 import com.wattracker.android.json.JsonValue
 import com.wattracker.android.json.toJson
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.time.Duration.Companion.milliseconds
 import org.junit.Assert.assertEquals
@@ -1210,14 +1212,28 @@ class CloudSessionTest {
 
     @Test
     fun aFailedRemovalRetryKeepsTheGatePending() {
-        // The wipe fails again: the flag stays set so the start after that
-        // retries, and the stale credential is not silently forgotten.
+        // The wipe fails again: the cache is still wiped first, the flag stays
+        // set, credentials are not loaded, and the session starts removed (#588 H7).
         val gate = InMemoryRemovalGate()
         gate.markPending()
+        val events = mutableListOf<String>()
+        var loadCalled = false
+        val innerCache = InMemorySnapshotCache({ nowMillis })
+        innerCache.store(listOf(profileItem(4)), 4, CloudRoute.Dashboard, full = true, generation = 0)
+        val cache = object : SnapshotCache by innerCache {
+            override fun removeAll(generation: Long) {
+                events.add("cache.removeAll")
+                innerCache.removeAll(generation)
+            }
+        }
         val credentialStore = object : DeviceCredentialStore {
-            override fun load(): PairedDevice? = paired
+            override fun load(): PairedDevice? {
+                loadCalled = true
+                return paired
+            }
             override fun save(device: PairedDevice) {}
             override fun clear() {
+                events.add("credentials.clear")
                 throw IOException("disk full")
             }
             override fun loadLocal(): LocalCredentials? = null
@@ -1227,13 +1243,187 @@ class CloudSessionTest {
         val session = CloudSession(
             client = noNetworkClient(),
             credentials = credentialStore,
-            cache = InMemorySnapshotCache(),
+            cache = cache,
             removalGate = gate,
             clock = { nowMillis },
             random = { 0.5 },
         )
         assertTrue(gate.isPending())
-        assertEquals(CloudSession.DeviceState.paired, session.deviceState)
+        assertFalse(session.isPaired)
+        assertEquals(CloudSession.DeviceState.removed, session.deviceState)
+        assertFalse(loadCalled)
+        assertNull(innerCache.load(CloudRoute.Dashboard))
+        assertEquals(listOf("cache.removeAll", "credentials.clear"), events)
+    }
+
+    @Test
+    fun removeDeviceCompletesDiskWipeWhenCallerCancelledAtEachSuspensionPoint() = runTest {
+        val points = listOf("markPending", "cache.removeAll", "credentials.clear", "clearPending")
+        for (cancelAt in points) {
+            val innerStore = InMemoryDeviceCredentialStore().apply { save(paired) }
+            val innerCache = InMemorySnapshotCache({ nowMillis })
+            innerCache.store(listOf(profileItem(3)), 3, CloudRoute.Dashboard, full = true, generation = 0)
+            val innerGate = InMemoryRemovalGate()
+            var callerJob: Job? = null
+
+            val gate = object : RemovalGate {
+                override fun isPending(): Boolean = innerGate.isPending()
+                override fun markPending() {
+                    innerGate.markPending()
+                    if (cancelAt == "markPending") callerJob?.cancel()
+                }
+                override fun clearPending() {
+                    if (cancelAt == "clearPending") callerJob?.cancel()
+                    innerGate.clearPending()
+                }
+            }
+            val cache = object : SnapshotCache by innerCache {
+                override fun removeAll(generation: Long) {
+                    if (cancelAt == "cache.removeAll") callerJob?.cancel()
+                    innerCache.removeAll(generation)
+                }
+            }
+            val credStore = object : DeviceCredentialStore by innerStore {
+                override fun clear() {
+                    if (cancelAt == "credentials.clear") callerJob?.cancel()
+                    innerStore.clear()
+                }
+            }
+            val client = CloudClient(
+                "http",
+                "host",
+                signer,
+                FakeTransport { CloudResponse(200, """{"revoked":true}""".toByteArray(), null, nowMillis) },
+            ) { nowMillis / 1000 }
+            val currentSession = CloudSession(
+                client = client,
+                credentials = credStore,
+                cache = cache,
+                removalGate = gate,
+                clock = { nowMillis },
+                random = { 0.5 },
+            )
+
+            callerJob = launch { currentSession.removeDevice() }
+            callerJob.join()
+
+            // NonCancellable finished the disk wipe immediately, before any restart.
+            assertNull("cancelAt=$cancelAt before rebuild store", innerStore.load())
+            assertNull("cancelAt=$cancelAt before rebuild cache", innerCache.load(CloudRoute.Dashboard))
+            assertFalse("cancelAt=$cancelAt before rebuild gate", innerGate.isPending())
+
+            val rebuilt = CloudSession(
+                client = noNetworkClient(),
+                credentials = innerStore,
+                cache = innerCache,
+                removalGate = innerGate,
+                clock = { nowMillis },
+                random = { 0.5 },
+            )
+            assertFalse("cancelAt=$cancelAt left session paired", rebuilt.isPaired)
+            assertEquals("cancelAt=$cancelAt", CloudSession.DeviceState.unpaired, rebuilt.deviceState)
+        }
+    }
+
+    @Test
+    fun removeDiskCacheThrowMarksPendingAndClearsCredentials() = runTest {
+        val innerStore = InMemoryDeviceCredentialStore().apply { save(paired) }
+        val innerCache = InMemorySnapshotCache({ nowMillis })
+        innerCache.store(listOf(profileItem(3)), 3, CloudRoute.Dashboard, full = true, generation = 0)
+        val innerGate = InMemoryRemovalGate()
+        val failingCache = object : SnapshotCache by innerCache {
+            override fun removeAll(generation: Long) {
+                throw IOException("cache locked")
+            }
+        }
+        val currentSession = CloudSession(
+            client = noNetworkClient(),
+            credentials = innerStore,
+            cache = failingCache,
+            removalGate = innerGate,
+            clock = { nowMillis },
+            random = { 0.5 },
+        )
+
+        try {
+            currentSession.signOut()
+            fail("Expected IOException")
+        } catch (_: IOException) {
+            // expected
+        }
+
+        assertTrue(innerGate.isPending())
+        assertNull(innerStore.load())
+
+        val rebuilt = CloudSession(
+            client = noNetworkClient(),
+            credentials = innerStore,
+            cache = innerCache,
+            removalGate = innerGate,
+            clock = { nowMillis },
+            random = { 0.5 },
+        )
+        assertFalse(rebuilt.isPaired)
+        assertEquals(CloudSession.DeviceState.unpaired, rebuilt.deviceState)
+        assertNull(innerCache.load(CloudRoute.Dashboard))
+        assertFalse(innerGate.isPending())
+    }
+
+    @Test
+    fun pairCompletesCommitWhenCallerCancelledAtEachSuspensionPoint() = runTest {
+        val points = listOf("cache.removeAll", "credentials.save", "clearPending")
+        for (cancelAt in points) {
+            val innerStore = InMemoryDeviceCredentialStore()
+            val innerCache = InMemorySnapshotCache({ nowMillis })
+            innerCache.store(listOf(profileItem(9)), 9, CloudRoute.Dashboard, full = true, generation = 0)
+            val innerGate = InMemoryRemovalGate()
+            var callerJob: Job? = null
+
+            val gate = object : RemovalGate {
+                override fun isPending(): Boolean = innerGate.isPending()
+                override fun markPending() = innerGate.markPending()
+                override fun clearPending() {
+                    if (cancelAt == "clearPending") callerJob?.cancel()
+                    innerGate.clearPending()
+                }
+            }
+            val cache = object : SnapshotCache by innerCache {
+                override fun removeAll(generation: Long) {
+                    if (cancelAt == "cache.removeAll") callerJob?.cancel()
+                    innerCache.removeAll(generation)
+                }
+            }
+            val credStore = object : DeviceCredentialStore by innerStore {
+                override fun save(device: PairedDevice) {
+                    if (cancelAt == "credentials.save") callerJob?.cancel()
+                    innerStore.save(device)
+                }
+            }
+            val client = CloudClient(
+                "http",
+                "host",
+                signer,
+                FakeTransport { CloudResponse(200, pairingJson().toByteArray(), null, nowMillis) },
+            ) { nowMillis / 1000 }
+            val currentSession = CloudSession(
+                client = client,
+                credentials = credStore,
+                cache = cache,
+                removalGate = gate,
+                clock = { nowMillis },
+                random = { 0.5 },
+            )
+            innerGate.markPending()
+
+            callerJob = launch { currentSession.pair("THE-CODE", "bike phone") }
+            callerJob.join()
+
+            assertTrue("cancelAt=$cancelAt", currentSession.isPaired)
+            assertEquals("cancelAt=$cancelAt", CloudSession.DeviceState.paired, currentSession.deviceState)
+            assertNotNull("cancelAt=$cancelAt", innerStore.load())
+            assertNull("cancelAt=$cancelAt", innerCache.load(CloudRoute.Dashboard))
+            assertFalse("cancelAt=$cancelAt", innerGate.isPending())
+        }
     }
 
     /** A client that must never touch the network; these tests run init only. */
