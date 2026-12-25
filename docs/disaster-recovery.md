@@ -207,10 +207,14 @@ mkdir "$d" && mv ~/.wattracker/wattracker.db* "$d"/
 **If it says `different page size`,** move the current database aside with the same
 commands, then restore.
 
-**If it says `the final check failed`,** or that it cannot tell whether the restore
-worked, do not open WatTracker. The previous database is saved as the `pre-restore`
-backup it names. Check the disk and free space, list the backups again because the
-numbers have changed, then restore again.
+**If it says `the final check failed` or `may or may not have taken effect`,** do not
+open WatTracker. The previous database is saved as the `pre-restore` backup it names.
+Check the disk and free space, list the backups again because the numbers have
+changed, then restore again.
+
+**If it says `another program created a database during the restore`,** quit that
+program. If you opened WatTracker by mistake and have nothing new in it, run the
+restore again. Otherwise check that database first: its newest data may be lost.
 
 #### Windows commands
 
