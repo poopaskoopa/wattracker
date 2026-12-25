@@ -288,4 +288,120 @@ class DashboardDataTest {
         assertNull("blank", DashboardData.parseDate("   "))
         assertNull("absent", DashboardData.parseDate(null))
     }
+
+    @Test
+    fun dateOnlyValuesGoStraightToParseDayWithoutTimestampExceptions() {
+        var timestampCalls = 0
+        var dayCalls = 0
+
+        val parsed = DashboardData.parseDateWith(
+            value = "2024-05-10",
+            parseTimestamp = {
+                timestampCalls += 1
+                PublishedTime.parse(it)
+            },
+            parseDay = {
+                dayCalls += 1
+                PublishedTime.parseDay(it)
+            },
+        )
+        assertEquals(DashboardData.parseDate("2024-05-10"), parsed)
+        assertEquals(0, timestampCalls)
+        assertEquals(1, dayCalls)
+
+        // Malformed 10-character values also skip timestamp parsing and return null.
+        val bad = DashboardData.parseDateWith(
+            value = "2024-99-99",
+            parseTimestamp = {
+                timestampCalls += 1
+                PublishedTime.parse(it)
+            },
+            parseDay = {
+                dayCalls += 1
+                PublishedTime.parseDay(it)
+            },
+        )
+        assertNull(bad)
+        assertEquals(0, timestampCalls)
+        assertEquals(2, dayCalls)
+    }
+
+    @Test
+    fun parseDateMatchesPublishedTimeAcrossDateOnlyNaiveOffsetAndMalformed() {
+        val cases = listOf(
+            "2024-05-10",
+            "2024-05-10T18:04:00",
+            "2024-05-10T18:04:00.123456Z",
+            "2024-05-10T20:04:00+02:00",
+            "not-a-date",
+            "2024-13-40",
+            "2024-05-10T18:04:00Garbage",
+            "",
+            "   ",
+            null,
+        )
+        for (raw in cases) {
+            val expected = (PublishedTime.parse(raw) ?: PublishedTime.parseDay(raw))?.let(java.util.Date::from)
+            assertEquals("input=$raw", expected, DashboardData.parseDate(raw))
+        }
+    }
+
+    @Test
+    fun fromSnapshotAndWindowQueriesPreParseDatesOncePerPoint() {
+        val rawDates = listOf(
+            "2024-05-15",
+            "bad-z",
+            "2024-05-01T12:00:00Z",
+            "2024-01-10",
+            "2024-05-10T14:00:00+02:00",
+            "bad-a",
+            "2024-05-12T08:30:00",
+        )
+        val items = rawDates.mapIndexed { idx, d ->
+            CloudItem(
+                id = "load-$idx",
+                kind = CloudKind.LoadPoint,
+                revision = 1,
+                payload = CloudPayload.LoadPoint(
+                    LoadPoint(date = d, tss = 50.0, ctl = 60.0 + idx, atl = 65.0, tsb = -5.0),
+                ),
+            )
+        }
+        val snapshot = CloudSnapshot(
+            route = CloudRoute.Dashboard,
+            revision = 1,
+            items = items,
+            source = CloudSnapshot.Source.network,
+            asOf = 1000L,
+        )
+
+        var parseCalls = 0
+        val data = DashboardData.fromSnapshot(snapshot) { raw ->
+            parseCalls += 1
+            DashboardData.parseDate(raw)
+        }
+
+        // Query latestLoadPoint and every LoadWindow multiple times.
+        assertEquals("2024-05-15", data.latestLoadPoint?.date)
+        val sixWeeks = data.points(LoadWindow.SIX_WEEKS)
+        val sixMonths = data.points(LoadWindow.SIX_MONTHS)
+        val oneYear = data.points(LoadWindow.ONE_YEAR)
+
+        assertEquals(rawDates.size, parseCalls)
+        assertEquals(
+            listOf(
+                "2024-01-10",
+                "2024-05-01T12:00:00Z",
+                "2024-05-10T14:00:00+02:00",
+                "2024-05-12T08:30:00",
+                "2024-05-15",
+                "bad-a",
+                "bad-z",
+            ),
+            data.loadPoints.map { it.date },
+        )
+        assertEquals(4, sixWeeks.size)
+        assertEquals(5, sixMonths.size)
+        assertEquals(5, oneYear.size)
+    }
 }
