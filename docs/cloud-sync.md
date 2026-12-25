@@ -54,6 +54,9 @@ contract is:
 
 ### One-time operator bootstrap
 
+Before every invitation, [check that the installation list has
+room](disaster-recovery.md#check-for-room-first).
+
 The operator runs `python -m wattracker.cloud.admin invite`. The tool reads
 `WATTRACKER_CLOUD_OPERATOR_TOKEN` or the `wattracker.cloud` OS keychain entry
 `operator-token`; it never accepts the token as an argument. Set the read

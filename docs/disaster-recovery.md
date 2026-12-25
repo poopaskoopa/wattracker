@@ -195,6 +195,10 @@ not move any files. Quit WatTracker, run `./stop.sh` if you used `./start.sh`,
 close anything else that has the database open, and try again. `Refusing to restore:
 a wattracker process is running` or `something is listening on port` means the same.
 
+**If it says `backup ... is not usable`,** the backup you chose could not be copied, or
+is damaged. The current database was not changed, so do not move it. Check the free space
+and your access to the data folder, then list the backups and choose another one.
+
 **If it says `pre-restore backup failed`,** read the rest of the line:
 
 - `database or disk is full`: free some space (about three times the size of the
@@ -322,11 +326,13 @@ Run these from a source checkout set up as in the
 export WATTRACKER_CLOUD_READ_ENDPOINT='https://READ_APP_HOST'
 read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOKEN
 
-.venv/bin/python -m wattracker.cloud.admin invite
+.venv/bin/python -m wattracker.cloud.admin version
 .venv/bin/python -m wattracker.cloud.admin list-installations
 .venv/bin/python -m wattracker.cloud.admin revoke-installation HANDLE
-.venv/bin/python -m wattracker.cloud.admin version
 ```
+
+**To invite someone,** always start with [check for room](#check-for-room-first). The
+command is in [the steps after it](#write-each-handle-down).
 
 - The deployment calls this same value `WATTRACKER_OPERATOR_TOKEN`; these
   commands read `WATTRACKER_CLOUD_OPERATOR_TOKEN`.
@@ -338,7 +344,6 @@ read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOK
 - Revoking cuts off that desktop and all its phones. It does not delete their
   cloud data, and a revoked desktop can no longer delete it either.
 - Revoking cannot be undone.
-- **Before every `invite`,** [check for room](#check-for-room-first).
 
 ### Which handle is whose
 
@@ -389,50 +394,92 @@ to make room.
 
 #### Write each handle down
 
-Do this for one desktop at a time, after [checking for room](#check-for-room-first).
+Do this for one desktop at a time.
 
-1. List, and keep the full output.
-2. Send one invitation and wait until that rider has enrolled.
-3. List again. Go on only if both lists have fewer than 64 rows, every old handle is
-   still there and **exactly one** is new.
-4. Write down, somewhere private, the rider's name, the new handle, the date and the
-   number of rows. Save this list too: you cannot list while the cloud is off.
+1. [Check for room](#check-for-room-first). Go on only if there is.
+2. List, and keep the full output:
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin list-installations
+   ```
+
+3. Create one invitation and send it as in
+   [section 4](#4-connect-a-desktop-to-the-cloud):
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin invite
+   ```
+
+4. <a id="check-the-enrollment"></a>**Ask the rider if it worked.** Both must be true:
+   - After they clicked **Save cloud settings**, Settings came back with **no error
+     message**. If the page did not load, or they are not sure, count it as an error.
+   - **Last successful push** now shows a time **later than that click**. `Never` means
+     not yet: wait up to 15 minutes and reload.
+
+   Nothing less is proof. If enrolling fails, the old enrollment can keep working:
+   Settings still says **Enrolled**, still gives pairing codes, and can even push again
+   later.
+5. List again. Write the new handle down **only if** step 4 passed, both lists have fewer
+   than 64 rows, every old handle is still there and **exactly one** is new.
+6. Note, somewhere private, the rider's name, the new handle, the date and the number of
+   rows. Save this list too: you cannot list while the cloud is off.
 
 **No new handle?** It did not enroll, or not yet. Let the invitation expire, then
-[check for room](#check-for-room-first) again before sending another. An enrollment
-that seemed to fail may still have added a row.
+[check for room](#check-for-room-first) again before sending another.
+
+<a id="unattributed-handle"></a>**One new handle, but an error or no later push?** The
+rider may still be using their old enrollment, and the new handle may belong to someone
+else who used the invitation.
+
+- Do not write it down as this rider's, and **do not revoke their old handle**.
+- Note it as "unknown, from an attempt on this date". Do not assume nobody uses it.
+- Let the invitation expire, then [check for room](#check-for-room-first) again before
+  another try. The unknown handle counts as a row.
+- Once **every** rider has a handle in your notes that passed step 4, and the list has
+  fewer than 64 rows, an unknown `active` handle is not any rider's: revoke it.
+- **If the operator token may have leaked, you think a stranger enrolled, or a device is
+  missing and you cannot name its handle,** do not wait for that: an unknown handle means
+  you must [contain it](#contain-a-missing-device).
 
 **Two or more new handles? Stop.** You cannot tell which is whose. Send no more
 invitations, and do not revoke by guessing. First find out who used an invitation:
 
-- **You can name everyone,** each of them can generate a pairing code, there are exactly
-  as many new handles as people, and no device is missing: nobody needs cutting off. Note
-  that these handles belong to these riders together. To settle it, and only if there is
+- **You can name everyone, all of them passed step 4,** there are exactly as many new
+  handles as people, and no device is missing: nobody needs cutting off. Note that these
+  handles belong to these riders together. To settle it, and only if there is
   [room](#check-for-room-first) for all of them, have each [enroll
   again](#enrolling-again), one at a time. Once each has a new handle in your notes, the
   ones you noted together are all old: revoke them. Without room, leave the note as it is.
+- **You can name everyone, but someone did not pass step 4:** write none of the handles
+  down as anyone's, and revoke nobody's old handle. Treat them all as
+  [unknown](#unattributed-handle).
 - **Otherwise** someone else may have enrolled. Treat it as a
   [leaked operator token](#if-the-operator-token-leaks).
 
-**No notes yet?** If you have only ever invited one rider, the list has fewer than
-64 rows and exactly one handle is `active`, that handle is theirs. If you have ever
-invited anyone else, one `active` handle proves nothing. Then
-[check for room](#check-for-room-first) for **all** the riders. If there is room, have
-them [enroll again](#enrolling-again) one at a time, and note each new handle. They must
-also pair every phone again. Once **every** rider has enrolled again and is in your
-notes, and the list has fewer than 64 rows, every `active` handle that is not in your
-notes is an old one: revoke it.
+**No notes yet?** If you have only ever invited one rider, none of their enrollments
+ended in an error, the list has fewer than 64 rows and exactly one handle is `active`,
+that handle is theirs. If you have ever invited anyone else, one `active` handle proves
+nothing. Then [check for room](#check-for-room-first) for **all** the riders. If there
+is room, have them [enroll again](#enrolling-again) one at a time, and [note each new
+handle](#write-each-handle-down). They must also pair every phone again. Once **every**
+rider has enrolled again and is in your notes, and the list has fewer than 64 rows,
+every `active` handle that is not in your notes is an old one: revoke it.
 
-<a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is
-in your notes, or the list has fewer than 64 rows and your notes name the owner of
-every other `active` handle **and** you are certain that only this rider is missing
-from them. One `active` handle being left over is not proof by itself. A handle in
-your notes can be revoked even when the list does not show it.
+<a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is in
+your notes under that one rider's name, or the list has fewer than 64 rows and your
+notes name the owner of every other `active` handle **and** you are certain that only
+this rider is missing from them. One `active` handle being left over is not proof by
+itself. A handle in your notes can be revoked even when the list does not show it.
 
 **Otherwise you do not know which one it is. Do not guess.** If a phone or computer
 is missing, [contain it](#contain-a-missing-device). If not, leave it.
 
 ### After revoking, check it was the right one
+
+**Did this rider enroll again?** Revoke the old handle only if the new enrollment
+[passed the check](#check-the-enrollment) and its handle is in your notes. If not, they
+may still be using the old one: getting a pairing code does not show which one they use.
+Once you have revoked it, they are one of the riders in step 2.
 
 **Before you revoke,** if you can reach the affected rider, have them turn cloud
 sync on and click **Generate pairing code**. They must get a code. If they do not,
@@ -575,7 +622,8 @@ other riders' data with it, or turn the public API back on.
 3. Wait 15 minutes for any stolen invitation to expire, then turn the API on.
 4. Count the rows and list, **before you send any invitation. The 64-row limit applies
    here too.** Only if there are fewer than 64, and your notes name every handle that
-   belongs to a real rider, is any other `active` handle the intruder's: revoke it, then
+   belongs to a real rider, with no [unknown one](#unattributed-handle) left, is any
+   other `active` handle the intruder's: revoke it, then
    [check](#after-revoking-check-it-was-the-right-one).
 5. A rider the intruder revoked needs a new invitation. First
    [check for room](#check-for-room-first) for **all** of them.
@@ -761,18 +809,21 @@ even an empty list has room for only 63.
 
 8. **Check.** `admin version` prints a commit, and `admin list-installations`
    prints `{"installations": []}`.
-9. Continue with [3C](#3c-if-the-cloud-address-changed).
+9. Continue with [3C](#3c-if-the-cloud-address-changed), **even if the address is the
+   same:** every desktop must enroll again.
 
 ### 3C. If the cloud address changed
 
-The phone apps have the address built in, so pairing again is not enough.
-Compare the new address with the one you had.
+Compare the new address with the one you had, and follow the first line that fits:
 
-**If your phones use a custom domain through Cloudflare,** do not change the
-apps. Point the domain's DNS records at the new Azure hostnames as in
-`docs/cloudflare-front-door.md`, then go to step 3.
-
-Otherwise, if the address differs:
+- **Your phones use a custom domain through Cloudflare:** do not change the apps. Point
+  the domain's DNS records at the new Azure hostnames as in
+  `docs/cloudflare-front-door.md`, then go to step 3.
+- **Same address, new storage:** the phone apps are fine, but every enrollment is gone.
+  Go to step 3.
+- **Same address, old storage:** there is nothing to do here.
+- **Different address:** the phone apps have the address built in, so pairing again is not
+  enough. Start at step 1.
 
 1. Set the new host, without `https://`, in both release environments. Each
    command prompts for the value:
@@ -841,17 +892,20 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 ## 4. Connect a desktop to the cloud
 
 1. **Owner:** [check for room](#check-for-room-first) for everyone you plan to enroll,
-   not just this rider. List the installations and keep the output, then run
-   `admin invite` and send the rider the invitation and the read endpoint privately. The
-   invitation works once, for 15 minutes. Enroll one desktop at a time.
+   not just this rider. Then follow [Write each handle down](#write-each-handle-down) from
+   its step 2: list, create one invitation, and send the rider the invitation and the read
+   endpoint privately. The invitation works once, for 15 minutes. Enroll one desktop at a
+   time.
 2. **Rider:** in **Settings > Cloud sync**, fill in **Cloud read endpoint** and
    **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
    cloud settings**.
-3. Wait for **Last successful push** to show a time. Sync runs every 15
-   minutes.
-4. **Owner:** list again. If exactly one handle is new,
-   [write it down](#write-each-handle-down) with whose it is. If not, follow that section
-   before sending another invitation.
+3. **Rider:** Settings must come back with **no error message**. Then wait until **Last
+   successful push** shows a time **later than your click**, reloading the page. Sync runs
+   every 15 minutes. Tell the owner whether **both** happened. **Enrolled** or a pairing
+   code is not enough: an older enrollment can give you those.
+4. **Owner:** list again. [Write the new handle down](#write-each-handle-down) as this
+   rider's only if both happened and exactly one handle is new. If not, follow that
+   section before sending another invitation, and do not revoke anything yet.
 
 ### Enrolling again
 
@@ -871,8 +925,9 @@ enroll again:
 1. **Is a phone or computer lost or stolen, or should a phone lose access?** Follow
    [Lost or stolen phone](#lost-or-stolen-phone) **now, before you enroll**.
    Afterwards this desktop can no longer do it.
-2. **Owner, required:** revoke the old handle as soon as you are
-   [sure which one it is](#find-the-old-handle), with
+2. **Owner, required, but only after the new enrollment
+   [passed the check](#check-the-enrollment)** and its handle is written down: revoke the
+   old handle as soon as you are [sure which one it is](#find-the-old-handle), with
    `admin revoke-installation HANDLE`, then
    [check](#after-revoking-check-it-was-the-right-one). This cuts off the old
    phones. It does not delete the old installation's cloud data, and there is no
@@ -937,8 +992,8 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
 - **The desktop has not enrolled again since that phone was paired:** on the
   desktop, **Settings > Cloud sync > Refresh paired devices**, then **Revoke**
   beside the phone. This works even with sync turned off.
-- **The computer is missing, or the desktop has enrolled again, or does not list the phone:**
-  only the cloud's owner can cut it off. Call them now. **Owner:**
+- **The computer is missing, or the desktop has enrolled again, or does not list the
+  phone:** only the cloud's owner can cut it off. Call them now. **Owner:**
   - **You wrote down the handle the phone was paired under:** run
     `admin revoke-installation HANDLE`, then
     [check it was the right one](#after-revoking-check-it-was-the-right-one). If the
