@@ -152,7 +152,7 @@ does not show it by default:
 4. Go back to the date you want. To get everything back, select the whole
    `.wattracker` folder. For an earlier day, select one file in `backups/`.
 5. Click **Restore**. If you restored one backup file, continue below from
-   "List the backups".
+   "Check your build first".
 
 **Restore from one backup file.** Use this if you only have a
 `wattracker-YYYYMMDD-HHMMSS-<reason>.db` file, or want an earlier day. Quit
@@ -367,11 +367,12 @@ In steps 2 and 3, ignore an older code still on the page and read the message:
    [kill switch check](#kill-switch) prints `404`). With **Enable cloud sync**
    ticked and saved, each clicks **Generate pairing code**. A new code with no
    error message means they are fine. On a failure, check their internet connection
-   and try again. If it still fails, treat them as wrongly revoked: they need a new
-   invitation and must pair every phone again, and the missing device **may still
-   work**, so [contain it](#contain-a-missing-device). (Their desktop still says
-   **Enrolled**. Its status may show `Cloud RPE edit pull failed.`, or
-   `cloud sync failed (401)` once there is something new to upload.)
+   and that the computer's keychain is unlocked, and try again. If it still fails,
+   treat them as wrongly revoked: they need a new invitation and must pair every
+   phone again, and the missing device **may still work**, so
+   [contain it](#contain-a-missing-device). (Their desktop still says **Enrolled**.
+   Its status may show `Cloud RPE edit pull failed.`, or `cloud sync failed (401)`
+   once there is something new to upload.)
 3. **The affected rider,** only if their desktop has not enrolled again and they got
    a code just before you revoked: with sync still on, the same click must now
    show the failure message. A greyed-out button proves nothing. If they still have
@@ -656,8 +657,9 @@ Otherwise, if the address differs:
    ```
 
 2. Ship new builds: [rebuilding the phone apps](#rebuilding-the-phone-apps).
-3. Give every desktop a new invitation (step 4), and pair every phone again
-   (step 5), with the new build if you shipped one.
+3. [Enroll every desktop again](#enrolling-again) with a new invitation, and pair
+   every phone again (step 5), with the new build if you shipped one. If the storage
+   is new, there is no old handle to revoke.
 
 ### Kill switch
 
@@ -754,8 +756,27 @@ computer's clock must be correct to within five minutes.
 says **Enrolled**. Otherwise the cloud can reject every upload, and Settings
 shows `cloud sync failed (409)`.
 
-If the app quits while enrolling, or Settings then says `Cloud sync endpoint is
-not configured`, enroll again with a new invitation.
+**If Settings says `Cloud enrollment is not complete`,** for example because the app
+quit while enrolling, unlock the computer's keychain and try again first. If it still
+says so, enroll again with a new invitation. For `Cloud sync endpoint is not
+configured`, go straight to a new invitation.
+
+**If enrolling keeps saying `OS secure credential storage is unavailable`** although
+the keychain is unlocked, allow WatTracker access when macOS asks, and try the same
+invitation again. If that invitation is refused, ask for a new one.
+
+**Last resort on a Mac, not tested.** Only if it still refuses, you have a new
+invitation, and with cloud sync on this desktop can no longer sync or give a pairing
+code. **Never do this on a desktop that works:** it destroys that enrollment, and only
+the owner could then revoke it. Find your rider's number `N`:
+
+```sh
+sqlite3 ~/.wattracker/wattracker.db "SELECT id, username FROM users"
+```
+
+Quit WatTracker. In **Keychain Access**, delete only the `wattracker.cloud` entry whose
+account is `writer-credentials:user:N`, then enroll. If you are not sure which entry
+is yours, stop.
 
 ## 5. Phone
 
