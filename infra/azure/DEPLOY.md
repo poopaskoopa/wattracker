@@ -88,15 +88,81 @@ the desktop.
   --resource-group "$RESOURCE_GROUP"
 ```
 
+To put Cloudflare in front of the apps, so ordinary scanners stop there, follow
+[`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md) after a
+normal deployment works. Once `restrictIngressToCloudflare` is on, the generated
+Azure hostnames answer `403`, so use the custom domain wherever this runbook
+uses the read app's `fqdn`. `deploy_cloud.py` does that for its version check by
+itself.
+
+**The deployment is done only when the last line is `cloud deployment
+completed`.** After `create`, the script asks the read app for its commit and
+compares it with the commit that the pinned image was published from. The old
+build can keep answering for a while, so it asks up to ten times over about two
+minutes. With `--always-deploy` and only documentation changes since, that commit
+is older than `main`; that is correct. The script checks the read app only.
+
+If the build cannot be confirmed, the script exits nonzero and says that the Azure
+deployment **succeeded**. It leaves the pins in place, because they match what was
+deployed. It prints a version command to run after a few minutes, the commit that
+it must show, and the deployment command. Repeating the same command is safe.
+
+When the script updates the image pins in the parameter file, a failure up to
+and including `create` puts the old ones back, so running it again deploys the
+new image again. If `create` itself failed or was interrupted, Azure may hold
+part of the deployment, and the script prints how to check. "A failed
+post-update step" below means a failure up to and including `create`.
+
+**Do not edit the parameter file while the script runs.** If you do, the script
+keeps your edit and does not put old pins over it. What it does next depends on
+when the edit came:
+
+- Before `create`: it stops, and nothing is deployed.
+- During `create`: Azure may have read either version, so the script does not ask
+  any address for the version and does not report a completed deployment.
+- After `create`: the version check goes on, because Azure has the file from before
+  the edit. The script says that your edit is not deployed, or that the file no
+  longer matches what Azure has.
+
+If the script had already changed the image lines and the deployment did not
+succeed, it also names the old and the new image, so that you can check both lines.
+If it prints a deployment command, use that one: it includes `--always-deploy`,
+because the file may already name the new image.
+
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
 digest only from a successful `cloud-publish.yml` run for current `main`,
 updates both image parameters atomically, runs Azure `validate` before
-`create`, and prints the commit reported by `admin version`. It refuses a dirty
+`create`, and then checks the running commit with `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
-the parameter file byte-for-byte. These checks and the focused tests are the
-only verification performed in this environment; no Azure command or live
-subscription deployment has been run here.
+the parameter file byte-for-byte. The script ran against the live
+subscription on 2026-09-26, as step 2 of the #339 migration below.
+
+### What the parameter file may contain
+
+`deploy_cloud.py`, `check_cloud_image_drift.py` and `check_running_images.py` read
+the file with the same small reader, `scripts/cloud_parameters.py`. It decides
+which images are compared and which address receives the operator token, so it
+stops when it is not sure. It accepts one statement per line:
+
+- empty lines and `//` comments, also at the end of a line;
+- one `using './main.bicep'`;
+- `param NAME = VALUE`, each name once. VALUE is text in single quotes, a whole
+  number, `true`, `false`, `null`, or a call such as
+  `readEnvironmentVariable('NAME')`.
+
+`readImage`, `syncImage`, `readCustomDomain`, `syncCustomDomain`,
+`customDomainCertificateName` and `restrictIngressToCloudflare` must be plain
+values, not calls. The checked-in `main.bicepparam` and an ordinary edited copy of
+it fit these rules.
+
+It refuses everything else, even where Bicep allows it: `/* */` comments, `'''`
+strings, `${...}`, `var`, `import`, `extends`, a value taken from a variable, a
+list or object, a statement over several lines, and hidden characters. The error
+names the setting or the kind of syntax and the line, never the contents. Nothing
+is changed, and neither GitHub, Azure nor the app is contacted.
+
+### Check the image by hand
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:
@@ -116,6 +182,12 @@ digest matches the explicitly requested deployment commit, even when that
 commit is intentionally older than `main`. It never edits the parameter file
 or updates a digest, and it does not verify Azure state. Keep the cosign
 command above as the signature check.
+
+`scripts/check_running_images.py` is the other half: it compares the file with
+the image that each app is set to run in Azure, needs only `az login`, and only
+reads. Use it before a deployment that does not go through `deploy_cloud.py`; the
+steps are under **Undo** in
+[`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md#undo).
 
 The package is **public** and needs no registry pull credential. A package
 published by Actions from a public repository inherits that repository's

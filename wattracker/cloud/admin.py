@@ -28,6 +28,14 @@ _REQUEST_TIMEOUT_MESSAGE = (
     "cloud admin request timed out: service did not respond within 30 seconds, "
     "may be scaling up from zero; it should be retried"
 )
+# Cloudflare refuses urllib's default "Python-urllib/3.x" (error 1010).
+_USER_AGENT = "wattracker-cloud-admin"
+# No admin route answers 403, so a 403 comes from whatever is in front of the app.
+_BLOCKED_MESSAGE = (
+    "cloud admin request was refused with HTTP 403 before it reached the app; if "
+    "ingress is restricted to Cloudflare, use the custom domain as the endpoint, not "
+    "the Azure hostname (docs/cloudflare-front-door.md)"
+)
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _HEX_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
@@ -131,6 +139,7 @@ def _request_json(
         url,
         headers={
             "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
             "X-Operator-Token": token,
         },
         method=method,
@@ -140,6 +149,8 @@ def _request_json(
         with opener.open(request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise AdminError(_BLOCKED_MESSAGE) from exc
         if preserve_revoke_status:
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
             raise _RevokeHTTPError(exc.code, retry_after) from exc
