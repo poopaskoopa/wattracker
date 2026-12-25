@@ -487,7 +487,10 @@ def test_unreadable_keyring_refuses_before_anything_changes(tmp_path):
     cloud, secrets = Cloud(), LockingSecrets()
     path, user_id = _database(tmp_path)
     desktop = _desktop(path, cloud, secrets)
-    writer = _enroll_and_sync(desktop, cloud, user_id)
+    # No operation in between: a finished enrollment must not leave a record
+    # that makes the next one look unfinished.
+    desktop.enroll(user_id, READ_ENDPOINT, cloud.invite())
+    writer = desktop.credential_store.load_writer(user_id=user_id)
     state, invitation = db.get_cloud_sync_state(user_id, path=path), cloud.invite()
 
     secrets.mode = "locked"
@@ -768,6 +771,34 @@ def test_restore_ignores_the_writer_of_another_unfinished_swap(tmp_path):
         desktop.list_devices(user_id)
     assert db.get_cloud_sync_state(user_id, path=path)["read_endpoint"] is None
     assert clouds.sent == []
+
+
+def test_restore_yields_to_an_enrollment_finished_after_the_keyring_read(tmp_path):
+    clouds, secrets = TwoClouds(), LockingSecrets()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, clouds, secrets)
+    _enroll_and_sync(desktop, clouds.old, user_id)
+    secrets.mode = "refuse"
+    with pytest.raises(CloudCredentialUnavailable):
+        desktop.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+    secrets.mode = None
+
+    other = _desktop(path, clouds, secrets)
+    stored_writer_id = desktop.credential_store.stored_writer_id
+
+    def read_then_lose_the_race(user_id=None):
+        stored = stored_writer_id(user_id=user_id)
+        desktop.credential_store.stored_writer_id = stored_writer_id
+        other.enroll(user_id, clouds.new.read_endpoint, clouds.new.invite())
+        return stored
+
+    desktop.credential_store.stored_writer_id = read_then_lose_the_race
+    assert desktop.list_devices(user_id) == []
+    state = db.get_cloud_sync_state(user_id, path=path)
+    assert (state["read_endpoint"], state["sync_endpoint"]) == (
+        clouds.new.read_endpoint, clouds.new.sync_endpoint,
+    )
+    assert clouds.misdirected == []
 
 
 @pytest.mark.parametrize("retried", [False, True])
