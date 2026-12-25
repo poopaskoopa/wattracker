@@ -1,8 +1,13 @@
 # Azure deployment runbook
 
-This is an unexecuted, phased deployment procedure. Azure CLI, Bicep CLI,
-Functions Core Tools, Docker, and an Azure subscription are unavailable or
-unverified in this environment; **no Azure command below has been run**.
+Recovering a lost deployment? Start at
+[Disaster recovery](../../docs/disaster-recovery.md#3-cloud), which gives the
+order and links back here for detail.
+
+The cloud was first deployed on 2026-09-19 and the budget kill switch was
+proven on 2026-09-26. This document was written before that, in an environment
+without Azure access. Sections still marked "unverified commands" have not been
+confirmed word for word against that deployment.
 
 Facts explicitly visible in `main.bicep` (resources, dependencies, roles,
 routes, and parameters) are template-derived. CLI/provider behavior, chosen
@@ -94,9 +99,8 @@ digest only from a successful `cloud-publish.yml` run for current `main`,
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and prints the commit reported by `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
-the parameter file byte-for-byte. These checks and the focused tests are the
-only verification performed in this environment; no Azure command or live
-subscription deployment has been run here.
+the parameter file byte-for-byte. The script ran against the live
+subscription on 2026-09-26, as step 2 of the #339 migration below.
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:
@@ -286,11 +290,15 @@ from the remote app's configured version is expected. For the owner's deployed
 another local Python solely to remove that warning.
 
 ```sh
-export WATTRACKER_CLOUD_SERVER_SECRET="$(openssl rand -base64 32)" # base64 256-bit material
-export WATTRACKER_OPERATOR_TOKEN="$(openssl rand -hex 32)"         # 64 characters; template floor is 32
-export WATTRACKER_STATIC_REPOSITORY_TOKEN=''                         # leave empty only while Static Web App is disabled
-export WATTRACKER_BUDGET_HOOK_TOKEN="$(openssl rand -hex 32)" # store in the approved secret system
+export WATTRACKER_CLOUD_SERVER_SECRET="$(openssl rand -base64 32)"
+export WATTRACKER_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+export WATTRACKER_STATIC_REPOSITORY_TOKEN=''
+export WATTRACKER_BUDGET_HOOK_TOKEN="$(openssl rand -hex 32)"
 ```
+
+Store the three generated values in the approved secret system. The operator
+token must be at least 32 characters. Leave the static repository token empty
+only while the Static Web App is disabled.
 
 The Function host key is a separate platform secret. Do not put it in the
 parameter file: `main.bicep` obtains the existing app's default host key with
@@ -351,8 +359,9 @@ deployment; do not infer that this has been tested here.
 ## Scripted migration (#339)
 
 `scripts/migrate_budget_hook.py` runs sections 1-4 below for the Y1-to-Flex
-migration, so nothing is hand-copied between phases. It has not been run
-against Azure; its first real run is the migration itself. Run `--dry-run`
+migration, so nothing is hand-copied between phases. It was run against Azure
+on 2026-09-26: steps 0-1 passed, step 2 needed two fixes and a resume, and the
+drill in step 4 passed (#339). Run `--dry-run`
 first: it makes no subprocess or network call, performs the local checks and
 prints every command a real run may issue, with secrets masked.
 
@@ -447,15 +456,26 @@ az group create --name "$RESOURCE_GROUP" --location "$LOCATION"
 az functionapp list-flexconsumption-locations --query "[?name=='$LOCATION']" --output table
 az provider register --namespace Microsoft.App
 az network vnet create --name "$VNET_NAME" --resource-group "$RESOURCE_GROUP" --location "$LOCATION" --address-prefixes 10.42.0.0/16
-az network vnet subnet create --name "$FLEX_SUBNET_NAME" --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET_NAME" --address-prefixes 10.42.2.0/27 --delegations Microsoft.App/environments --service-endpoints Microsoft.Storage
+az rest --method put --url "https://management.azure.com${VNET_ID}/subnets/${FLEX_SUBNET_NAME}?api-version=2023-11-01" --body '{"properties":{"addressPrefix":"10.42.2.0/27","delegations":[{"name":"budget-hook-flex","properties":{"serviceName":"Microsoft.App/environments"}}],"serviceEndpoints":[{"service":"Microsoft.Storage","locations":["'"$LOCATION"'"]}]}}'
+az network vnet subnet wait --name "$FLEX_SUBNET_NAME" --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET_NAME" --created
 az storage account create --name "$BOOTSTRAP_STORAGE_NAME" --resource-group "$RESOURCE_GROUP" --location "$LOCATION" --sku Standard_LRS
-az functionapp delete --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" # only when replacing the existing Y1 site
+az functionapp delete --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP"
 az functionapp create --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --storage-account "$BOOTSTRAP_STORAGE_NAME" --flexconsumption-location "$LOCATION" --runtime python --runtime-version 3.12 --functions-version 4 --vnet "$VNET_ID" --subnet "$FLEX_SUBNET_NAME"
 az functionapp identity assign --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP"
 
 az functionapp show --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --query '{name:name,host:properties.defaultHostName,plan:kind,flexSubnet:properties.virtualNetworkSubnetId}' --output json
 az functionapp identity show --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --query principalId --output tsv
 ```
+
+Skip the `az functionapp delete` line unless you are replacing the existing Y1
+site.
+
+The `az rest` line creates the subnet with exactly the body `main.bicep`
+declares, as `scripts/migrate_budget_hook.py` does. `az network vnet subnet
+create` would name the delegation `0`, and Azure can refuse to let the main
+deployment rename it once the subnet is in use. `LOCATION` must be the VNet's
+own location, in short form such as `eastus2`. These two subnet commands have
+not been run on Azure as written here.
 
 A recreated Function App starts empty. After `az functionapp create` and after
 Phase 2 has created the application Storage, run the Phase 3 app-settings
