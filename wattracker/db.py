@@ -31,7 +31,7 @@ from .timeutil import (
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 
 
 def _restrict_db_files(path: str) -> None:
@@ -313,6 +313,21 @@ def _migrate_cloud_sync_endpoints(conn: sqlite3.Connection) -> None:
         )
 
 
+def _retire_rpe_suggestions(conn: sqlite3.Connection) -> None:
+    """v42 -> v43: supersede what the retired RPE feedback left pending.
+
+    The weekly check is the only source of FTP suggestions (#540). A pending
+    'rpe' row never passed its evidence gates or its cap, so it must not be
+    accepted. Only the status and its timestamp change: the row and its
+    evidence stay as history, and no FTP, check or resolved row is touched.
+    """
+    conn.execute(
+        "UPDATE ftp_suggestions SET status='superseded',resolved=? "
+        "WHERE status='pending' AND source='rpe'",
+        (utc_now().isoformat(),),
+    )
+
+
 # In-place migrations: version N -> N+1 statement lists. A database whose
 # version has an unbroken chain here is upgraded without losing live data.
 # (Brand-new tables need no ALTERs - init_db runs _SCHEMA after migrating - but
@@ -549,6 +564,9 @@ _MIGRATIONS: Dict[int, Sequence[Union[str, Callable[[sqlite3.Connection], None]]
         # override its manual row, dated today.
         lambda conn: _backfill_override_rows(conn),
     ],
+    # Its own version, not part of 39, so that a database that already ran an
+    # earlier revision of #540 is corrected too.
+    42: [_retire_rpe_suggestions],
 }
 
 
@@ -842,8 +860,8 @@ CREATE TABLE IF NOT EXISTS ftp_suggestions (
     status        TEXT NOT NULL DEFAULT 'pending',
     created       TEXT NOT NULL,
     resolved      TEXT,
-    -- 'rpe' (RPE feedback against a manual/measured FTP) or 'weekly' (the
-    -- weekly test-free re-estimation, see ftp_checks).
+    -- 'weekly' (the weekly test-free re-estimation, see ftp_checks) or 'rpe'
+    -- (the retired RPE feedback: history only, never shown or accepted).
     source        TEXT NOT NULL DEFAULT 'rpe',
     FOREIGN KEY(user_id) REFERENCES users(id)
 );
@@ -1686,6 +1704,9 @@ def _numeric_ftp(value) -> Optional[float]:
 def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) -> dict:
     """Merge non-empty updates into a user's settings row (upsert).
 
+    Only the columns in ``updates`` that pass validation are written. Returns
+    the merged settings.
+
     Three keys are filtered here rather than at each caller, because this is the
     single choke point every writer goes through: ``timezone`` (must be a real
     IANA zone), ``zwift_id`` (becomes one folder name under the Zwift Workouts
@@ -1701,71 +1722,58 @@ def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) 
     decides it on the way out. Storing an out-of-range number is therefore still
     allowed here - it is inert, and both readers already refuse it.
     """
-    current = get_user_settings(user_id, path=path)
-    previous_cutoff = current.get("history_start_date")
-    previous_timezone = current.get("timezone")
-    for key in _SETTING_KEYS:
-        if key == "history_start_date" and key in updates and updates[key] in (None, ""):
-            current[key] = None
-        elif key in updates and updates[key] not in (None, ""):
-            value = updates[key]
-            if key == "ftp":
-                number = _numeric_ftp(value)
-                if number is None:
-                    _log.warning("refusing to store non-numeric ftp: %r", value)
-                else:
-                    current[key] = number
-            elif key == "timezone":
-                timezone = value.strip() if isinstance(value, str) else value
-                if valid_timezone(timezone):
-                    current[key] = timezone
-            elif key == "history_start_date":
-                try:
-                    current[key] = _dt.date.fromisoformat(str(value)).isoformat()
-                except (TypeError, ValueError):
-                    _log.warning("refusing invalid history_start_date: %r", value)
-            elif key == "zwift_id":
-                safe = safe_zwift_id(str(value))
-                if safe:
-                    current[key] = safe
-                else:
-                    _log.warning("refusing to store unusable zwift_id: %r", value)
-            else:
-                current[key] = value
     conn = connect(path)
     try:
+        # One write transaction from the read to the commit, and only the
+        # accepted columns written: a change committed by another request (an
+        # FTP above all) is never put back to what it was before.
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            """
-            INSERT INTO user_settings
-                (user_id, ftp, zwift_id, activities_dir, workouts_dir,
-                 zwift_email, weight_kg, hr_max, timezone, history_start_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                ftp=excluded.ftp,
-                zwift_id=excluded.zwift_id,
-                activities_dir=excluded.activities_dir,
-                workouts_dir=excluded.workouts_dir,
-                zwift_email=excluded.zwift_email,
-                weight_kg=excluded.weight_kg,
-                hr_max=excluded.hr_max,
-                timezone=excluded.timezone,
-                history_start_date=excluded.history_start_date
-            """,
-            (
-                user_id,
-                current["ftp"],
-                current["zwift_id"],
-                current["activities_dir"],
-                current["workouts_dir"],
-                current["zwift_email"],
-                current["weight_kg"],
-                current["hr_max"],
-                current["timezone"],
-                current["history_start_date"],
-            ),
+            "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,)
         )
-        history_changed = current["history_start_date"] != previous_cutoff
-        if (history_changed or current["timezone"] != previous_timezone):
+        current = dict(conn.execute(
+            f"SELECT {', '.join(_SETTING_KEYS)} FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        ).fetchone())
+        accepted: dict = {}
+        for key in _SETTING_KEYS:
+            if key == "history_start_date" and key in updates and updates[key] in (None, ""):
+                accepted[key] = None
+            elif key in updates and updates[key] not in (None, ""):
+                value = updates[key]
+                if key == "ftp":
+                    number = _numeric_ftp(value)
+                    if number is None:
+                        _log.warning("refusing to store non-numeric ftp: %r", value)
+                    else:
+                        accepted[key] = number
+                elif key == "timezone":
+                    timezone = value.strip() if isinstance(value, str) else value
+                    if valid_timezone(timezone):
+                        accepted[key] = timezone
+                elif key == "history_start_date":
+                    try:
+                        accepted[key] = _dt.date.fromisoformat(str(value)).isoformat()
+                    except (TypeError, ValueError):
+                        _log.warning("refusing invalid history_start_date: %r", value)
+                elif key == "zwift_id":
+                    safe = safe_zwift_id(str(value))
+                    if safe:
+                        accepted[key] = safe
+                    else:
+                        _log.warning("refusing to store unusable zwift_id: %r", value)
+                else:
+                    accepted[key] = value
+        if accepted:
+            # Column names come from _SETTING_KEYS, never from the caller.
+            conn.execute(
+                f"UPDATE user_settings SET {', '.join(f'{k} = ?' for k in accepted)} "
+                "WHERE user_id = ?",
+                (*accepted.values(), user_id),
+            )
+        merged = {**current, **accepted}
+        history_changed = merged["history_start_date"] != current["history_start_date"]
+        if history_changed or merged["timezone"] != current["timezone"]:
             try:
                 _invalidate_curve_cache(conn, user_id)
             except sqlite3.OperationalError as exc:
@@ -1781,7 +1789,7 @@ def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) 
                 if "no such table" not in str(exc).lower():
                     raise
         conn.commit()
-        return current
+        return merged
     finally:
         conn.close()
 
@@ -2998,6 +3006,14 @@ def ftp_history_all(user_id: int, path: Optional[str] = None) -> List[dict]:
 
 _ANY_CHECK = object()
 
+# The only suggestion a rider can see or accept: pending, and filed by a
+# recorded weekly check (``record_ftp_check`` writes both in one transaction).
+_ACTIONABLE_SUGGESTION = (
+    "status='pending' AND source='weekly' AND EXISTS ("
+    "SELECT 1 FROM ftp_checks c WHERE c.suggestion_id=ftp_suggestions.id "
+    "AND c.user_id=ftp_suggestions.user_id AND c.kind='check')"
+)
+
 
 def set_rider_ftp(
     user_id: int,
@@ -3029,9 +3045,10 @@ def set_rider_ftp(
     still that (None: no row yet). Every FTP change writes one. Returns the
     reset row's id otherwise.
 
-    Given ``accept_suggestion_id``, that pending suggestion is marked accepted
-    in the same transaction; if it is no longer pending (not this rider's, or
-    resolved meanwhile) nothing is written and None is returned.
+    Given ``accept_suggestion_id``, that pending weekly suggestion is marked
+    accepted in the same transaction; if it is not actionable (not this
+    rider's, not from a weekly check, or resolved meanwhile) nothing is written
+    and None is returned.
     """
     value = float(watts)
     if not math.isfinite(value) or value <= 0:
@@ -3047,7 +3064,7 @@ def set_rider_ftp(
             return None
         if accept_suggestion_id is not None and conn.execute(
             "UPDATE ftp_suggestions SET status='accepted',resolved=? "
-            "WHERE id=? AND user_id=? AND status='pending'",
+            f"WHERE id=? AND user_id=? AND {_ACTIONABLE_SUGGESTION}",
             (stamp, accept_suggestion_id, user_id),
         ).rowcount != 1:
             conn.rollback()
@@ -4281,11 +4298,12 @@ def _suggestion_row(row: sqlite3.Row) -> dict:
 def pending_ftp_suggestion(
     user_id: int, path: Optional[str] = None
 ) -> Optional[dict]:
-    """The rider's live FTP suggestion, if any."""
+    """The rider's live weekly FTP suggestion, if any."""
     conn = connect(path)
     try:
         row = conn.execute(
-            "SELECT * FROM ftp_suggestions WHERE user_id=? AND status='pending' "
+            "SELECT * FROM ftp_suggestions "
+            f"WHERE user_id=? AND {_ACTIONABLE_SUGGESTION} "
             "ORDER BY id DESC LIMIT 1",
             (user_id,),
         ).fetchone()
@@ -4297,12 +4315,12 @@ def pending_ftp_suggestion(
 def pending_ftp_suggestion_by_id(
     user_id: int, suggestion_id: int, path: Optional[str] = None
 ) -> Optional[dict]:
-    """Return one of this rider's still-pending FTP suggestions."""
+    """Return one of this rider's still-pending weekly FTP suggestions."""
     conn = connect(path)
     try:
         row = conn.execute(
             "SELECT * FROM ftp_suggestions WHERE id=? AND user_id=? "
-            "AND status='pending'",
+            f"AND {_ACTIONABLE_SUGGESTION}",
             (suggestion_id, user_id),
         ).fetchone()
         return _suggestion_row(row) if row else None
@@ -4313,28 +4331,32 @@ def pending_ftp_suggestion_by_id(
 def resolve_ftp_suggestion(
     user_id: int, suggestion_id: int, status: str, path: Optional[str] = None
 ) -> Optional[dict]:
-    """Close a pending suggestion as accepted, rejected, or dismissed.
+    """Close a pending suggestion as rejected, dismissed or superseded.
 
-    Returns the row that was closed (so the caller can act on the number it
-    proposed), or None when it was not this user's, or already resolved. The
-    evidence stays consumed either way - a dismissed suggestion must not come
-    straight back from the same workouts.
+    Returns the row as closed, or None, with nothing written, when it was not
+    this user's or was already resolved: the guarded UPDATE is the only check,
+    so of two competing resolutions the first to commit stands. The evidence
+    stays consumed either way - a dismissed suggestion must not come straight
+    back from the same workouts.
+
+    "accepted" is not a status this can set. Only ``set_rider_ftp`` accepts,
+    in the transaction that applies the FTP.
     """
-    if status not in ("accepted", "rejected", "dismissed", "superseded"):
+    if status not in ("rejected", "dismissed", "superseded"):
         return None
     conn = connect(path)
     try:
-        row = conn.execute(
-            "SELECT * FROM ftp_suggestions WHERE id=? AND user_id=? "
-            "AND status='pending'",
-            (suggestion_id, user_id),
-        ).fetchone()
-        if not row:
-            return None
-        conn.execute(
-            "UPDATE ftp_suggestions SET status=?,resolved=? WHERE id=? AND user_id=?",
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "UPDATE ftp_suggestions SET status=?,resolved=? "
+            "WHERE id=? AND user_id=? AND status='pending'",
             (status, utc_now().isoformat(), suggestion_id, user_id),
-        )
+        ).rowcount != 1:
+            conn.rollback()
+            return None
+        row = conn.execute(
+            "SELECT * FROM ftp_suggestions WHERE id=?", (suggestion_id,)
+        ).fetchone()
         conn.commit()
         return _suggestion_row(row)
     finally:

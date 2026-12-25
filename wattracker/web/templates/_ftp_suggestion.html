@@ -15,14 +15,13 @@ have since changed, so it was not applied. The next weekly check will look again
     <span class="status-body">
         <strong class="status-headline" id="ftpSuggestionTitle">wattracker's suggestion:
             Training FTP {{ ftp_suggestion.suggested_ftp|round|int }} W</strong>
-        {# Every pending suggestion is wattracker's, whatever filed it: a row
-           left by the retired per-workout RPE feedback reads the same way. #}
-        <span class="status-detail">{% if ftp_suggestion.source == 'weekly' %}This week's FTP check{% else %}wattracker{% endif %}
+        {# Only the weekly check's suggestions get here (db._ACTIONABLE_SUGGESTION). #}
+        <span class="status-detail">This week's FTP check
             estimates your training FTP of
             {{ ftp_suggestion.current_ftp|round|int }} W is
             {% if ftp_suggestion.suggested_ftp > ftp_suggestion.current_ftp %}too low{% else %}too high{% endif %}.
             It has not been changed &mdash; only you change it.</span>
-        {% if ftp_suggestion.source == 'weekly' and ftp_suggestion.evidence %}
+        {% if ftp_suggestion.evidence %}
         <span class="status-detail muted">Why:
             {% for item in ftp_suggestion.evidence %}{{ item.reason }}{% if not loop.last %} {% endif %}{% endfor %}</span>
         {% endif %}
