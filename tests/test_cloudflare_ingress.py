@@ -393,6 +393,28 @@ def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():
         assert text.index("**Remove this device**") < text.index("**Generate pairing code**")
 
 
+def test_installations_are_proven_before_any_is_revoked():
+    """The list holds 64 rows and names nobody, so being on it proves nothing."""
+    room = "disaster-recovery.md#check-for-room-first"
+    before = RUNBOOK.split("## Before you start", 1)[1].split("\n## ", 1)[0]
+    assert before.index(room) < before.index("cloud.admin list-installations")
+
+    move = RUNBOOK.split("## Part E.", 1)[1].split("\n## ", 1)[0]
+    order = [move.index(text) for text in (
+        room, "#lost-or-stolen-phone", "cloud.admin invite", "**tells you straight away**",
+        "disaster-recovery.md#rule-1", "Pair every phone again", "disaster-recovery.md#rule-3",
+        "#after-revoking-check-it-was-the-right-one", "cloud.admin revoke-installation",
+    )]
+    assert order == sorted(order)
+
+    undo = RUNBOOK.split("- **Everything.**", 1)[1].split("\n### ", 1)[0]
+    order = [undo.index(text) for text in (
+        "Point this terminal at the Azure hostname", room, "Set `readCustomDomain`",
+        "Part E step 4", "Part E step 5", "Part E step 6", "delete the DNS",
+    )]
+    assert order == sorted(order)
+
+
 def test_the_lock_is_turned_on_after_every_client_has_moved():
     order = [RUNBOOK.index(text) for text in (
         "env certificate upload", "param restrictIngressToCloudflare = false",

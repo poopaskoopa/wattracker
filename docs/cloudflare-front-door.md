@@ -105,11 +105,37 @@ export WATTRACKER_CLOUD_OPERATOR_TOKEN="$WATTRACKER_OPERATOR_TOKEN"
 export WATTRACKER_CLOUD_READ_ENDPOINT="https://$(az containerapp show --name wattracker-read --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)"
 ```
 
-Record the installation you have now. You revoke it at the end of Part E.
+**Check the installation list now, before you change anything.** Part E enrolls
+every desktop again. Each enrollment adds a row to a list that shows at most 64,
+and revoking does not free a row.
 
-```sh
-.venv/bin/python -m wattracker.cloud.admin list-installations
-```
+1. [Check for room](disaster-recovery.md#check-for-room-first) for **every**
+   desktop account: each WatTracker account on each computer, of every rider. If
+   there is no room, stop. Do not start this guide, and do not delete anything to
+   make room.
+
+   **Undo > Everything** needs one more row for each of these accounts. If the
+   rows now plus **twice** the accounts reach 64, you will not be able to finish
+   it. Decide now whether you accept that.
+
+2. List, and save the full output.
+
+   ```sh
+   .venv/bin/python -m wattracker.cloud.admin list-installations
+   ```
+
+3. In your private notes, write one line for each account: the person, the
+   computer, the WatTracker account and the handle it uses now. **Being on the
+   list does not prove whose a handle is.** Write a handle only if it is proven:
+   - your notes from its enrollment prove it, under
+     [Rules 1 and 2](disaster-recovery.md#the-three-handle-rules); or
+   - you have only ever invited one rider, and it passes **No notes yet?** at the
+     end of [Write each handle down](disaster-recovery.md#write-each-handle-down).
+
+   Otherwise write "unknown". Do not enroll anyone now to find out: Part E does
+   that, and says when an unknown handle can go.
+
+Until Part E, send no invitation.
 
 ## Part A. Certificate between Cloudflare and Azure
 
@@ -488,22 +514,54 @@ there.
    **Paired with** `cloud.wattracker.com`; Android does not show the host. The
    pairing survives the update, so the phone should still load data.
 
-4. **Each desktop.** It stored the Azure hostnames when it enrolled, and today
-   the only way to change them is to enroll again. Print an invitation:
+4. **Each desktop account, one at a time.** It stored the Azure hostnames when it
+   enrolled, and today the only way to change them is to enroll again.
 
-   ```sh
-   .venv/bin/python -m wattracker.cloud.admin invite
-   ```
+   1. Before the first invitation,
+      [check for room](disaster-recovery.md#check-for-room-first) again, for
+      **every** account still to enroll. If there is no room, stop and send none.
+      The Azure hostname keeps working until Part F.
+   2. Is one of this rider's phones or computers lost or stolen, or should a phone
+      lose access? Follow
+      [Lost or stolen phone](disaster-recovery.md#lost-or-stolen-phone) **now**.
+      After enrolling again, their desktop can no longer do it.
+   3. List again and save the full output. Note this attempt as "not proven", as in
+      [Write each handle down](disaster-recovery.md#write-each-handle-down). Then
+      print one invitation:
 
-   In the desktop app, **Settings > Cloud sync**, set the read endpoint to
-   `https://cloud.wattracker.com`, paste the invitation, and save. Then select
-   **Sync now** and wait for **Last successful push** to change and **Pending
-   objects** to reach 0. This first upload sends everything again.
+      ```sh
+      .venv/bin/python -m wattracker.cloud.admin invite
+      ```
+
+   4. The rider first writes down what **Last successful push** says. In the desktop
+      app, **Settings > Cloud sync**, they set the read endpoint to
+      `https://cloud.wattracker.com`, paste the invitation, tick **Enable cloud
+      sync**, and click **Save cloud settings** once.
+   5. When the page comes back, and before clicking or reloading anything, the rider
+      **tells you straight away** what it says, as in
+      [the first report](disaster-recovery.md#4-connect-a-desktop-to-the-cloud).
+      They do not wait for a push.
+   6. As soon as you have that report, list again and decide as in
+      [Write each handle down](disaster-recovery.md#write-each-handle-down). Go on
+      only when the attempt is [proven](disaster-recovery.md#rule-1), and write the
+      new handle in your notes. It may need a second report, after a push or 30
+      minutes. After the first report, the rider may select **Sync now** to push
+      sooner.
+
+      **Not proven?** Follow the table there to its end before you invite anyone.
+      Until an attempt is proven, pair none of this rider's phones again, revoke
+      nothing of theirs, and do not start Part F. A failed attempt can use a row
+      too, so check for room again before every new invitation.
+   7. Wait until **Pending objects** reaches 0. This first upload sends everything
+      again.
+
+   Do step 5 for this rider's phones. Then start again here with the next account.
 
 5. **Pair every phone again.** Enrolling creates a new, separate cloud space,
    and phones paired before it stay on the old one. A phone that is still paired
-   does not offer to pair, so remove the old pairing on it first. Do this before
-   step 6, while the cloud still recognises the phone.
+   does not offer to pair, so remove the old pairing on it first. Do this only
+   when step 4 has proven the new enrollment, and before step 6, while the cloud
+   still recognises the phone.
 
    On an iPhone or iPad:
    1. Open **Settings** and set **Read data from** to **Cloud**. With **This
@@ -524,8 +582,23 @@ there.
    Then check that a recent ride appears. If you read from the desktop directly
    before, switch that setting back.
 
-6. Revoke the old installation. Compare with the list you saved at the start,
-   and revoke only a handle that was already on it.
+6. Revoke the old installation. **This is permanent,** and a wrong handle cuts off
+   another rider. Being on the list you saved at the start is not enough. Revoke a
+   handle only if **all** of this is true:
+   - This rider's latest attempt is proven.
+   - Every phone they still use is paired again and shows a recent ride.
+   - [Rule 3](disaster-recovery.md#rule-3) allows it. Either your notes prove that
+     this rider used this handle and has replaced it, or the list has fewer than 64
+     rows and the latest attempt of **every** rider you keep connected is proven,
+     also of those who have not moved yet. Only in that second case may an
+     "unknown" handle go. It can be any rider's, so first do step 5 for **every**
+     rider who has moved.
+
+   If not, leave the handle alone. It does not hold up Part F.
+
+   Read [After revoking, check it was the right one](disaster-recovery.md#after-revoking-check-it-was-the-right-one)
+   first, because it starts before you revoke. Then list, revoke, and do its checks.
+   Every other rider must still be able to generate a pairing code.
 
    ```sh
    .venv/bin/python -m wattracker.cloud.admin list-installations
@@ -536,7 +609,7 @@ there.
    ```
 
    This also cuts off anything still paired to the old space. Its stored data
-   stays in Azure until it is wiped.
+   stays in Azure.
 
 **Could the desktop change its address without enrolling again?** Yes, safely.
 The signature covers the method, path, body, time and account, not the hostname,
@@ -546,7 +619,8 @@ database by hand instead.
 
 ## Part F. Close the Azure hostname
 
-Only start when every desktop and phone works through the new names.
+Only start when every rider's latest enrollment is proven, and every desktop and
+phone works through the new names.
 
 1. Check that the checked-in Cloudflare ranges are current.
 
@@ -715,18 +789,38 @@ the same minutes. If the 20 requests appear there, assume they count toward the
 - **Everything.** Do this in order. Phones must stop using the names before the
   names are removed.
   1. Point this terminal at the Azure hostname with the `export` command above,
-     then undo Part F.
-  2. Set the iOS and Android release host secrets back to the Azure hostname,
+     then undo Part F if you did it. The operator commands below use this address,
+     so set it again in any new window.
+  2. [Check for room](disaster-recovery.md#check-for-room-first) again, for every
+     desktop account that enrolled, or tried to, since you started this guide, also
+     riders who joined later. The rows that Part E added count, also the revoked
+     ones. Until step 5, send no invitation. **If there is no room, stop here.** The
+     custom names still work, and later steps would leave desktops with no way back.
+     To lock the Azure hostname again, repeat Part D step 8 and Part F.
+
+     A desktop with no attempt since then, or only one that changed nothing under
+     [Rule 2](disaster-recovery.md#rule-2), still uses the Azure hostnames. Do not
+     count it or enroll it again, and leave its handle and its phones' pairings
+     alone.
+  3. Set the iOS and Android release host secrets back to the Azure hostname,
      ship new builds, and install them on every phone. Change
      `Production.local.xcconfig` back too, if you have it.
-  3. Set `readCustomDomain`, `syncCustomDomain` and
+  4. Set `readCustomDomain`, `syncCustomDomain` and
      `customDomainCertificateName` to `''`, and deploy with the same command as
-     Part F. Desktop uploads now wait in the queue.
-  4. Enroll each desktop again with a new invitation and the Azure read address.
-     Then remove and pair each phone again, as in Part E.
-  5. Revoke the old installation, and delete the DNS records and the Cloudflare
-     rules. If your shell sets `WATTRACKER_CLOUD_READ_ENDPOINT`, change it back.
-  6. Delete the certificate from Azure, then revoke it in Cloudflare under
+     Part F. Uploads from the desktops that moved now wait in the queue.
+  5. Enroll each desktop account from step 2 again, one at a time, exactly as in
+     Part E step 4: the fresh check for room before the first invitation, the
+     report straight away, and proof before you go on. Only the read endpoint
+     differs: use the Azure address that `invite` prints. When an account is proven,
+     remove and pair its phones again, as in Part E step 5.
+  6. Revoke the replaced installations only as in Part E step 6, with **all** its
+     conditions and checks again. The handle a rider replaced is now the one you
+     proved when they last enrolled, in Part E or later. The list you saved before
+     the move does not have it. If a handle does not pass, leave it alone and go on.
+  7. When every desktop and phone works through the Azure hostname, delete the DNS
+     records and the Cloudflare rules. If your shell sets
+     `WATTRACKER_CLOUD_READ_ENDPOINT`, change it back.
+  8. Delete the certificate from Azure, then revoke it in Cloudflare under
      **SSL/TLS > Origin Server**.
 
      ```sh
