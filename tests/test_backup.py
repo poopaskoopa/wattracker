@@ -37,6 +37,23 @@ def test_create_backup_copies_live_data():
     assert row[0] == "alice"
 
 
+def test_backup_source_checkpoints_durably(monkeypatch):
+    """Closing the last connection checkpoints the live file; see db.connect."""
+    db.init_db()
+    connect, seen = sqlite3.connect, []
+
+    class Source(sqlite3.Connection):
+        def backup(self, target, **options):
+            seen.append(self.execute("PRAGMA checkpoint_fullfsync").fetchone()[0])
+            super().backup(target, **options)
+
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *args, **kw: connect(*args, factory=Source, **kw),
+    )
+    backup.create_backup("manual")
+    assert seen == [1]
+
+
 def test_create_backup_rejects_unknown_reason():
     db.init_db()
     with pytest.raises(ValueError):
