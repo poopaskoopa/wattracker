@@ -275,7 +275,10 @@ def test_every_setter_writes_the_override_with_its_row(client):
     client.post("/profile/ftp", data={"ftp": "251"})
     assert db.get_user_settings(uid)["ftp"] == 251
     assert _history(uid)[-1] == (_day(), 251.0, "manual")
-    client.post("/settings", data={"ftp": "252"})
+    # Revision 13: a changed FTP needs the version the form was rendered from.
+    client.post("/settings", data={
+        "ftp": "252", "ftp_original": "251",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     assert db.get_user_settings(uid)["ftp"] == 252
     assert _history(uid)[-1] == (_day(), 252.0, "manual")
 

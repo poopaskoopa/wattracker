@@ -285,7 +285,10 @@ def test_settings_change_from_a_ramp_test_ftp_is_written(client):
     uid = client.uid
     db.add_ftp_entry(uid, "2026-12-01", 250.0, "ramp_test")
     before = _state(uid)
-    client.post("/settings", data={"ftp": "255"})
+    # Revision 13: a changed FTP needs the version the form was rendered from.
+    client.post("/settings", data={
+        "ftp": "255", "ftp_original": "",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     after = _state(uid)
     assert after["override"] == 255.0
     assert after["history"][-1][1:] == (255.0, "manual")
