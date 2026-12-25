@@ -7,6 +7,9 @@ import com.wattracker.android.json.optArray
 import com.wattracker.android.json.optString
 import java.net.URI
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Credentials for connecting to a local desktop server.
@@ -61,6 +64,16 @@ class LocalClient(
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) : ReadSession {
 
+    private data class ActivityPayloadCache(
+        val activityId: Int,
+        val identity: Int,
+        val fetchedAt: Long,
+        val payload: JsonValue,
+    )
+
+    private val authMutex = Mutex()
+    private val stateLock = Any()
+
     @Volatile private var activeSession: ActiveSession? = null
     @Volatile private var isRevoked: Boolean = false
     @Volatile private var lastSuccessfulRead: Long? = null
@@ -68,33 +81,19 @@ class LocalClient(
 
     /**
      * Everything read and kept for later: one slot **per route**, all guarded
-     * by [cacheLock]. The single slot this used to be meant the calendar
-     * screen's dashboard read (for the FTP) evicted the activities snapshot it
-     * had just asked for, so the next month's cache-first paint had no linked
-     * ride summaries and the day cells flickered their counts. iOS's
-     * `LocalBackend` keeps a `CachedCollection` per route for the same reason.
+     * by [stateLock].
      */
     private val cachedRoutes = HashMap<CloudRoute, CloudSnapshot>()
 
-    /**
-     * The calendar rows read so far, all months accumulated. The desktop
-     * answers `/api/calendar` one month at a time, so this is what lets a
-     * month already visited survive a visit to the next one (and back) --
-     * the cloud's Room cache gets that accumulation for free from its one
-     * whole-feed collection; here the adapter accumulates it.
-     */
+    /** Accumulated calendar rows across visited months, guarded by [stateLock]. */
     private var cachedCalendar: CloudSnapshot? = null
 
-    /** The per-month views derived from [cachedCalendar]. Cleared with it. */
+    /** The per-month views derived from [cachedCalendar], guarded by [stateLock]. */
     private val calendarCache = HashMap<CalendarMonth, CloudSnapshot>()
 
-    /**
-     * Guards the three caches above. They are read-modify-written (a month
-     * view is derived from the accumulated rows; an accumulated month is
-     * merged into what is already there), so `@Volatile` on the fields would
-     * not make those sequences safe on their own.
-     */
-    private val cacheLock = Any()
+    /** In-flight `/api/activity/{id}` calls shared between detail and streams. */
+    private val activityInFlight = HashMap<Pair<Int, Int>, CompletableDeferred<JsonValue>>()
+    private var lastActivityPayload: ActivityPayloadCache? = null
 
     val credentials: LocalCredentials?
         get() = credentialsProvider()
@@ -128,32 +127,91 @@ class LocalClient(
         // The desktop does not scale to zero; there is nothing to wake.
     }
 
-    fun reset() {
+    private fun resetLocked() {
         activeSession = null
         lastSuccessfulRead = null
-        // New credential (or none): anything read under the old one is stale.
-        // Bumped under the cache lock, so a read that started before this and
-        // finishes after it can see it was superseded and drop its rows.
-        synchronized(cacheLock) {
-            sessionIdentity += 1
-            cachedRoutes.clear()
-            cachedCalendar = null
-            calendarCache.clear()
+        sessionIdentity += 1
+        cachedRoutes.clear()
+        cachedCalendar = null
+        calendarCache.clear()
+        lastActivityPayload = null
+    }
+
+    fun reset() {
+        synchronized(stateLock) {
+            resetLocked()
         }
     }
 
     fun markRemoved() {
-        isRevoked = true
-        reset()
+        synchronized(stateLock) {
+            isRevoked = true
+            resetLocked()
+        }
+    }
+
+    /**
+     * Authenticate and save new desktop credentials atomically with revocation
+     * checks (#590 M26).
+     */
+    suspend fun pair(
+        serverUrl: String,
+        token: String,
+        persist: (LocalCredentials) -> Unit,
+    ): LocalCredentials {
+        val validUrl = validateServerUrl(serverUrl, isDebug)
+        val trimmedToken = token.trim()
+        if (trimmedToken.isEmpty()) throw LocalClientException.MissingToken()
+        val creds = LocalCredentials(serverUrl = validUrl, token = trimmedToken)
+
+        val pairingIdentity = synchronized(stateLock) {
+            resetLocked()
+            sessionIdentity
+        }
+        return try {
+            val newSession = authMutex.withLock { authenticateNetwork(creds) }
+            synchronized(stateLock) {
+                if (sessionIdentity != pairingIdentity) {
+                    throw CancellationException("Pairing superseded")
+                }
+                persist(creds)
+                activeSession = newSession
+                isRevoked = false
+                sessionIdentity += 1
+                cachedRoutes.clear()
+                cachedCalendar = null
+                calendarCache.clear()
+                lastActivityPayload = null
+            }
+            creds
+        } catch (e: Exception) {
+            synchronized(stateLock) {
+                if (sessionIdentity == pairingIdentity) {
+                    resetLocked()
+                }
+            }
+            throw e
+        }
+    }
+
+    /** Clear local session state and stored credentials under [stateLock]. */
+    fun removeLocal(clear: () -> Unit) {
+        synchronized(stateLock) {
+            isRevoked = false
+            resetLocked()
+            clear()
+        }
     }
 
     internal fun setSessionCookieForTesting(cookie: String?, originUrl: String? = null) {
-        activeSession = if (cookie != null) {
-            val cred = credentials
-            val url = originUrl ?: cred?.let { runCatching { validateServerUrl(it.serverUrl, isDebug) }.getOrNull() } ?: ""
-            val tok = cred?.token ?: ""
-            ActiveSession(cookie, url, tok)
-        } else null
+        synchronized(stateLock) {
+            activeSession = if (cookie != null) {
+                val cred = credentials
+                val url = originUrl ?: cred?.let { runCatching { validateServerUrl(it.serverUrl, isDebug) }.getOrNull() } ?: ""
+                val tok = cred?.token?.trim() ?: ""
+                ActiveSession(cookie, url, tok)
+            } else null
+        }
     }
 
     override suspend fun cached(route: CloudRoute): CloudSnapshot? =
@@ -167,12 +225,9 @@ class LocalClient(
      * show "no data" honestly rather than a blank grid that looks synced.
      */
     override suspend fun cached(route: CloudRoute, month: CalendarMonth?): CloudSnapshot? {
-        if (route != CloudRoute.Calendar) return synchronized(cacheLock) { cachedRoutes[route] }
+        if (route != CloudRoute.Calendar) return synchronized(stateLock) { cachedRoutes[route] }
         val wanted = month ?: CalendarMonth.current(clock())
-        // The derive-and-store is one step, not two: reading the accumulated
-        // rows, then writing the month view back is a read-modify-write, and
-        // splitting it across two locks let a concurrent store land between.
-        synchronized(cacheLock) {
+        synchronized(stateLock) {
             calendarCache[wanted]?.let { return it }
             val accumulated = cachedCalendar ?: return null
             val items = accumulated.items.filter { calendarMonthOf(it) == wanted }
@@ -192,6 +247,15 @@ class LocalClient(
      * Revocation handling is performed by the caller ([getJson]) during read operations.
      */
     suspend fun authenticate(cred: LocalCredentials = requireCredentials()): String {
+        val newSession = authMutex.withLock { authenticateNetwork(cred) }
+        synchronized(stateLock) {
+            activeSession = newSession
+            isRevoked = false
+        }
+        return newSession.cookie
+    }
+
+    private suspend fun authenticateNetwork(cred: LocalCredentials): ActiveSession {
         val validUrl = validateServerUrl(cred.serverUrl, isDebug)
         val token = cred.token.trim()
         if (token.isEmpty()) throw LocalClientException.MissingToken()
@@ -232,42 +296,32 @@ class LocalClient(
             throw LocalClientException.Http(redeemResp.status, "/connector/session", redeemResp.retryAfterSeconds)
         }
 
-        val setCookieHeader = redeemResp.setCookie
+        val cookieValue = selectSessionCookie(redeemResp.setCookies)
         val locationHeader = redeemResp.location
         val cleanLandingPath = sanitizePath(locationHeader ?: redeemResp.url)
-        if (setCookieHeader.isNullOrBlank() || !isExpectedRootLanding(locationHeader, validUrl)) {
+        if (cookieValue.isNullOrBlank() || !isExpectedRootLanding(locationHeader, validUrl)) {
             throw LocalClientException.UnexpectedLanding("/", cleanLandingPath)
         }
 
-        val cookieValue = setCookieHeader.substringBefore(";").trim()
-        activeSession = ActiveSession(cookieValue, validUrl, token)
-        isRevoked = false
-
-        return cookieValue
+        return ActiveSession(cookieValue, validUrl, token)
     }
 
     override suspend fun load(route: CloudRoute): CloudSnapshot =
         load(route, if (route == CloudRoute.Calendar) CalendarMonth.current(clock()) else null)
 
     override suspend fun load(route: CloudRoute, month: CalendarMonth?): CloudSnapshot {
-        val cred = requireCredentials()
+        val (cred, readIdentity) = snapshotCredentials()
         val validUrl = validateServerUrl(cred.serverUrl, isDebug)
-        // The identity this read answers for. A re-pair, sign-out or removal
-        // during the read bumps it ([reset]), and the answer then belongs to a
-        // credential the rider has left: it still goes back to the caller,
-        // whose own identity check drops it, but it never enters a cache the
-        // new pairing reads. Captured before any network work.
-        val readIdentity = sessionIdentity
         val requestedMonth = if (route == CloudRoute.Calendar) month ?: CalendarMonth.current(clock()) else null
 
         val items = when (route) {
-            CloudRoute.Dashboard -> loadDashboard(cred, validUrl)
-            CloudRoute.Volume -> loadVolume(cred, validUrl)
-            CloudRoute.Curve -> loadCurve(cred, validUrl)
-            CloudRoute.Profile -> loadProfile(cred, validUrl)
-            CloudRoute.Activities -> loadActivities(cred, validUrl)
-            CloudRoute.Calendar -> loadCalendar(cred, validUrl, requestedMonth!!)
-            CloudRoute.Races -> loadRaces(cred, validUrl, CalendarMonth.current(clock()))
+            CloudRoute.Dashboard -> loadDashboard(cred, validUrl, readIdentity)
+            CloudRoute.Volume -> loadVolume(cred, validUrl, readIdentity)
+            CloudRoute.Curve -> loadCurve(cred, validUrl, readIdentity)
+            CloudRoute.Profile -> loadProfile(cred, validUrl, readIdentity)
+            CloudRoute.Activities -> loadActivities(cred, validUrl, readIdentity)
+            CloudRoute.Calendar -> loadCalendar(cred, validUrl, requestedMonth!!, readIdentity)
+            CloudRoute.Races -> loadRaces(cred, validUrl, CalendarMonth.current(clock()), readIdentity)
         }
 
         val snapshot = CloudSnapshot(
@@ -282,16 +336,12 @@ class LocalClient(
     }
 
     override suspend fun activityDetail(activityId: Int): ActivityDetail {
-        val cred = requireCredentials()
-        val validUrl = validateServerUrl(cred.serverUrl, isDebug)
-        val json = getJson(cred, validUrl, "/api/activity/$activityId")
+        val json = fetchActivityJson(activityId)
         return ActivityDetail.fromJson(json)
     }
 
     override suspend fun activityStreams(activityId: Int): ActivityStreams {
-        val cred = requireCredentials()
-        val validUrl = validateServerUrl(cred.serverUrl, isDebug)
-        val json = getJson(cred, validUrl, "/api/activity/$activityId")
+        val json = fetchActivityJson(activityId)
         val streamsObj = (json.opt("streams") as? JsonValue.Object)
             ?: ((json.opt("data") as? JsonValue.Object)?.opt("streams") as? JsonValue.Object)
             ?: (json as? JsonValue.Object)
@@ -314,14 +364,62 @@ class LocalClient(
         )
     }
 
-    private suspend fun loadDashboard(cred: LocalCredentials, baseUrl: String): List<CloudItem> {
+    private suspend fun fetchActivityJson(activityId: Int): JsonValue {
+        val (cred, readIdentity) = snapshotCredentials()
+        val validUrl = validateServerUrl(cred.serverUrl, isDebug)
+        val key = activityId to readIdentity
+        val (deferred, isLeader) = synchronized(stateLock) {
+            val cached = lastActivityPayload
+            if (cached != null &&
+                cached.activityId == activityId &&
+                cached.identity == readIdentity &&
+                clock() - cached.fetchedAt <= ACTIVITY_SHARE_WINDOW_MS
+            ) {
+                return cached.payload
+            }
+            val existing = activityInFlight[key]
+            if (existing != null) {
+                existing to false
+            } else {
+                val created = CompletableDeferred<JsonValue>()
+                activityInFlight[key] = created
+                created to true
+            }
+        }
+        if (!isLeader) {
+            return deferred.await()
+        }
+        return try {
+            val json = getJson(cred, validUrl, "/api/activity/$activityId", readIdentity = readIdentity)
+            synchronized(stateLock) {
+                if (sessionIdentity == readIdentity) {
+                    lastActivityPayload = ActivityPayloadCache(activityId, readIdentity, clock(), json)
+                }
+                if (activityInFlight[key] === deferred) {
+                    activityInFlight.remove(key)
+                }
+            }
+            deferred.complete(json)
+            json
+        } catch (t: Throwable) {
+            synchronized(stateLock) {
+                if (activityInFlight[key] === deferred) {
+                    activityInFlight.remove(key)
+                }
+            }
+            deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    private suspend fun loadDashboard(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
         val items = mutableListOf<CloudItem>()
         var successCount = 0
         var lastError: Throwable? = null
         var stateError: Throwable? = null
 
         try {
-            val stateJson = getJson(cred, baseUrl, "/api/state")
+            val stateJson = getJson(cred, baseUrl, "/api/state", readIdentity = readIdentity)
             val trainingState = TrainingState.fromJson(stateJson)
             items.add(CloudItem("training-state", CloudKind.TrainingState, 1, deleted = false, payload = CloudPayload.TrainingState(trainingState)))
             successCount++
@@ -332,7 +430,7 @@ class LocalClient(
         }
 
         try {
-            val loadJson = getJson(cred, baseUrl, "/api/load", mapOf("months" to "12"))
+            val loadJson = getJson(cred, baseUrl, "/api/load", mapOf("months" to "12"), readIdentity = readIdentity)
             if (loadJson is JsonValue.Array) {
                 loadJson.values.forEachIndexed { idx, elem ->
                     if (elem is JsonValue.Object) {
@@ -348,7 +446,7 @@ class LocalClient(
         }
 
         try {
-            val curveJson = getJson(cred, baseUrl, "/api/curve")
+            val curveJson = getJson(cred, baseUrl, "/api/curve", readIdentity = readIdentity)
             val curve = PowerCurve.fromJson(curveJson)
             items.add(CloudItem("power-curve", CloudKind.Curve, 1, deleted = false, payload = CloudPayload.Curve(curve)))
             successCount++
@@ -358,7 +456,7 @@ class LocalClient(
         }
 
         try {
-            val activitiesJson = getJson(cred, baseUrl, "/api/activities")
+            val activitiesJson = getJson(cred, baseUrl, "/api/activities", readIdentity = readIdentity)
             if (activitiesJson is JsonValue.Array) {
                 activitiesJson.values.take(5).forEachIndexed { idx, elem ->
                     if (elem is JsonValue.Object) {
@@ -383,8 +481,8 @@ class LocalClient(
         return items
     }
 
-    private suspend fun loadVolume(cred: LocalCredentials, baseUrl: String): List<CloudItem> {
-        val json = getJson(cred, baseUrl, "/api/volume")
+    private suspend fun loadVolume(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
+        val json = getJson(cred, baseUrl, "/api/volume", readIdentity = readIdentity)
         val weeksArr = json.optArray("weeks") ?: (json as? JsonValue.Array)?.values ?: return emptyList()
         return weeksArr.mapIndexedNotNull { idx, elem ->
             (elem as? JsonValue.Object)?.let { obj ->
@@ -394,20 +492,20 @@ class LocalClient(
         }
     }
 
-    private suspend fun loadCurve(cred: LocalCredentials, baseUrl: String): List<CloudItem> {
-        val json = getJson(cred, baseUrl, "/api/curve")
+    private suspend fun loadCurve(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
+        val json = getJson(cred, baseUrl, "/api/curve", readIdentity = readIdentity)
         val curve = PowerCurve.fromJson(json)
         return listOf(CloudItem("power-curve", CloudKind.Curve, 1, deleted = false, payload = CloudPayload.Curve(curve)))
     }
 
-    private suspend fun loadProfile(cred: LocalCredentials, baseUrl: String): List<CloudItem> {
-        val json = getJson(cred, baseUrl, "/api/state")
+    private suspend fun loadProfile(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
+        val json = getJson(cred, baseUrl, "/api/state", readIdentity = readIdentity)
         val profile = RiderProfile.fromJson(json)
         return listOf(CloudItem("rider-profile", CloudKind.Profile, 1, deleted = false, payload = CloudPayload.Profile(profile)))
     }
 
-    private suspend fun loadActivities(cred: LocalCredentials, baseUrl: String): List<CloudItem> {
-        val json = getJson(cred, baseUrl, "/api/activities")
+    private suspend fun loadActivities(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
+        val json = getJson(cred, baseUrl, "/api/activities", readIdentity = readIdentity)
         val itemsArr = (json as? JsonValue.Array)?.values ?: json.optArray("activities") ?: return emptyList()
         return itemsArr.mapIndexedNotNull { idx, elem ->
             (elem as? JsonValue.Object)?.let { obj ->
@@ -417,18 +515,11 @@ class LocalClient(
         }
     }
 
-    /**
-     * One month of the desktop calendar. The desktop sends full
-     * Monday-to-Sunday weeks -- the grid, including the adjacent months'
-     * real dates -- and the month addressed by the request is kept, the way
-     * the iOS local backend keeps it: the screen's own grid logic re-supplies
-     * the edge cells from the months it has already visited, so storing them
-     * here too would double the day's rows when that month is asked for.
-     */
-    private suspend fun loadCalendar(cred: LocalCredentials, baseUrl: String, month: CalendarMonth): List<CloudItem> {
+    private suspend fun loadCalendar(cred: LocalCredentials, baseUrl: String, month: CalendarMonth, readIdentity: Int): List<CloudItem> {
         val json = getJson(
             cred, baseUrl, "/api/calendar",
             mapOf("year" to month.year.toString(), "month" to month.month.toString()),
+            readIdentity = readIdentity,
         )
         val weeksArr = json.optArray("weeks") ?: return emptyList()
         val days = mutableListOf<CloudItem>()
@@ -450,25 +541,8 @@ class LocalClient(
         return days
     }
 
-    /**
-     * Write what was just read, unless the credential behind it changed while
-     * the read was in flight -- [sessionIdentity] is the version stamp that
-     * says so.
-     *
-     * The calendar is the case that matters: its rows accumulate across month
-     * visits, so a month belonging to a pairing that has already gone, written
-     * after a re-pair, would sit in the new pairing's cache and come back on
-     * every visit afterwards. A dropped write does not count as a successful
-     * read either -- the new credential never saw that server answer.
-     *
-     * The merge rule is unchanged: months that did not take part in this
-     * request are kept exactly as they were, this month's rows are replaced by
-     * what just arrived, and only this month's derived view is refreshed (the
-     * iOS `LocalBackend.store` rule). The whole of it is one locked step, so
-     * the read of the accumulated rows and the write back cannot interleave.
-     */
     private fun storeSnapshot(snapshot: CloudSnapshot, month: CalendarMonth?, readIdentity: Int) {
-        synchronized(cacheLock) {
+        synchronized(stateLock) {
             if (sessionIdentity != readIdentity) return
             lastSuccessfulRead = snapshot.asOf
             if (month == null) {
@@ -493,12 +567,48 @@ class LocalClient(
         return CalendarMonth.fromISODate(day.date)
     }
 
-    private suspend fun loadRaces(cred: LocalCredentials, baseUrl: String, month: CalendarMonth): List<CloudItem> {
-        val calDays = loadCalendar(cred, baseUrl, month)
+    private suspend fun loadRaces(cred: LocalCredentials, baseUrl: String, month: CalendarMonth, readIdentity: Int): List<CloudItem> {
+        val calDays = loadCalendar(cred, baseUrl, month, readIdentity)
         return calDays.filter { item ->
             val cd = (item.payload as? CloudPayload.CalendarDay)?.value
             cd?.race != null
         }
+    }
+
+    private suspend fun ensureSession(
+        cred: LocalCredentials,
+        baseUrl: String,
+        readIdentity: Int,
+        failedSession: ActiveSession?,
+    ): ActiveSession = authMutex.withLock {
+        val trimmedToken = cred.token.trim()
+        synchronized(stateLock) {
+            val current = activeSession
+            if (current != null &&
+                current !== failedSession &&
+                current.originUrl == baseUrl &&
+                current.token == trimmedToken
+            ) {
+                return@withLock current
+            }
+            if (failedSession != null && activeSession === failedSession) {
+                activeSession = null
+            }
+        }
+        val newSession = authenticateNetwork(cred)
+        synchronized(stateLock) {
+            val currentCred = credentialsProvider()
+            val currentUrl = currentCred?.let { runCatching { validateServerUrl(it.serverUrl, isDebug) }.getOrNull() }
+            if (sessionIdentity == readIdentity &&
+                currentCred != null &&
+                currentUrl == baseUrl &&
+                currentCred.token.trim() == trimmedToken
+            ) {
+                activeSession = newSession
+                isRevoked = false
+            }
+        }
+        newSession
     }
 
     private suspend fun getJson(
@@ -506,58 +616,47 @@ class LocalClient(
         baseUrl: String,
         path: String,
         params: Map<String, String> = emptyMap(),
+        readIdentity: Int = sessionIdentity,
     ): JsonValue {
-        val currentSession = activeSession
-        val cookie = try {
-            if (currentSession != null && currentSession.originUrl == baseUrl && currentSession.token == cred.token) {
-                currentSession.cookie
-            } else {
-                authenticate(cred)
-            }
+        val session = try {
+            ensureSession(cred, baseUrl, readIdentity, failedSession = null)
         } catch (e: LocalClientException.Unauthorized) {
-            handleRevocation(cred, baseUrl)
+            handleRevocation(cred, baseUrl, readIdentity)
             throw e
         }
         return try {
-            sendJsonWithCookie(baseUrl, path, cookie, params)
+            sendJsonWithCookie(baseUrl, path, session.cookie, params)
         } catch (_: LocalClientException.Unauthorized) {
-            // Re-authenticate once on 401 or session redirect to /login
-            activeSession = null
-            val newCookie = try {
-                authenticate(cred)
+            // Re-authenticate once on 401 or session redirect to /login.
+            val refreshed = try {
+                ensureSession(cred, baseUrl, readIdentity, failedSession = session)
             } catch (e: LocalClientException.Unauthorized) {
-                handleRevocation(cred, baseUrl)
+                handleRevocation(cred, baseUrl, readIdentity)
                 throw e
             }
-            sendJsonWithCookie(baseUrl, path, newCookie, params)
+            sendJsonWithCookie(baseUrl, path, refreshed.cookie, params)
         }
     }
 
-    private fun handleRevocation(attemptedCred: LocalCredentials?, attemptedBaseUrl: String) {
-        val currentCred = credentials
-        if (currentCred != null && attemptedCred != null) {
+    private fun handleRevocation(
+        attemptedCred: LocalCredentials,
+        attemptedBaseUrl: String,
+        attemptedIdentity: Int,
+    ) {
+        synchronized(stateLock) {
+            if (sessionIdentity != attemptedIdentity) return
+            val currentCred = credentialsProvider() ?: return
             val currentUrl = runCatching { validateServerUrl(currentCred.serverUrl, isDebug) }.getOrNull()
             if (currentUrl != attemptedBaseUrl || currentCred.token != attemptedCred.token) {
-                // Credentials changed while this request was in flight. Do NOT wipe new credentials.
                 return
             }
-        }
-        markRemoved()
-        // The wipe is a store mutation, and a store can now refuse one (#459
-        // M1): a read failure, a cipher that could not be operated, or a missing
-        // key leaves the vault alone rather than pretending it was empty. A
-        // refused wipe must not replace the 401 that caused it -- the device is
-        // already marked removed, so this returns without a second error.
-        //
-        // The refusal is deliberately silent here: `health` does not change for a
-        // failed read or a failed write (only a key failure, or an authenticated
-        // refusal, changes it), so Settings may show nothing. That is acceptable
-        // because the credential that stayed is re-read on the next request and
-        // gets its own 401 if it is still revoked -- the wipe retries itself.
-        try {
-            onRevoked()
-        } catch (_: Exception) {
-            // No user-facing message: see above. The next read carries the answer.
+            isRevoked = true
+            resetLocked()
+            try {
+                onRevoked()
+            } catch (_: Exception) {
+                // Next read retries if the store refused the wipe (#459 M1).
+            }
         }
     }
 
@@ -585,12 +684,10 @@ class LocalClient(
         // Detect session expiration / redirect to login (/login or /welcome)
         val loc = resp.location
         if (loc != null && (loc.contains("/login") || loc.contains("/welcome"))) {
-            activeSession = null
             throw LocalClientException.Unauthorized()
         }
 
         if (resp.status == 401) {
-            activeSession = null
             throw LocalClientException.Unauthorized()
         }
         if (resp.status !in 200..299) {
@@ -601,6 +698,11 @@ class LocalClient(
         return runCatching { JsonValue.parse(bodyStr) }.getOrElse {
             throw LocalClientException.MalformedResponse(path)
         }
+    }
+
+    private fun snapshotCredentials(): Pair<LocalCredentials, Int> = synchronized(stateLock) {
+        val cred = credentialsProvider() ?: throw LocalClientException.MissingToken()
+        cred to sessionIdentity
     }
 
     private fun requireCredentials(): LocalCredentials {
@@ -633,6 +735,15 @@ class LocalClient(
     }
 
     companion object {
+        private const val ACTIVITY_SHARE_WINDOW_MS = 5_000L
+
+        internal fun selectSessionCookie(setCookies: List<String>): String? {
+            val pairs = setCookies.mapNotNull { raw ->
+                raw.substringBefore(";").trim().takeIf { it.isNotEmpty() }
+            }
+            return pairs.firstOrNull { it.startsWith("wattracker_session=") } ?: pairs.firstOrNull()
+        }
+
         fun validateServerUrl(inputUrl: String, isDebug: Boolean): String {
             val trimmed = inputUrl.trim().removeSuffix("/")
             if (trimmed.isEmpty()) {
