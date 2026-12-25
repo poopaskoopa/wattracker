@@ -456,18 +456,28 @@ Do this for one rider at a time, and finish it before you invite the next.
    .venv/bin/python -m wattracker.cloud.admin invite
    ```
 
-5. When the rider reports back, list again.
+5. **Do not wait for a push.** As soon as the rider makes the first report, list again and
+   keep the full output. No report by the time the invitation expires? Ask. No answer counts
+   as "not sure". Use the first line that fits:
+   - **An error, "not sure", or Enrollment says Not enrolled:** use the table below now.
+   - **Not exactly one new handle, or the same old time as before the click:** use the table
+     below now.
+   - **`Never`:** it cannot be proven yet. Note the new handle as "unknown" and send no new
+     invitation. The second report comes within 30 minutes; if it does not, ask. A time
+     appeared: go to step 6. Still `Never`, or no answer: use the table below.
+   - **A different time than before the click:** go to step 6.
 6. Proven by [Rule 1](#rule-1)? Replace "not proven" with the new handle and the number of
    rows, and save this list: you cannot list while the cloud is off. Now
    [Rule 3](#rule-3) lets you revoke the handle it replaced, if there was one.
 
-**Not proven?** Find what happened:
+**Not proven?** Find what happened. For a line that says "Invitation expired", list again
+after it has expired and use that list:
 
 | What you see (use the first line that fits) | What to do |
 |---|---|
 | More new handles than the invitations you sent since the list in step 2 | Someone else can invite. Treat it as a [leaked operator token](#if-the-operator-token-leaks). |
-| No error, but still `Never` | Send no new invitation. Note the new handle as "unknown" meanwhile. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait: when a time appears, go back to step 6. If it cannot be fixed, wait until the invitation has expired and use the lines below. If **Enrollment** says **Not enrolled**, count it as an error instead. |
-| An error, or the rider is not sure, and the 15 minutes are not over | The rider may enter the **same** invitation again. That is a new attempt: judge only that one, but still compare with the list from step 2. If it fails too, use a line below. |
+| No error, one new handle, but still `Never` after 30 minutes | Send no new invitation yet. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait up to 30 minutes more: when a time appears, go back to step 6. If none does, or it cannot be fixed, use the lines below: the invitation has expired by then. Start again only once the cause is fixed, because every try can use another row. |
+| An error, **Not enrolled**, the same old time, no new handle, or the rider is not sure, and the 15 minutes are not over | The rider may enter the **same** invitation again. After the same old time, first check that the invitation box is filled in and that the build includes [#541](https://github.com/poopaskoopa/wattracker/pull/541). That is a new attempt with a new first report: go back to step 5 and judge only that one, but still compare with the list from step 2. If it fails too, wait until the 15 minutes are over and use a line below. |
 | Invitation expired, no new handle | Nothing changed. Start again at step 1. |
 | Invitation expired, one new handle | Note it as "unknown" under this attempt. It may be this rider's, or a stranger's who used the invitation. Start again at step 1. |
 | Two or more new handles, but no more than the invitations you sent | Note them all as "unknown" under every rider who was enrolling. Let every invitation expire, then start again at step 1, one rider at a time. |
@@ -918,12 +928,18 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
    push** says now: a time, or `Never`. In **Settings > Cloud sync**, fill in **Cloud read
    endpoint** and **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
    cloud settings** once.
-3. **Rider:** when the page comes back, **before you click or reload anything,** write down
-   any error message and what **Last successful push** says now. No error? Reload until it
-   shows a new time. Sync runs every 15 minutes. Tell the owner all of this. After an
-   error, do not click **Save cloud settings** with the invitation box empty: that looks
-   fine but does not enroll you.
-4. **Owner:** follow [Write each handle down](#write-each-handle-down) from its step 5.
+3. **Rider, first report:** when the page comes back, **before you click or reload
+   anything,** write down any error message, and what **Last successful push** and
+   **Enrollment** say now. **Tell the owner all of this straight away,** with what you wrote
+   down in step 2, also if you are not sure. Do not wait for a push. After an error, do not
+   click **Save cloud settings** with the invitation box empty: that looks fine but does not
+   enroll you. If you try the invitation again, report again in the same way.
+4. **Owner:** follow [Write each handle down](#write-each-handle-down) from its step 5, as
+   soon as you have the first report.
+5. **Rider, second report:** only if there was no error and **Last successful push** said
+   `Never`. Keep reloading. Tell the owner as soon as a time appears. If it still says
+   `Never` after 30 minutes, tell the owner that, and what **Status** says. Sync runs every
+   15 minutes, so that is time for at least two tries.
 
 ### Enrolling again
 
