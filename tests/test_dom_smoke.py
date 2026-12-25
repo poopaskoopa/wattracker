@@ -3322,16 +3322,22 @@ def test_ftp_check_use_and_hr_max_buttons_submit_without_a_script_error(
         uid, expected_latest_id=db.latest_ftp_check_id(uid), current_ftp=240.0,
         estimate_ftp=247.0, proposed_ftp=247.0, direction="up", confidence=0.7,
         low_confidence=False, reasons=["x"], signals=[], rides=4)
+    # Leaving a page while it is still fetching aborts the request, which would
+    # be reported as a page error: let each page settle first.
     page.goto(f"{live_server.base}/")
+    page.wait_for_load_state("networkidle")
     page.locator("section.ftp-check").get_by_role(
         "button", name="Use 247 W").click()
     page.wait_for_url(re.compile(r"ftp_suggestion=used"))
+    page.wait_for_load_state("networkidle")
     assert importer.training_ftp(uid) == 247.0
 
     page.goto(f"{live_server.base}/profile")
+    page.wait_for_load_state("networkidle")
     page.fill("#hr-max", "191")
     page.get_by_role("button", name="Save HRmax").click()
     page.wait_for_url(re.compile(r"saved=1"))
+    page.wait_for_load_state("networkidle")
     assert db.get_user_settings(uid)["hr_max"] == 191
     page.get_by_role("button", name="Use FIT estimate").click()
     page.wait_for_url(re.compile(r"saved=1"))
