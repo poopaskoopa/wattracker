@@ -64,6 +64,7 @@ import com.wattracker.android.ui.theme.Palette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -366,9 +367,13 @@ private fun CloudBackendPanel(
                 onClick = {
                     isRemoving = true
                     removeError = null
+                    val appContext = context.applicationContext
+                    val deferred = WatTrackerApp.launchAppScoped {
+                        WatTrackerApp.removeCloudDevice(appContext)
+                    }
                     scope.launch {
                         try {
-                            when (val result = WatTrackerApp.removeCloudDevice(context)) {
+                            when (val result = deferred.await()) {
                                 is RemoveDeviceResult.ServerRevoked -> {
                                     onRemoveResult(null)
                                 }
@@ -379,6 +384,8 @@ private fun CloudBackendPanel(
                                     removeError = result.message
                                 }
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             removeError = RemoveDeviceFailureMessage.text(e)
                         } finally {
@@ -491,18 +498,24 @@ private fun CloudBackendPanel(
 
             Button(
                 onClick = {
+                    val canonical = PairingCode.normalized(codeInput)
+                    if (canonical == null) {
+                        errorMessage = "Check the pairing code characters and length."
+                        return@Button
+                    }
                     isPairing = true
                     errorMessage = null
+                    val appContext = context.applicationContext
+                    val label = labelInput.ifBlank { null }
+                    val deferred = WatTrackerApp.launchAppScoped {
+                        WatTrackerApp.pairCloud(appContext, canonical, label)
+                    }
                     scope.launch {
                         try {
-                            val canonical = PairingCode.normalized(codeInput)
-                            if (canonical == null) {
-                                errorMessage = "Check the pairing code characters and length."
-                                isPairing = false
-                                return@launch
-                            }
-                            WatTrackerApp.pairCloud(context, canonical, labelInput.ifBlank { null })
+                            deferred.await()
                             onPairSuccess()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             errorMessage = PairingFailureMessage.text(e)
                         } finally {
@@ -589,10 +602,16 @@ private fun LocalBackendPanel(
                 onClick = {
                     isRemoving = true
                     removeError = null
+                    val appContext = context.applicationContext
+                    val deferred = WatTrackerApp.launchAppScoped {
+                        WatTrackerApp.removeLocalDevice(appContext)
+                    }
                     scope.launch {
                         try {
-                            WatTrackerApp.removeLocalDevice(context)
+                            deferred.await()
                             onRemoveSuccess()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (_: Exception) {
                             removeError = localRemoveFailedStr
                         } finally {
@@ -674,10 +693,18 @@ private fun LocalBackendPanel(
                 onClick = {
                     isPairing = true
                     errorMessage = null
+                    val appContext = context.applicationContext
+                    val url = urlInput
+                    val token = tokenInput
+                    val deferred = WatTrackerApp.launchAppScoped {
+                        WatTrackerApp.pairLocal(appContext, url, token)
+                    }
                     scope.launch {
                         try {
-                            WatTrackerApp.pairLocal(context, urlInput, tokenInput)
+                            deferred.await()
                             onPairSuccess()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             errorMessage = LocalPairingFailureMessage.text(e)
                         } finally {
