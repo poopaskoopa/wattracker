@@ -166,7 +166,7 @@ def test_release_uses_a_hosted_xcode_26_toolchain_and_leaves_ios_tests_in_place(
 
     cloud_workflow = Path(".github/workflows/cloud.yml").read_text(encoding="utf-8")
     ios_tests = cloud_workflow[cloud_workflow.index("  ios-tests:") :]
-    assert "runs-on: [self-hosted, macOS]" in ios_tests
+    assert "runs-on: macos-26" in ios_tests
     assert "xcodebuild test" in ios_tests
 
 
