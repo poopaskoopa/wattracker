@@ -70,6 +70,7 @@ from .ingest import importer
 from .metrics import durability as durabilitymod
 from .metrics import profile_store
 from .metrics.power import DEFAULT_FTP, is_plausible_ftp
+from .ftp_provenance import is_asserted_source
 from .ftp_input import (
     FTP_INPUT_MAX_WATTS,
     FTP_INPUT_MIN_WATTS,
@@ -3170,10 +3171,96 @@ def create_app() -> FastAPI:
         response.headers["Cache-Control"] = "private, no-store"
         return response
 
+    def _ramp_accept_state(uid: int, act: dict, version: int) -> dict:
+        """The rider's FTP now, and whether it was set after this ramp test.
+
+        ``set_since`` errs towards asking: whenever the order of the two
+        cannot be established it is True. It never claims that the current FTP
+        IS this test's result - nothing stored ties an FTP to the activity it
+        came from, and two tests can measure the same watts.
+        """
+        now = utc_now()
+        started = parse_naive(act.get("start_time"))
+        # The ride is named by its UTC date (see importer.save_ride_record), so
+        # the entry is dated the same day the ride is filed under. Anything
+        # else would put the test and its result on different days.
+        ride_date = (started or now).date().isoformat()
+        # When the test was finished. The recorded duration leaves out pauses,
+        # so a sound one can only put this early, which asks rather than
+        # overwrites. A duration that ends in the future is not sound; the
+        # start is then the safe bound. A start in the future orders nothing.
+        tested_at = started if started is not None and started <= now else None
+        duration_s = int(act.get("duration_s") or 0)
+        if tested_at is not None and (
+            0 < duration_s <= (now - tested_at).total_seconds()
+        ):
+            tested_at += _dt.timedelta(seconds=duration_s)
+        newest = db.latest_ftp(uid, path=config.db_path())
+        # Only resets are FTP changes; an ordinary weekly check is not.
+        reset = db.latest_ftp_check(uid, kind="reset", path=config.db_path())
+        reset_at = parse_naive(reset["checked"]) if reset else None
+        current = importer.training_ftp(uid)
+        if current is None and newest is not None:
+            current = newest["ftp_watts"]
+        current = float(current) if current is not None else None
+
+        def recorded_by_reset(watts) -> bool:
+            return reset is not None and watts is not None and (
+                abs(float(reset["current_ftp"]) - float(watts)) < 0.05
+            )
+
+        set_since = False
+        if newest is not None:
+            newest_date = str(newest["date"])
+            set_since = newest_date > ride_date or (
+                # A rider's own entry on the test's day that no reset accounts
+                # for (a database from before resets) has no time of day.
+                newest_date == ride_date
+                and is_asserted_source(newest["source"])
+                and not (
+                    reset_at is not None
+                    and reset_at.date().isoformat() == newest_date
+                    and recorded_by_reset(newest["ftp_watts"])
+                )
+            )
+        if reset is not None and (
+            tested_at is None or reset_at is None or reset_at >= tested_at
+        ):
+            set_since = True
+        return {
+            "set_since": set_since,
+            "ride_date": ride_date,
+            "current_ftp": round(current, 1) if current is not None else None,
+            "current_date": str(newest["date"]) if newest is not None else None,
+            "current_set_at": (
+                reset["checked"] if recorded_by_reset(current) else None
+            ),
+            "ftp_version": version,
+        }
+
+    def _ramp_accept_conflict(state: dict) -> JSONResponse:
+        """409: nothing was written; the rider decides against ``state``."""
+        if state["set_since"] and state["current_ftp"] is not None:
+            error = (
+                f"This test is from {state['ride_date']}; your FTP was set to "
+                f"{state['current_ftp']:.0f} W since."
+            )
+        else:
+            error = "Your FTP record changed, so this was not saved."
+        return JSONResponse({
+            "error": error,
+            "needs_confirmation": True,
+            **{key: state[key] for key in (
+                "ride_date", "current_ftp", "current_date", "current_set_at",
+                "ftp_version",
+            )},
+        }, status_code=409)
+
     @app.post("/api/ftp/ramp-test/accept")
     def api_ramp_test_accept(
         request: Request, activity_id: int = Body(..., embed=True),
         confirm_older: bool = Body(False, embed=True),
+        ftp_version: Optional[int] = Body(None, embed=True),
     ):
         """Make an accepted ramp-test result the rider's FTP.
 
@@ -3188,8 +3275,17 @@ def create_app() -> FastAPI:
         recorded IF/TSS is a separate, explicit action
         (``ftp_rescore.rescore_imported_activities``), never a side effect of
         accepting a test.
+
+        ``ftp_version`` is the newest ``ftp_checks`` id (0: none yet), which
+        every FTP change advances. A 409 carries the one it describes, and
+        ``confirm_older`` counts only together with that same version: the
+        rider agreed to replace the FTP they were shown, not whatever is
+        there by the time the answer arrives.
         """
         uid = _uid(request)
+        # Read before anything the decision below rests on: the write is a
+        # compare-and-set against it.
+        expected = db.latest_ftp_check_id(uid, path=config.db_path())
         act = db.get_activity(uid, activity_id)
         if act is None:
             return JSONResponse({"error": "activity not found"}, status_code=404)
@@ -3222,39 +3318,23 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 {"error": result["message"], "result": result}, status_code=400
             )
-        # The ride is named by its UTC date (see importer.save_ride_record), so
-        # the entry is dated the same day the ride is filed under. Anything
-        # else would put the test and its result on different days.
-        started = parse_naive(act.get("start_time"))
-        ride_date = (started or utc_now()).date().isoformat()
-        # Accepting makes the result the rider's FTP now: that is what they
-        # asked for (confirmed, below, when the test is older than the
-        # current FTP). If an FTP dated after the test has been set since (typed,
-        # accepted from a suggestion, confirmed), a row on the test's own date
-        # would sit behind it and the accept would report success while
-        # changing nothing. So the result is then dated today instead.
-        newest = db.latest_ftp(uid, path=config.db_path())
-        set_since = newest is not None and str(newest["date"]) > ride_date
+        state = _ramp_accept_state(uid, act, expected or 0)
+        ride_date = state["ride_date"]
         # Re-posting an old test must not silently undo a newer FTP (a later
         # ramp test, a typed value). Accepting it anyway is the rider's call,
-        # so it needs ``confirm_older``. The newest row being this very
-        # result (a repeated accept) is not "an FTP set since".
-        if set_since and not confirm_older and not (
-            newest["source"] == ramp_test_mod.SOURCE
-            and abs(float(newest["ftp_watts"]) - float(result["ftp"])) < 0.05
+        # so it needs ``confirm_older`` for the FTP they were shown.
+        if (
+            ftp_version != state["ftp_version"] if confirm_older
+            else state["set_since"]
         ):
-            return JSONResponse({
-                "error": (
-                    f"This test is from {ride_date}; your FTP was set to "
-                    f"{float(newest['ftp_watts']):.0f} W since."
-                ),
-                "needs_confirmation": True,
-                "ride_date": ride_date,
-                "current_ftp": round(float(newest["ftp_watts"]), 1),
-                "current_date": str(newest["date"]),
-            }, status_code=409)
+            return _ramp_accept_conflict(state)
+        # Accepting makes the result the rider's FTP now: that is what they
+        # asked for. If an FTP has been set since the test (typed, accepted
+        # from a suggestion, confirmed), a row on the test's own date would
+        # sit behind it, or erase it from the day it did apply. So the result
+        # is then dated today instead.
         date_iso = (
-            utc_today().isoformat() if set_since else ride_date
+            utc_today().isoformat() if state["set_since"] else ride_date
         )
         # A confirmed test outranks whatever is already sitting on that date -
         # including a manual entry, which is why the row being replaced is
@@ -3266,11 +3346,18 @@ def create_app() -> FastAPI:
         # own earlier statement, so the statement goes - in the same
         # transaction as the history row and the clock reset.
         previous_override = db.get_user_settings(uid).get("ftp")
-        db.set_rider_ftp(
+        if db.set_rider_ftp(
             uid, result["ftp"], date_iso=date_iso,
             history_source=ramp_test_mod.SOURCE, override=False,
-            reset_source=ramp_test_mod.SOURCE, path=config.db_path(),
-        )
+            reset_source=ramp_test_mod.SOURCE,
+            expected_latest_check_id=expected, path=config.db_path(),
+        ) is None:
+            # Something landed after ``expected`` was read. Never retried
+            # here: the rider answers against the FTP as it is now.
+            latest = db.latest_ftp_check_id(uid, path=config.db_path())
+            return _ramp_accept_conflict(
+                _ramp_accept_state(uid, act, latest or 0)
+            )
         importer.profile_store.refresh(uid)
         effective = importer.training_ftp(uid)
         return JSONResponse({

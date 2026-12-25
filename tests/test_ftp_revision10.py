@@ -372,7 +372,9 @@ def test_accepting_an_older_ramp_test_makes_it_the_current_ftp(client, route):
     assert importer.training_ftp(uid) == 245
     reply = client.post("/api/ftp/ramp-test/accept",
                         json={"activity_id": ride_id,
-                              "confirm_older": True}).json()
+                              "confirm_older": True,
+                              "ftp_version": refused.json()["ftp_version"],
+                              }).json()
     assert reply["effective_ftp"] == reply["ftp"] != 245
     assert importer.training_ftp(uid) == reply["ftp"]
     assert reply["date"] == _day() and reply["ride_date"] == _day(-2)
