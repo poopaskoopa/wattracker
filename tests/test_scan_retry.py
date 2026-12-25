@@ -1,0 +1,300 @@
+"""A scan records only the files it settled, so an interrupted one can resume."""
+import asyncio
+import errno
+import os
+import sqlite3
+import struct
+from contextlib import contextmanager
+from pathlib import Path
+
+import fitdecode
+import pytest
+from fastapi.testclient import TestClient
+
+from wattracker import auth, db
+from wattracker.backend.local import LocalBackend
+from wattracker.ingest import importer
+from wattracker.rpc import (
+    ConnectorTimeout, ConnectorUnavailable, ProtocolError, RpcError, RpcPeer,
+)
+from wattracker.server import create_app
+
+from conftest import redirect_home
+from test_fast_rescan import _fake_parsed
+from test_rescan import _register, _wait_done
+
+
+class FlakyBackend(LocalBackend):
+    """Raises a chosen error when a chosen file is read."""
+
+    def __init__(self):
+        self.fail = {}
+        self.reads = []
+
+    @contextmanager
+    def readable_activity(self, path):
+        name = os.path.basename(path)
+        self.reads.append(name)
+        if name in self.fail:
+            raise self.fail[name]
+        yield path
+
+
+@pytest.fixture()
+def uid():
+    db.init_db()
+    return db.create_user("rider", auth.hash_password("password123"))
+
+
+@pytest.fixture()
+def backend(monkeypatch):
+    backend = FlakyBackend()
+    monkeypatch.setattr(importer, "get_backend", lambda user_id: backend)
+    # ride3.fit started on 3 June, and so on.
+    monkeypatch.setattr(importer, "parse_fit", lambda path: _fake_parsed(
+        start_time=f"2026-06-0{Path(path).stem[-1]}T10:00:00"))
+    return backend
+
+
+@pytest.fixture()
+def rides(tmp_path, monkeypatch):
+    home = Path(os.path.realpath(tmp_path))
+    redirect_home(monkeypatch, str(home))
+    folder = home / "Activities"
+    folder.mkdir()
+    for i in range(1, 6):
+        (folder / f"ride{i}.fit").write_bytes(b"dummy")
+    return folder
+
+
+def _imported(uid):
+    return sorted(a["filename"] for a in db.list_activities(uid))
+
+
+def _cached(uid):
+    return sorted(os.path.basename(p) for p in db.seen_files(uid))
+
+
+ALL = [f"ride{i}.fit" for i in range(1, 6)]
+
+
+def test_connector_drop_stops_the_scan_and_the_next_one_resumes(
+    uid, backend, rides, monkeypatch
+):
+    evaluated = []
+    real = importer.evaluate_ftp
+    monkeypatch.setattr(importer, "evaluate_ftp",
+                        lambda u, *a, **k: evaluated.append(u) or real(u, *a, **k))
+    gone = ConnectorUnavailable("connector disconnected")
+    backend.fail = {name: gone for name in ALL[1:]}
+
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert first["incomplete"] is True
+    assert (first["found"], first["imported"], first["skipped"]) == (1, 1, 0)
+    assert backend.reads == ALL[:2], "kept asking a connector that had gone"
+    assert _cached(uid) == ALL[:1]
+    assert evaluated == [uid], "the imported ride missed its post-scan work"
+
+    backend.fail = {}
+    second = importer.scan_activities(uid, directory=str(rides))
+    assert second["incomplete"] is False
+    assert second["imported"] == 4
+    assert _imported(uid) == ALL
+
+
+@pytest.mark.parametrize("error", [
+    RpcError("file is over the limit"),
+    ProtocolError("frame is not valid JSON"),
+    OSError(errno.EIO, "read failed"),
+    sqlite3.OperationalError("database is locked"),
+    ConnectorTimeout("did not answer"),
+    RuntimeError("something unforeseen"),
+], ids=lambda e: type(e).__name__)
+def test_an_unread_file_is_retried_and_does_not_block_the_rest(
+    uid, backend, rides, error
+):
+    backend.fail = {"ride2.fit": error}
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert first["imported"] == 4
+    assert (first["unread"], first["skipped"]) == (1, 0)
+    assert first["incomplete"] is False
+    assert "ride2.fit" not in _cached(uid)
+
+    backend.fail, backend.reads = {}, []
+    second = importer.scan_activities(uid, directory=str(rides))
+    assert second["imported"] == 1
+    assert backend.reads == ["ride2.fit"]
+    assert _imported(uid) == ALL
+
+
+def test_two_timeouts_in_a_row_stop_the_scan(uid, backend, rides):
+    backend.fail = {name: ConnectorTimeout("did not answer")
+                    for name in ALL[1:]}
+    result = importer.scan_activities(uid, directory=str(rides))
+    assert result["incomplete"] is True
+    assert backend.reads == ALL[:3]
+    assert _cached(uid) == ALL[:1]
+
+
+def test_separated_timeouts_do_not_stop_the_scan(uid, backend, rides):
+    backend.fail = {name: ConnectorTimeout("did not answer")
+                    for name in (ALL[0], ALL[2], ALL[4])}
+    result = importer.scan_activities(uid, directory=str(rides))
+    assert (result["imported"], result["unread"]) == (2, 3)
+    assert result["incomplete"] is False
+
+
+def test_database_error_while_storing_a_ride_is_retried(
+    uid, backend, rides, monkeypatch
+):
+    real = db.insert_activity
+    failures = [sqlite3.OperationalError("database is locked")]
+
+    def flaky(user_id, record, *args, **kwargs):
+        if record["filename"] == "ride3.fit" and failures:
+            raise failures.pop()
+        return real(user_id, record, *args, **kwargs)
+
+    monkeypatch.setattr(db, "insert_activity", flaky)
+    assert importer.scan_activities(uid, directory=str(rides))["imported"] == 4
+    assert importer.scan_activities(uid, directory=str(rides))["imported"] == 1
+    assert _imported(uid) == ALL
+
+
+def test_failing_to_record_a_file_does_not_abort_the_scan(
+    uid, backend, rides, monkeypatch
+):
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "record_scanned_file", locked)
+        assert importer.scan_activities(uid, directory=str(rides))["imported"] == 5
+    second = importer.scan_activities(uid, directory=str(rides))
+    assert (second["imported"], second["skipped"]) == (0, 5)
+    assert _cached(uid) == ALL
+
+
+@pytest.mark.parametrize("error", [
+    fitdecode.FitHeaderError("not a FIT file"),
+    ValueError("too many records"),
+    TypeError("'<' not supported"),
+    KeyError("field"),
+    OverflowError("date value out of range"),
+    struct.error("unpack requires a buffer"),
+], ids=lambda e: type(e).__name__)
+def test_a_corrupt_file_is_cached(uid, backend, rides, monkeypatch, error):
+    good = importer.parse_fit
+
+    def parse(path):
+        if path.endswith("ride2.fit"):
+            raise error
+        return good(path)
+
+    monkeypatch.setattr(importer, "parse_fit", parse)
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert (first["imported"], first["skipped"], first["unread"]) == (4, 1, 0)
+    backend.reads = []
+    importer.scan_activities(uid, directory=str(rides))
+    assert backend.reads == []
+
+
+def test_real_garbage_bytes_are_cached(uid, tmp_path):
+    (tmp_path / "bad.fit").write_bytes(b"this is not a FIT file at all")
+    assert importer.scan_activities(uid, directory=str(tmp_path))["skipped"] == 1
+    assert _cached(uid) == ["bad.fit"]
+
+
+def test_a_decoded_value_of_the_wrong_type_is_cached(
+    uid, backend, rides, monkeypatch
+):
+    """A corrupt field size makes fitdecode return a tuple for a number."""
+    def parse(path):
+        parsed = _fake_parsed(start_time=f"2026-06-0{Path(path).stem[-1]}T10:00:00")
+        if path.endswith("ride2.fit"):
+            parsed["streams"]["power"][3] = (1, 2)
+        return parsed
+
+    monkeypatch.setattr(importer, "parse_fit", parse)
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert (first["imported"], first["skipped"], first["unread"]) == (4, 1, 0)
+    assert _cached(uid) == ALL
+
+
+def test_a_read_error_inside_the_parser_is_retried(
+    uid, backend, rides, monkeypatch
+):
+    """Locally the parser opens the file, so OSError comes from in there."""
+    good = importer.parse_fit
+
+    def parse(path):
+        if path.endswith("ride2.fit"):
+            raise PermissionError(errno.EACCES, "denied")
+        return good(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(importer, "parse_fit", parse)
+        first = importer.scan_activities(uid, directory=str(rides))
+    assert (first["imported"], first["unread"]) == (4, 1)
+    assert importer.scan_activities(uid, directory=str(rides))["imported"] == 1
+
+
+def test_a_ride_before_the_cutoff_is_cached(uid, backend, rides):
+    db.save_user_settings(uid, {"history_start_date": "2026-06-03"})
+    first = importer.scan_activities(uid, directory=str(rides))
+    assert (first["imported"], first["skipped"]) == (3, 2)
+    backend.reads = []
+    importer.scan_activities(uid, directory=str(rides))
+    assert backend.reads == []
+
+
+def test_the_sweep_counts_an_interrupted_scan_and_its_imports(
+    uid, backend, rides, monkeypatch
+):
+    monkeypatch.setattr(importer, "_user_activities_dir",
+                        lambda *a, **k: str(rides))
+    backend.fail = {"ride3.fit": ConnectorUnavailable("connector disconnected")}
+    totals = importer.run_auto_scan()
+    assert (totals["imported"], totals["unreachable"]) == (2, 1)
+
+
+# ------------------------------------------------- what the rider is told
+@pytest.fixture()
+def client():
+    with TestClient(create_app()) as c:
+        yield c
+
+
+def test_status_says_the_scan_was_incomplete(client, backend, rides):
+    _register(client)
+    backend.fail = {"ride3.fit": ConnectorUnavailable("connector disconnected")}
+    client.post("/activities/rescan", data={"activities_dir": str(rides)})
+    status = _wait_done(client)
+    assert status["incomplete"] is True
+    assert "after 2 of 5 files (2 imported)" in status["error"]
+    assert (status["imported"], status["skipped"]) == (2, 0)
+    assert status["ftp_estimate"] is not None
+
+    backend.fail = {}
+    client.post("/activities/rescan", data={"activities_dir": str(rides)})
+    status = _wait_done(client)
+    assert (status["incomplete"], status["error"]) == (False, None)
+    assert status["imported"] == 3
+
+
+def test_status_counts_unread_files_apart_from_skipped(client, backend, rides):
+    _register(client)
+    backend.fail = {"ride3.fit": RpcError("too big")}
+    client.post("/activities/rescan", data={"activities_dir": str(rides)})
+    status = _wait_done(client)
+    assert (status["imported"], status["skipped"], status["unread"]) == (4, 0, 1)
+    assert status["error"] is None
+
+
+def test_an_unanswered_rpc_call_is_a_connector_timeout():
+    class SilentSocket:
+        async def send_text(self, text):
+            pass
+
+    with pytest.raises(ConnectorTimeout):
+        asyncio.run(RpcPeer(SilentSocket(), timeout=0.01).call("activities.read"))

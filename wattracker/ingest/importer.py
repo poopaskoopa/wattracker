@@ -8,12 +8,15 @@ import logging
 import os
 import re
 import sqlite3
+import struct
 import tempfile
 import time
 import xml.etree.ElementTree as _ET
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Literal, Optional
 
+import fitdecode
 import numpy as np
 
 from .. import db
@@ -36,7 +39,7 @@ from ..metrics.power import (
 from ..metrics import profile_store
 from ..prescribe.plan import HARD_STEADY_POWER
 from ..ramp_test import SOURCE as RAMP_TEST_SOURCE, is_declared_ftp_test
-from ..rpc import ConnectorUnavailable
+from ..rpc import ConnectorTimeout, ConnectorUnavailable
 from ..timeutil import parse_naive, to_user_timezone, utc_now, utc_today
 from .fit_parser import parse_fit
 
@@ -510,6 +513,27 @@ def _build_record(parsed: Dict, filename: str, ftp: float) -> Dict:
     }
 
 
+class FitDataError(ValueError):
+    """The file was read, but its contents are not a usable ride."""
+
+
+# What corrupt bytes raise, in fitdecode or later when a decoded value has the
+# wrong type. OSError is absent on purpose: that is a failure to read the file,
+# which says nothing about its contents.
+_FIT_DATA_ERRORS = (
+    fitdecode.FitError, ValueError, TypeError, LookupError, ArithmeticError,
+    struct.error,
+)
+
+
+@contextmanager
+def _fit_data_errors():
+    try:
+        yield
+    except _FIT_DATA_ERRORS as exc:
+        raise FitDataError(str(exc)) from exc
+
+
 def ingest_file(
     user_id: int,
     path: str,
@@ -526,7 +550,8 @@ def ingest_file(
     ``db.IN_APP_FILENAME_SQL``), and cross-source duplicate linking reads it.
     """
     db.init_db()
-    parsed = parse_fit(path)
+    with _fit_data_errors():
+        parsed = parse_fit(path)
     if not db.activity_is_visible(user_id, parsed.get("start_time")):
         return None
     h = dedup_hash(parsed["start_time"], parsed["duration_s"])
@@ -544,7 +569,8 @@ def ingest_file(
         ftp = current_ftp(
             user_id, extra_power=[parsed["streams"].get("power") or []]
         )
-    record = _build_record(parsed, filename or os.path.basename(path), ftp)
+    with _fit_data_errors():
+        record = _build_record(parsed, filename or os.path.basename(path), ftp)
     new_id = db.insert_activity(user_id, record)
     if new_id is not None:
         # The rider may have recorded this same ride in-app at the same time.
@@ -772,9 +798,15 @@ def scan_activities(
     """Scan a user's Activities directory for .fit files and import new ones.
 
     Fast incremental rescan: files already recorded in ``scanned_files`` with an
-    unchanged mtime+size are skipped WITHOUT parsing. Every file that is
-    parsed - whether newly imported or a duplicate - is recorded so it is never
-    parsed again (changed mtime/size re-processes and refreshes the row).
+    unchanged mtime+size are skipped WITHOUT parsing. Every file that was read
+    and settled - imported, a duplicate, before the cutoff, or corrupt - is
+    recorded so it is never parsed again (changed mtime/size re-processes and
+    refreshes the row).
+
+    A file that could not be read or stored is not recorded, so the next scan
+    retries it; it is counted in ``unread``, not ``skipped``. If the connector
+    goes away the scan stops there, finishes its work on what it did import,
+    and returns ``incomplete: True``.
 
     ``progress`` (optional) is called with incremental field updates so a caller
     can surface live status: once with ``{"total": N}`` after listing, then
@@ -802,6 +834,7 @@ def scan_activities(
     if not listing.exists:
         _report(total=0, processed=0, imported=0, skipped=0, not_offered=0)
         return {"found": 0, "imported": 0, "skipped": 0, "not_offered": 0,
+                "unread": 0, "incomplete": False,
                 "completed": 0, "directory": directory, "exists": False}
 
     ftp = current_ftp(user_id)
@@ -816,6 +849,19 @@ def scan_activities(
     skipped = listing.skipped
     _report(total=len(listing.files) + listing.skipped, processed=found,
             imported=0, skipped=skipped, not_offered=listing.skipped)
+
+    unread = 0
+    incomplete = False
+    last_timed_out = False
+
+    def _remember(entry) -> None:
+        # Best effort: an unrecorded file is only read again next time, which
+        # must not cost this scan the rides it has already imported.
+        try:
+            db.record_scanned_file(user_id, entry.path, entry.mtime, entry.size)
+        except Exception:
+            log.warning("could not record scanned file %s", entry.path,
+                        exc_info=True)
 
     seen = db.seen_files(user_id)
     for entry in listing.files:
@@ -834,28 +880,45 @@ def scan_activities(
                     user_id, local_path, ftp=ftp, filename=entry.name,
                     ensure_curve=False,
                 )
-        except Exception:
-            # A listed file that was parsed but rejected (for example because
-            # its activity date is before the rider's cutoff) is safe to cache
-            # by its stable listing metadata. Files omitted by the backend,
-            # including Zwift's in-progress buffer, never enter this loop and
-            # therefore retain their retry-on-next-scan behavior.
-            if entry.mtime is not None and entry.size is not None:
-                try:
-                    db.record_scanned_file(
-                        user_id, entry.path, entry.mtime, entry.size
-                    )
-                except Exception:
-                    log.debug("could not record skipped file %s", entry.path,
-                              exc_info=True)
+        except ConnectorUnavailable as exc:
+            # One slow file must not hide every file after it, so a single
+            # timeout only costs that file. Two in a row is a dead connector.
+            if isinstance(exc, ConnectorTimeout) and not last_timed_out:
+                last_timed_out = True
+                unread += 1
+                log.warning("timed out reading %s; will retry next scan",
+                            entry.path)
+                _report(processed=found, unread=unread)
+                continue
+            found -= 1
+            incomplete = True
+            log.warning("scan for user %s stopped after %d of %d files: %s",
+                        user_id, found, listing.skipped + len(listing.files),
+                        exc)
+            break
+        except FitDataError:
+            log.info("not a usable .fit file: %s", entry.path, exc_info=True)
+            last_timed_out = False
+            _remember(entry)
             skipped += 1
             _report(processed=found, imported=imported, skipped=skipped)
+            continue
+        except Exception:
+            # Could not read or store it (RpcError, OSError, sqlite3.Error), or
+            # something unforeseen. None of those settles the file, so leave it
+            # unrecorded: a repeated read is cheaper than a lost ride.
+            log.warning("could not import %s; will retry next scan",
+                        entry.path, exc_info=True)
+            last_timed_out = False
+            unread += 1
+            _report(processed=found, unread=unread)
             continue
 
         # Record whether it was a new import or a duplicate, so subsequent
         # rescans skip it without parsing. Keyed by the path as the owning
         # machine sees it.
-        db.record_scanned_file(user_id, entry.path, entry.mtime, entry.size)
+        last_timed_out = False
+        _remember(entry)
         if new_id is None:
             skipped += 1
         else:
@@ -895,6 +958,8 @@ def scan_activities(
         # The subset of `skipped` the owning machine declined to offer, so the
         # UI can stop calling a symlinked .fit a duplicate.
         "not_offered": listing.skipped,
+        "unread": unread,
+        "incomplete": incomplete,
         "completed": completed,
         "directory": directory,
         # Reported by whoever owns the folder. The server cannot answer this
@@ -2360,6 +2425,8 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
             result = scan_activities(uid)
             totals["imported"] += int(result.get("imported", 0))
             totals["completed"] += int(result.get("completed", 0))
+            if result.get("incomplete"):
+                totals["unreachable"] += 1
             # Re-evaluate FTP for every user even when nothing new imported:
             # existing DBs may hold a stale collapsed 'estimated' row from the
             # old hard-window anchoring, and evaluate_ftp self-heals the latest

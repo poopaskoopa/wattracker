@@ -294,6 +294,8 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
             "imported": 0,
             "skipped": 0,
             "not_offered": 0,
+            "unread": 0,
+            "incomplete": False,
             "error": None,
             "finished_at": None,
             "ftp_estimate": None,
@@ -318,6 +320,7 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                     imported=result.get("imported", 0),
                     skipped=result.get("skipped", 0),
                     not_offered=result.get("not_offered", 0),
+                    incomplete=bool(result.get("incomplete")),
                     directory=d,
                     exists=bool(result.get("exists")),
                     ftp_estimate=(
@@ -325,6 +328,12 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                         if result.get("imported", 0) else None
                     ),
                 )
+                if result.get("incomplete"):
+                    st = _scan_status[user_id]
+                    st["error"] = _SCAN_INCOMPLETE.format(
+                        found=st["found"], total=st["total"],
+                        imported=st["imported"],
+                    )
         except Exception as exc:  # surface, don't crash the daemon thread
             with _scan_lock:
                 _scan_status[user_id]["error"] = str(exc)
@@ -989,6 +998,11 @@ MAX_ONBOARDING_UPLOAD_FILES = 200
 # template and the wizard keep a stable pair of names to import.
 ONBOARDING_WEIGHT_MIN_KG = WEIGHT_INPUT_MIN_KG
 ONBOARDING_WEIGHT_MAX_KG = WEIGHT_INPUT_MAX_KG
+_SCAN_INCOMPLETE = (
+    "the connector stopped responding after {found} of {total} files "
+    "({imported} imported). Check that the wattracker connector is running on "
+    "the machine where Zwift is installed, then scan again to import the rest."
+)
 # Said when the connector goes away mid-wizard. Matches the wording
 # RemoteBackend.validate_dir uses for the same condition, so a rider who
 # retries does not get two different accounts of one problem.

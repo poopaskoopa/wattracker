@@ -2993,3 +2993,44 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
                          ".getAttribute('aria-pressed') === 'false'")
     assert not page.locator(".ride-chart-metrics").is_visible()
     _assert_clean(console_errors, "/ride readouts")
+
+
+def _stub_scan_status(page, **fields):
+    status = {"running": False, "directory": "/rides", "exists": True,
+              "total": 5, "found": 5, "imported": 2, "skipped": 0,
+              "not_offered": 0, "unread": 0, "incomplete": False,
+              "error": None, "ftp_estimate": None, **fields}
+    page.route("**/api/scan/status", lambda route: route.fulfill(json=status))
+
+
+SCAN_MESSAGES = [
+    ({"incomplete": True, "error": "the connector stopped responding"},
+     "Scan incomplete: the connector stopped responding"),
+    ({"error": "boom"}, "Scan failed: boom"),
+    ({"unread": 1}, "1 could not be imported and will be retried"),
+]
+
+
+@pytest.mark.parametrize("fields, expected", SCAN_MESSAGES)
+def test_activities_page_keeps_an_unfinished_scan_visible(
+    page, live_server, console_errors, fields, expected
+):
+    """Shown on load, because finish() reloads the page right after a scan."""
+    _stub_scan_status(page, **fields)
+    page.goto(f"{live_server.base}/activities")
+    playwright_api.expect(page.locator("#scanStatus")).to_contain_text(expected)
+    _assert_clean(console_errors, "/activities")
+
+
+@pytest.mark.parametrize("fields, expected", SCAN_MESSAGES)
+def test_setup_wizard_reports_an_unfinished_scan(
+    page, live_server, console_errors, fields, expected
+):
+    _stub_scan_status(page, **fields)
+    page.route("**/setup/check-directory", lambda route: route.fulfill(
+        status=202, json={"fit_count": 5}))
+    page.goto(live_server.base)
+    page.locator("#setup-check-directory").dispatch_event("click")
+    playwright_api.expect(
+        page.locator("#setup-scan-status")).to_contain_text(expected)
+    _assert_clean(console_errors, "setup wizard")

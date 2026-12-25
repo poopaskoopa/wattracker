@@ -71,6 +71,10 @@ class ConnectorUnavailable(RuntimeError):
     """
 
 
+class ConnectorTimeout(ConnectorUnavailable):
+    """The connector did not answer one call in time; it may still be attached."""
+
+
 class ProtocolError(RpcError):
     """A frame did not conform to the protocol."""
 
@@ -152,7 +156,7 @@ class RpcPeer:
                 future, timeout if timeout is not None else self._timeout
             )
         except asyncio.TimeoutError as exc:
-            raise ConnectorUnavailable(
+            raise ConnectorTimeout(
                 f"connector did not answer {method} within the timeout"
             ) from exc
         finally:

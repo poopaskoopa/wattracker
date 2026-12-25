@@ -126,7 +126,9 @@
 
     function doneMsg(s) {
         var dir = s.directory || "";
-        if (s.error) return "Scan failed: " + s.error;
+        if (s.error) {
+            return (s.incomplete ? "Scan incomplete: " : "Scan failed: ") + s.error;
+        }
         if (s.exists === false) {
             return "Scanned " + dir + " — directory not found. " +
                    "Check the path below or set it in Settings.";
@@ -146,7 +148,9 @@
                (s.imported || 0) + " imported, " + duplicates +
                " duplicate(s) skipped" +
                (notOffered ? ", " + notOffered + " not read (see the log on " +
-                             "the machine holding the folder)" : "") + ".";
+                             "the machine holding the folder)" : "") +
+               (s.unread ? ", " + s.unread + " could not be imported and will " +
+                           "be retried on the next scan" : "") + ".";
     }
 
     // Set true only once this page has observed a scan actually running, so a
@@ -211,6 +215,8 @@
     fetch("/api/scan/status").then(function (r) { return r.json(); })
         .then(function (s) {
             if (s && s.running) { startPolling(); }
+            // finish() reloads the page, which would wipe these messages.
+            else if (s && (s.error || s.unread)) { show(doneMsg(s), "alert"); }
         }).catch(function () {});
 })();
 </script>
