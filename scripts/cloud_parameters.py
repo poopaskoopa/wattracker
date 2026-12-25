@@ -33,9 +33,10 @@ _TOKEN_RE = re.compile(
     rf"(?P<string>{_STRING})|(?P<word>[A-Za-z_][A-Za-z0-9_]*)|(?P<number>-?[0-9]+)|(?P<mark>[=(),.])"
 )
 _PLAIN_STRING_RE = re.compile(r"'[^'\\$]*'")
+# The last label starts with a letter, so that no spelling of an IP address fits.
 _HOST_RE = re.compile(
-    r"\A(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"
+    r"\A(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
 )
 
 
@@ -150,8 +151,10 @@ def _setting_value(name: str, tokens: "list[_Token]", number: int) -> str:
 
 
 def _domain(name: str, value: "str | None") -> "str | None":
-    host = (value or "").lower()
-    if host and not _HOST_RE.fullmatch(host):
+    value = value or ""
+    host = value.lower()
+    # Before lower(), which turns some other characters into plain letters.
+    if value and not (value.isascii() and _HOST_RE.fullmatch(host)):
         raise ParameterError(
             f"{name} must be a bare hostname such as cloud.example.com, "
             "without a scheme, port, path or spaces"
@@ -225,17 +228,22 @@ def parse(contents: bytes) -> CloudParameters:
     return result
 
 
-def load(path: "str | Path") -> CloudParameters:
-    """Read and parse a parameter file."""
+def read(path: "str | Path") -> bytes:
+    """The bytes of a parameter file, which must be a regular file."""
 
     path = Path(path)
     try:
         if not path.is_file():
             raise ParameterError("it does not exist or is not a regular file")
-        contents = path.read_bytes()
+        return path.read_bytes()
     except OSError as exc:
         raise ParameterError(exc.strerror or "I/O error") from None
-    return parse(contents)
+
+
+def load(path: "str | Path") -> CloudParameters:
+    """Read and parse a parameter file."""
+
+    return parse(read(path))
 
 
 def replace_images(contents: bytes, image_ref: str) -> bytes:

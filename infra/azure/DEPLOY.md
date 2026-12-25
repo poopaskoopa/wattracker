@@ -113,6 +113,12 @@ new image again. If `create` itself failed or was interrupted, Azure may hold
 part of the deployment, and the script prints how to check. "A failed
 post-update step" below means a failure up to and including `create`.
 
+Do not edit the parameter file while the script runs. If you do, the script keeps
+your edit: it never puts old pins over it, and it names the two images to choose
+from. Before `create` it stops and deploys nothing. If the edit came during `create`,
+it says that the deployment succeeded but does not ask any address for the version,
+because Azure may have read either version of the file. Run the command it prints.
+
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
 digest only from a successful `cloud-publish.yml` run for current `main`,

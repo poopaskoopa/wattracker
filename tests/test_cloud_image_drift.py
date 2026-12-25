@@ -210,3 +210,24 @@ def test_replacing_the_images_leaves_every_other_byte():
     assert updated == text.replace(f"'{PIN}'", f"'{new}'")
     with pytest.raises(parameters.ParameterError, match="readImage and syncImage"):
         parameters.replace_images(b"param readImage = 'x'\n", new)
+
+
+@pytest.mark.parametrize("name", ["readCustomDomain", "syncCustomDomain"])
+@pytest.mark.parametrize("host", [
+    "\u212aloud.example.com",  # KELVIN SIGN, which lower() turns into a plain k
+    "cloud.example.\u212ay", "\u0441loud.example.com", "cloud\uff0eexample.com",
+    "10.0.0.1", "0x7f.1", "127.1", "1.0x7f", "cloud.example.1", "cloud.example.1com",
+])
+def test_names_that_are_not_plain_dns_names_are_refused(name, host):
+    with pytest.raises(parameters.ParameterError, match=f"{name} must be a bare hostname") as error:
+        parameters.parse(f"{PINS}param {name} = '{host}'\n".encode())
+    assert host not in str(error.value)
+
+
+@pytest.mark.parametrize("host", [
+    "cloud.example.com", "CLOUD.Example.COM", "1.2.3.example.com", "0x7f.example.io",
+    "xn--e1afmkfd.xn--p1ai", "cloud.example.x1",
+])
+def test_ordinary_and_punycode_names_are_accepted(host):
+    active = parameters.parse(f"{PINS}param readCustomDomain = '{host}'\n".encode())
+    assert active.read_domain == host.lower()

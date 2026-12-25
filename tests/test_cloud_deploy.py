@@ -101,7 +101,7 @@ def test_image_drift_updates_both_pins_and_deploys(monkeypatch, deploy_cloud, tm
     path = _param_file(tmp_path)
     _patch_image_deploy(monkeypatch, module)
     deployments = []
-    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args))
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args[:3]))
 
     assert module.deploy(path, "rg", "deployment") == 0
     updated = path.read_text()
@@ -240,7 +240,11 @@ def test_unconfirmed_deployment_exits_nonzero_and_says_it_succeeded(
     if locked:
         command += " --endpoint https://cloud.example.com"
     assert command + "\n" in err
-    assert ("It asks the address in WATTRACKER_CLOUD_READ_ENDPOINT" in err) == (not locked)
+    # The admin command falls back from the first name to the second.
+    assert (
+        "\nIt asks the address in WATTRACKER_CLOUD_READ_ENDPOINT, or in "
+        "WATTRACKER_CLOUD_ENDPOINT if that is not set.\n" in err
+    ) == (not locked)
     assert "Azure may have applied part" not in err
 
 
@@ -431,7 +435,8 @@ def test_real_azure_path_still_validates_then_creates(monkeypatch, deploy_cloud,
         lambda command, **_kwargs: commands.append(list(command)) or "",
     )
 
-    module._run_azure_deployment(_param_file(tmp_path), "resource-group", "deployment")
+    path = _param_file(tmp_path)
+    module._run_azure_deployment(path, "resource-group", "deployment", path.read_bytes())
 
     assert [command[:4] for command in commands] == [
         ["az", "deployment", "group", "validate"],
@@ -455,7 +460,7 @@ def test_always_deploy_with_a_current_image_deploys_the_existing_pins(
     monkeypatch.setattr(module, "_resolve_published_image", lambda *_: pytest.fail("re-pinned"))
     monkeypatch.setattr(module, "_running_commit", lambda _endpoint: SHA)
     deployments = []
-    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args))
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args[:3]))
 
     assert module.deploy(path, "rg", "deployment", always_deploy=True) == 0
     assert deployments == [(path, "rg", "deployment")]
@@ -475,7 +480,7 @@ def test_always_deploy_with_docs_only_drift_deploys_without_repinning(
     monkeypatch.setattr(module, "_resolve_published_image", lambda *_: pytest.fail("re-pinned"))
     monkeypatch.setattr(module, "_running_commit", lambda _endpoint: PUBLISHED_SHA)
     deployments = []
-    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args))
+    monkeypatch.setattr(module, "_run_azure_deployment", lambda *args: deployments.append(args[:3]))
 
     assert module.deploy(path, "rg", "deployment", always_deploy=True) == 0
     assert deployments == [(path, "rg", "deployment")]
@@ -555,6 +560,7 @@ class _World:
         self.sleeps = []
         self.pins_at_create = None
         self.create_error = None
+        self.during = {}  # "validate" or "create": what the owner does meanwhile
         monkeypatch.setattr(module, "REPOSITORY_ROOT", self.root)
         monkeypatch.setattr(module, "GH_PATH", gh)
         monkeypatch.setattr(module.subprocess, "run", self.run)
@@ -609,6 +615,7 @@ class _World:
         return 0, json.dumps({"ahead_by": behind, "behind_by": 0})
 
     def _az(self, args, _kwargs):
+        self.during.get(args[2], lambda: None)()
         if args[2] == "create":
             self.pins_at_create = self.pins()
             if self.create_error is not None:
@@ -867,3 +874,114 @@ def test_a_repeat_after_an_unconfirmed_build_deploys_and_checks_again(world, cap
     assert world.children.count("az") == 2
     assert world.pins() == [0, 2]
     assert capsys.readouterr().out.splitlines()[-1] == DONE
+
+
+# --- the owner edits the file while the script runs ------------------------
+
+LOCK_ON = CUSTOM_DOMAINS + "param restrictIngressToCloudflare = true\n"
+COMMAND = (
+    "\n  .venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam "
+    "--resource-group rg --always-deploy\n"
+)
+
+
+def _edit(world):
+    """Move the lock to another domain, as a text editor would."""
+    world.path.write_bytes(world.path.read_bytes().replace(b"cloud.example.com", b"moved.example.com"))
+
+
+def _names_the_pins(err):
+    return f"This script had set both to:\n  {NEW_REF}\nBefore that they were:\n  {OLD_REF}\n" in err
+
+
+def test_an_edit_during_validation_stops_before_create_and_is_kept(path_case, capsys):
+    world, expected, pins = path_case
+    world.write(LOCK_ON)
+    world.during["validate"] = lambda: _edit(world)
+    result = world.deploy("--always-deploy")
+    assert world.pins_at_create is None  # create never ran
+    assert world.destinations == []
+    assert result == 1
+    text = world.path.read_text()
+    assert "moved.example.com" in text and "cloud.example.com" not in text
+    assert world.pins() == pins
+    captured = capsys.readouterr()
+    assert "edited while this script was running" in captured.err
+    assert "Nothing was deployed" in captured.err
+    assert _names_the_pins(captured.err) == (pins == [0, 2])
+    assert SUCCEEDED not in captured.err and DONE not in captured.out
+    # Repeating it deploys the edited file and asks the edited address.
+    world.during.clear()
+    world.versions = [expected]
+    assert world.deploy("--always-deploy") == 0
+    assert set(world.destinations) == {"https://moved.example.com"}
+
+
+def test_an_edit_during_a_failed_validation_is_not_overwritten(world, capsys):
+    def edit_and_fail():
+        _edit(world)
+        raise OSError("lost")
+
+    world.write(LOCK_ON)
+    world.during["validate"] = edit_and_fail
+    assert world.deploy() == 1
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == [0, 2]
+    err = capsys.readouterr().err
+    assert _names_the_pins(err) and COMMAND in err
+
+
+def test_an_edit_during_a_failed_create_is_not_overwritten(world, capsys):
+    world.write(LOCK_ON)
+    world.during["create"] = lambda: _edit(world)
+    world.create_error = OSError("lost")
+    assert world.deploy() == 1
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == [0, 2]
+    assert world.destinations == []
+    err = capsys.readouterr().err
+    assert "az deployment group show" in err
+    assert _names_the_pins(err) and COMMAND in err
+
+
+def test_an_edit_during_create_means_no_address_is_asked(path_case, capsys):
+    """Azure may have read either version, so neither domain gets the token."""
+    world, _, pins = path_case
+    world.write(LOCK_ON)
+    world.during["create"] = lambda: _edit(world)
+    result = world.deploy("--always-deploy")
+    assert world.destinations == []
+    assert result == 1
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == pins
+    captured = capsys.readouterr()
+    assert SUCCEEDED in captured.err
+    assert "edited during the deployment" in captured.err
+    assert COMMAND in captured.err
+    assert DONE not in captured.out
+
+
+@pytest.mark.parametrize("always", [[], ["--always-deploy"]])
+def test_an_edit_during_the_github_checks_never_reaches_azure(always, world, monkeypatch):
+    """The image that GitHub confirmed must be the one that is deployed."""
+    world.write(LOCK_ON)
+    other = "ghcr.io/poopaskoopa/wattracker-cloud@sha256:" + "3" * 64
+    real = world._gh
+
+    def gh(args, kwargs):
+        # The last question of the last check: main compared with the pinned build.
+        if args[0] == "api" and "/compare/" in args[1] and world.pins() == [0, 2]:
+            world.path.write_text(world.path.read_text().replace(NEW_REF, other))
+        return real(args, kwargs)
+
+    monkeypatch.setattr(world, "_gh", gh)
+    assert world.deploy(*always) == 1
+    assert "az" not in world.children
+    assert world.path.read_text().count(other) == 2
+
+
+def test_a_deleted_file_is_not_brought_back(world):
+    world.during["validate"] = world.path.unlink
+    assert world.deploy() == 1
+    assert world.pins_at_create is None
+    assert not world.path.exists()

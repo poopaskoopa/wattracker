@@ -365,6 +365,11 @@ def test_two_different_images_are_reconciled_from_a_verified_build():
     assert '\\"The two apps run different images\\"' in source
 
 
+def test_the_emergency_tool_is_installed_before_the_emergency():
+    before = RUNBOOK.split("## Before you start", 1)[1].split("\n## ", 1)[0]
+    assert "/opt/homebrew/bin/brew install cosign\n" in before
+
+
 def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():
     step = RUNBOOK.split("5. **Pair every phone again.**", 1)[1].split("\n6. ", 1)[0]
     iphone, android = step.split("On an iPhone or iPad:", 1)[1].split("On Android:", 1)
@@ -593,7 +598,8 @@ LOCKED = (
     "param readCustomDomain = 'cloud.example.com'\nparam syncCustomDomain = 'sync.example.com'\n",
 ])
 def test_deploy_keeps_the_operators_endpoint_when_ingress_is_open(text, tmp_path):
-    assert _load("deploy_cloud")._read_parameters(_params(tmp_path, text)).locked_read_endpoint is None
+    parameters = _load("deploy_cloud").cloud_parameters
+    assert parameters.load(_params(tmp_path, text)).locked_read_endpoint is None
 
 
 def test_deploy_checks_the_version_through_the_custom_domain_when_locked(tmp_path, monkeypatch):
@@ -608,7 +614,8 @@ def test_deploy_checks_the_version_through_the_custom_domain_when_locked(tmp_pat
         seen.append(command[-2:])
         return subprocess.CompletedProcess(command, 0, json.dumps({"commit": "a" * 40}), "")
 
-    endpoint = module._run_azure_deployment(_params(tmp_path, LOCKED), "rg", "name")
+    path = _params(tmp_path, LOCKED)
+    endpoint = module._run_azure_deployment(path, "rg", "name", path.read_bytes())
     monkeypatch.setattr(subprocess, "run", run)
     assert module._running_commit(endpoint) == "a" * 40
     assert seen == [["--endpoint", "https://cloud.example.com"]]
@@ -626,7 +633,7 @@ def test_deploy_stops_before_azure_when_it_cannot_tell_the_endpoint(text, tmp_pa
     module = _load("deploy_cloud")
     monkeypatch.setattr(module, "_run_process", lambda *_a, **_k: pytest.fail("ran az"))
     with pytest.raises(module.DeployError):
-        module._run_azure_deployment(_params(tmp_path, text), "rg", "name")
+        module._read_parameter_file(_params(tmp_path, text))
 
 
 @pytest.mark.parametrize("locked", ["true", "false"])
@@ -648,7 +655,7 @@ def test_deploy_refuses_a_malformed_domain_before_azure(
         f"param restrictIngressToCloudflare = {locked}\n"
     ))
     with pytest.raises(module.DeployError, match=name):
-        module._run_azure_deployment(path, "rg", "name")
+        module._read_parameter_file(path)
 
 
 class _FakeResponse:

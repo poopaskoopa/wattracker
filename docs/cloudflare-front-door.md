@@ -40,6 +40,17 @@ Run one command at a time, from the repository root, in one terminal window.
 - [ ] The domain is active in Cloudflare on the Free plan or higher.
 - [ ] Your `infra/azure/main.local.bicepparam` works today with
       `scripts/deploy_cloud.py` (see [DEPLOY.md](../infra/azure/DEPLOY.md)).
+- [ ] `cosign` is installed. It checks who published an image. You need it only
+      for [The two apps run different images](#the-two-apps-run-different-images),
+      but install it now, not during an emergency:
+
+      ```sh
+      /opt/homebrew/bin/brew install cosign
+      ```
+
+- [ ] You will not edit `main.local.bicepparam` while the deployment script
+      runs. If you do, it stops or says that it cannot confirm the result, and it
+      keeps your edit.
 
 Then set up this terminal window. If you open a new one later, do this again,
 but once Part D is done use `https://cloud.wattracker.com` for
@@ -749,7 +760,8 @@ build again. Choose that build yourself and deploy it to both.
    export IMAGE_REF='TODO_FULL_IMAGE_FROM_THE_SUMMARY'
    ```
 
-3. Check that this repository published it. This must end without an error.
+3. Check that this repository published it. This must end without an error. If
+   `cosign` is missing, install it as in [Before you start](#before-you-start).
 
    ```sh
    cosign verify --certificate-identity-regexp '^https://github\.com/poopaskoopa/wattracker/\.github/workflows/cloud-publish\.yml@refs/heads/main$' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$IMAGE_REF"

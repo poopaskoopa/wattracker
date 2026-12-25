@@ -223,7 +223,9 @@ def _atomic_write(path: Path, contents: bytes, mode: int) -> None:
                 pass
 
 
-def _replace_image_pins(path: Path, image_ref: str) -> tuple[bytes, int]:
+def _replace_image_pins(path: Path, image_ref: str) -> tuple[bytes, bytes, int]:
+    """Set both pins.  Returns the bytes before, the bytes after, and the mode."""
+
     try:
         if path.is_symlink() or not path.is_file():
             raise DeployError("deployment parameter file must be a regular file")
@@ -239,28 +241,74 @@ def _replace_image_pins(path: Path, image_ref: str) -> tuple[bytes, int]:
     except cloud_parameters.ParameterError as exc:
         raise DeployError(f"cannot use the parameter file: {exc}") from None
     _atomic_write(path, updated, mode)
-    return original, mode
+    return original, updated, mode
 
 
-def _read_parameters(parameter_file: Path):
-    """The active settings, or a refusal.  Nothing else interprets the file."""
+def _read_parameter_file(parameter_file: Path) -> bytes:
+    """The bytes of a file that can be used.  Nothing else interprets them."""
 
     try:
-        return cloud_parameters.load(parameter_file)
+        contents = cloud_parameters.read(parameter_file)
+        cloud_parameters.parse(contents)
     except cloud_parameters.ParameterError as exc:
         raise DeployError(f"cannot use the parameter file: {exc}") from None
+    return contents
+
+
+def _is_unchanged(parameter_file: Path, contents: bytes) -> bool:
+    """Whether the file still holds exactly the bytes that were checked."""
+
+    try:
+        return cloud_parameters.read(parameter_file) == contents
+    except cloud_parameters.ParameterError:
+        return False
+
+
+def _require_unchanged(parameter_file: Path, contents: bytes) -> None:
+    if not _is_unchanged(parameter_file, contents):
+        raise DeployError(
+            "the parameter file was edited while this script was running, so it "
+            "stopped. Nothing was deployed, and your edit was kept.\n"
+            "Check the file, then run the same deploy command again."
+        )
+
+
+def _restore_pins(
+    parameter_file: Path,
+    contents: bytes,
+    original: bytes,
+    mode: int,
+    deploy_command: Sequence[str],
+) -> None:
+    """Put the old pins back, unless the owner has edited the file meanwhile."""
+
+    if _is_unchanged(parameter_file, contents):
+        _atomic_write(parameter_file, original, mode)
+        return
+    print(
+        "warning: the parameter file was edited while this script was running, so it "
+        "was left as it is.\n"
+        "Check readImage and syncImage. This script had set both to:\n"
+        f"  {cloud_parameters.parse(contents).read_image}\n"
+        "Before that they were:\n"
+        f"  {cloud_parameters.parse(original).read_image}\n"
+        "Both lines must name the same one of these two images. Then run:\n"
+        f"  {shlex.join(deploy_command)}",
+        file=sys.stderr,
+    )
 
 
 def _run_azure_deployment(
-    parameter_file: Path, resource_group: str, deployment_name: str
+    parameter_file: Path, resource_group: str, deployment_name: str, contents: bytes
 ) -> str | None:
-    """Validate and create.
+    """Validate and create, while the file still holds the checked ``contents``.
 
-    Returns the endpoint for the version check when the file restricts ingress,
+    Returns the endpoint for the version check when they restrict ingress,
     and ``None`` when the operator's own configured endpoint is the right one.
     """
 
-    endpoint = _read_parameters(parameter_file).locked_read_endpoint
+    _require_unchanged(parameter_file, contents)
+    endpoint = cloud_parameters.parse(contents).locked_read_endpoint
     if endpoint is not None:
         print(f"ingress is restricted to Cloudflare; checking the version through {endpoint}")
     common = [
@@ -273,6 +321,7 @@ def _run_azure_deployment(
         ["az", "deployment", "group", "validate", *common],
         label="Azure deployment validation",
     )
+    _require_unchanged(parameter_file, contents)
     try:
         _run_process(
             [
@@ -289,7 +338,7 @@ def _run_azure_deployment(
     except BaseException:
         # Azure's state is unknown here: ARM applies resources one by one, and a
         # deployment outlives an interrupted CLI. The caller puts the old image
-        # pins back on purpose. They make the next run see drift and deploy the
+        # pins back on purpose, unless the owner has edited the file. They make the next run see drift and deploy the
         # new image again; the new pins would make it report "current" and stop.
         state = shlex.join([
             "az", "deployment", "group", "show", "--name", deployment_name,
@@ -342,7 +391,10 @@ def _confirm_running(expected: str, endpoint: str | None, deploy_command: Sequen
     """Wait for the expected build, or say that the deployment itself worked."""
 
     version_command = [".venv/bin/python", "-m", "wattracker.cloud.admin", "version"]
-    address = "It asks the address in WATTRACKER_CLOUD_READ_ENDPOINT.\n"
+    address = (
+        "It asks the address in WATTRACKER_CLOUD_READ_ENDPOINT, or in "
+        "WATTRACKER_CLOUD_ENDPOINT if that is not set.\n"
+    )
     if endpoint is not None:
         version_command += ["--endpoint", endpoint]
         address = ""
@@ -457,12 +509,23 @@ def _report_completed(
     parameter_file: Path,
     resource_group: str,
     deployment_name: str,
+    contents: bytes,
 ) -> int:
     """The only place that reports a completed deployment."""
 
-    _confirm_running(
-        expected, endpoint, _deploy_command(parameter_file, resource_group, deployment_name)
-    )
+    command = _deploy_command(parameter_file, resource_group, deployment_name)
+    if not _is_unchanged(parameter_file, contents):
+        # `az` reads the file itself, so Azure may have received either version.
+        # Then neither the build nor the address to ask is known.
+        raise DeployError(
+            "the Azure deployment SUCCEEDED, but the running version could not be "
+            "confirmed (the parameter file was edited during the deployment).\n"
+            "Azure may have received the file from before or after the edit, so no "
+            "address was asked. Your edit was kept.\n"
+            "Check the file, including readImage and syncImage. Then deploy it again, "
+            f"which is safe:\n  {shlex.join(command)}"
+        )
+    _confirm_running(expected, endpoint, command)
     print(f"running commit: {expected}")
     print("cloud deployment completed")
     return 0
@@ -472,6 +535,7 @@ def _deploy_existing_pins(
     parameter_file: Path,
     resource_group: str,
     deployment_name: str,
+    contents: bytes,
     drift: dict[str, Any],
     *,
     dry_run: bool,
@@ -495,9 +559,11 @@ def _deploy_existing_pins(
         print(create_command)
         return 0
     expected = _expected_commit(drift)
-    endpoint = _run_azure_deployment(parameter_file, resource_group, deployment_name)
+    endpoint = _run_azure_deployment(
+        parameter_file, resource_group, deployment_name, contents
+    )
     return _report_completed(
-        expected, endpoint, parameter_file, resource_group, deployment_name
+        expected, endpoint, parameter_file, resource_group, deployment_name, contents
     )
 
 
@@ -523,7 +589,7 @@ def deploy(
         else _require_clean_main(parameter_file)
     )
     # Before GitHub, Azure or the running app is asked anything.
-    _read_parameters(parameter_file)
+    contents = _read_parameter_file(parameter_file)
     initial = _check_drift(parameter_file)
     main_sha = str(initial["main_sha"]).lower()
     if local_head != main_sha:
@@ -539,7 +605,8 @@ def deploy(
         if always_deploy:
             print("cloud image is current; --always-deploy keeps the existing image pins")
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, initial, dry_run=dry_run
+                parameter_file, resource_group, deployment_name, contents, initial,
+                dry_run=dry_run,
             )
         print("cloud image is current; no deployment needed")
         print("this compares the parameter file only; --always-deploy also checks the running app")
@@ -560,7 +627,8 @@ def deploy(
                 "existing image pins"
             )
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, initial, dry_run=dry_run
+                parameter_file, resource_group, deployment_name, contents, initial,
+                dry_run=dry_run,
             )
         print("drift contains no image changes; docs/tests/infra-only drift needs no deployment")
         return 0
@@ -583,25 +651,29 @@ def deploy(
         print(create_command)
         return 0
     print("updating both image pins, then running Azure validate and create")
-    original: bytes | None = None
-    mode: int | None = None
-    updated = False
+    restore: tuple[bytes, bytes, int] | None = None
     try:
-        original, mode = _replace_image_pins(parameter_file, image_ref)
-        updated = True
+        restore = _replace_image_pins(parameter_file, image_ref)
+        contents = restore[1]
         confirmed = _check_drift(parameter_file, deployment_commit=main_sha)
         if confirmed["main_ahead"] or confirmed["main_behind"]:
             raise DeployError("updated image did not reconcile the cloud image drift")
         expected = _expected_commit(confirmed)
-        endpoint = _run_azure_deployment(parameter_file, resource_group, deployment_name)
+        endpoint = _run_azure_deployment(
+            parameter_file, resource_group, deployment_name, contents
+        )
         # Azure has the new pins now, so nothing below may put the old ones back.
-        updated = False
+        restore = None
         return _report_completed(
-            expected, endpoint, parameter_file, resource_group, deployment_name
+            expected, endpoint, parameter_file, resource_group, deployment_name, contents
         )
     except BaseException:
-        if updated and original is not None and mode is not None:
-            _atomic_write(parameter_file, original, mode)
+        if restore is not None:
+            original, written, mode = restore
+            _restore_pins(
+                parameter_file, written, original, mode,
+                _deploy_command(parameter_file, resource_group, deployment_name),
+            )
         raise
 
 
