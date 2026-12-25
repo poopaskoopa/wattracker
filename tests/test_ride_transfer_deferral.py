@@ -173,6 +173,9 @@ def test_no_scan_reads_a_file_while_the_connector_records(client, rider):
         assert rider.calls == ["activities.list", "activities.read"]
         assert rider.imported() == ["ride1.fit"]
         assert rider.status()["deferred"] is False
+        with riding(client) as ws:
+            stop(ws)
+        assert len(rider.calls) == 2, "the next ride's end ran it again"
 
 
 @pytest.mark.parametrize("ask", ["watcher", "sweep"])
@@ -361,6 +364,39 @@ def test_a_hung_transfer_is_cut_off_for_the_ride(
                     assert rider.reads == 2
     finally:
         finish.set()
+
+
+@pytest.mark.parametrize("ending", ["answer", "close", "just in time"])
+def test_a_call_that_timed_out_reports_when_it_is_really_over(
+    monkeypatch, ending
+):
+    """What keeps a file the scan gave up on counted as on the wire, and what
+    stops counting it: otherwise every later ride would wait for it."""
+    class Silent:
+        async def send_text(self, text):
+            pass
+
+    async def scenario():
+        peer, over = rpc.RpcPeer(Silent()), []
+
+        async def late_by_a_moment(future, timeout):
+            peer.resolve({"id": 1, "result": {}})
+            raise asyncio.TimeoutError
+
+        if ending == "just in time":
+            monkeypatch.setattr(rpc.asyncio, "wait_for", late_by_a_moment)
+        with pytest.raises(rpc.ConnectorTimeout):
+            await peer.call("activities.read", timeout=0.01,
+                            on_late=lambda: over.append(1))
+        if ending != "just in time":
+            assert over == []
+        if ending == "answer":
+            peer.resolve({"id": 1, "result": {}})
+        peer.abandon()
+        peer.resolve({"id": 1, "result": {}})
+        assert over == [1]
+
+    asyncio.run(scenario())
 
 
 def test_a_connector_that_does_not_come_back_does_not_hold_the_ride_forever(
