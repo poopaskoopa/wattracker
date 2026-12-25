@@ -40,12 +40,27 @@ GATE = "Require the tagged commit to be on main"
 IMPORT = "Import Developer ID certificate into a temporary keychain"
 CLEANUP = "Remove the signing keychain"
 UNPACK = "Unpack the unsigned bundle"
+TAG_CHECK = "Verify release tag matches desktop version"
 PACK = "Pack the unsigned bundle for the signing job"
 
 # Anything a workflow expression can name that an environment protects, plus
-# the job token under both spellings. `secrets` alone, not `secrets.`, so that
-# toJSON(secrets) and secrets['X'] count as well.
-_PROTECTED = re.compile(r"\$\{\{[^}]*(\bsecrets\b|\bvars\b|github\.token)")
+# the job token. `secrets` alone, not `secrets.`, so that toJSON(secrets) and
+# secrets['X'] count as well, and in any case because Actions ignores it.
+_PROTECTED = re.compile(
+    r"\$\{\{.*(\bsecrets\b|\bvars\b|\bgithub\s*(\.\s*token\b|\[|\)))",
+    re.IGNORECASE | re.DOTALL,
+)
+# The only actions these workflows use, at the only commits they may use them.
+# checkout must be v6.0.2 or newer: before that it replaces an annotated tag
+# with a lightweight one, and the release tag check then refuses every release.
+ACTIONS = {
+    "actions/checkout": "de0fac2e4500dabe0009e67214ff5f5447ce83dd",  # v6.0.2
+    "actions/setup-python": "a26af69be951a213d495a4c3e4e4022e16d87065",  # v5.6.0
+    "actions/upload-artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02",  # v4.6.2
+    "actions/download-artifact": "d3f86a106a0bac45b974a628896c90dbdf5c8093",  # v4.3.0
+}
+# What the sign job (and the macOS verify job) may contain, in full.
+ALLOWED_JOBS = ROOT / "tests" / "desktop_signing_jobs.yml"
 # Whatever installs or executes project or third-party code.
 _BUILD_TOOLS = re.compile(
     r"\b(pip3?|pipx|pytest|pyinstaller|python3?|uv|npm|npx|brew|choco|winget|smoke_\w+)\b",
@@ -86,8 +101,20 @@ def _names_protected_value(node):
 
 def _code(script):
     return "\n".join(
-        line for line in script.splitlines() if not line.lstrip().startswith("#")
+        line for line in script.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
     )
+
+
+def _without_comments(job):
+    """The job as parsed, with comments and blank lines dropped from scripts."""
+    return {
+        **job,
+        "steps": [
+            {**step, "run": _code(step["run"])} if "run" in step else step
+            for step in job["steps"]
+        ],
+    }
 
 
 # ------------------------------------------------------------ who holds what
@@ -123,6 +150,55 @@ def test_the_job_token_is_read_only_and_not_left_in_the_checkout(name):
 
 
 # ------------------------------------------------------ what the sign job runs
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [("macos-release.yml", "sign"), ("macos-release.yml", "verify"), ("windows-release.yml", "sign")],
+)
+def test_the_job_is_exactly_what_was_reviewed(name, job):
+    """An allowlist of whole steps: a denylist cannot name every way to run code.
+
+    A new step, command, condition, action input or environment entry in the
+    job that holds the key, or in the job that decides what ships, fails here
+    until tests/desktop_signing_jobs.yml is changed to match. Comments do not
+    count.
+    """
+    allowed = yaml.safe_load(ALLOWED_JOBS.read_text(encoding="utf-8"))[name][job]
+    actual = _without_comments(_jobs(name)[job])
+    assert [step["name"] for step in actual["steps"]] == [step["name"] for step in allowed["steps"]]
+    for got, want in zip(actual["steps"], _without_comments(allowed)["steps"]):
+        assert got == want
+    assert {k: v for k, v in actual.items() if k != "steps"} == {
+        k: v for k, v in allowed.items() if k != "steps"
+    }
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_nothing_outside_the_jobs_can_change_them(name):
+    workflow = _workflow(name)
+    # No workflow-level env or defaults. YAML 1.1 reads the `on` key as True.
+    assert set(workflow) == {"name", True, "permissions", "jobs"}
+    assert workflow[True] == {"push": {"tags": ["v*"]}}
+    assert list(workflow["jobs"]) == (
+        ["build", "sign", "verify"] if name == "macos-release.yml" else ["build", "sign"]
+    )
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_no_failure_is_ignored(name):
+    for job, spec in _jobs(name).items():
+        assert "continue-on-error" not in spec, job
+        for step in spec["steps"]:
+            assert "continue-on-error" not in step, (job, step["name"])
+            if step["name"] != CLEANUP:
+                assert "if" not in step, (job, step["name"])
+            # The tag check tolerates a missing tag on purpose and refuses it a
+            # line later; its own test below runs it.
+            if step["name"] not in (CLEANUP, TAG_CHECK):
+                assert not re.search(r"\|\|\s*(true|:|echo|exit 0)|set \+", _code(step.get("run", ""))), (
+                    job, step["name"],
+                )
+
+
 @pytest.mark.parametrize("name", WORKFLOWS)
 def test_the_sign_job_installs_and_builds_nothing(name):
     job = _jobs(name)["sign"]
@@ -171,11 +247,68 @@ def test_both_windows_jobs_stay_disabled():
 
 
 @pytest.mark.parametrize("name", WORKFLOWS)
-def test_actions_are_pinned_to_commits(name):
+def test_actions_are_the_known_ones_at_the_known_commits(name):
     for job, spec in _jobs(name).items():
         for step in spec["steps"]:
             if "uses" in step:
-                assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", step["uses"]), (job, step["uses"])
+                action, _, commit = step["uses"].partition("@")
+                assert ACTIONS.get(action) == commit, (job, step["uses"])
+
+
+def test_the_build_job_tests_and_smokes_what_it_hands_over():
+    job = _jobs("macos-release.yml")["build"]
+    assert set(job) == {"runs-on", "timeout-minutes", "env", "steps"}
+    assert job["env"] == {"WATTRACKER_AUTO_SCAN": "0", "WATTRACKER_OPEN_BROWSER": "0"}
+    handoff = "handoff/wattracker-macos-unsigned.tar.gz"
+    # The tests, unsoftened, before anything is frozen; then the archive; then a
+    # smoke of the copy that came out of it; then that archive and nothing else.
+    expected = [
+        {"name": "Run full test suite", "run": "python -m pytest -q"},
+        {
+            "name": "Smoke-test the unsigned frozen application",
+            "run": "python packaging/smoke_frozen_macos.py roundtrip/wattracker.app",
+        },
+        {
+            "name": "Hand the unsigned bundle to the signing job",
+            "uses": f"actions/upload-artifact@{ACTIONS['actions/upload-artifact']}",
+            "with": {
+                "name": "internal-macos-unsigned-handoff",
+                "path": handoff,
+                "if-no-files-found": "error",
+                "retention-days": 7,
+            },
+        },
+    ]
+    for step in expected:
+        assert _step(job, step["name"]) == step
+    names = [step["name"] for step in job["steps"]]
+    order = [
+        names.index(n) for n in (
+            "Run full test suite", "Build frozen application bundle", PACK,
+            "Smoke-test the unsigned frozen application",
+            "Hand the unsigned bundle to the signing job",
+        )
+    ]
+    assert order == sorted(order)
+    assert order[-1] == len(names) - 1
+
+
+def test_the_windows_build_job_tests_and_smokes_what_it_hands_over():
+    job = _jobs("windows-release.yml")["build"]
+    assert set(job) == {"if", "runs-on", "timeout-minutes", "env", "steps"}
+    assert _step(job, "Run full test suite") == {
+        "name": "Run full test suite", "shell": "pwsh", "run": "python -m pytest -q",
+    }
+    names = [step["name"] for step in job["steps"]]
+    pack = names.index("Pack the unsigned binaries for the signing job")
+    for smoke in (
+        "Smoke-test frozen application",
+        "Assert frozen application can still see Bluetooth",
+        "Smoke-test frozen connector",
+    ):
+        assert names.index(smoke) < pack
+    assert job["steps"][-1]["with"]["path"] == "handoff/wattracker-windows-unsigned.tar.gz"
+    assert pack == len(names) - 2
 
 
 # ---------------------------------------------------------- the ancestry gate
@@ -245,9 +378,48 @@ def test_the_gate_accepts_main_and_refuses_everything_else(tmp_path, name, job):
     refused = run(ahead)
     assert refused.returncode != 0
     assert "not an ancestor of origin/main" in refused.stderr
+    # git prefers a tag over a remote branch of the same short name, and the
+    # checkout fetches every tag, so a decoy must not stand in for main.
+    _git(repo, "tag", "origin/main", ahead)
+    decoyed = run(ahead)
+    assert decoyed.returncode != 0
+    assert "not an ancestor of origin/main" in decoyed.stderr
+    assert run(main).returncode == 0
     # A checkout that did not bring origin/main along must not pass either.
     _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
     assert run(main).returncode != 0
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_the_tag_check_refuses_a_lightweight_or_mismatched_tag(tmp_path, name):
+    repo, fakes = tmp_path / "repo", tmp_path / "bin"
+    repo.mkdir()
+    fakes.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "release")
+    _git(repo, "tag", "-a", "v1.2.3", "-m", "release")
+    _git(repo, "tag", "v1.2.4")
+    _git(repo, "tag", "-a", "v1.2.3-rc1", "-m", "candidate")
+    step = _step(_jobs(name)["build"], TAG_CHECK)
+    assert set(step) == {"name", "shell", "run"}
+
+    def run(tag, version):
+        # Stands in for packaging/_version.py, which has its own tests.
+        (fakes / "python").write_text(f"#!/bin/sh\necho {version}\n")
+        (fakes / "python").chmod(0o755)
+        return _bash(step["run"], repo, {
+            "PATH": f"{fakes}:{os.environ['PATH']}", "HOME": str(tmp_path), "GITHUB_REF_NAME": tag,
+        })
+
+    assert run("v1.2.3", "1.2.3").returncode == 0
+    lightweight = run("v1.2.4", "1.2.4")
+    assert lightweight.returncode != 0
+    assert "must be annotated" in lightweight.stderr
+    assert run("v1.2.3", "1.2.2").returncode != 0
+    assert run("v1.2.3-rc1", "1.2.3-rc1").returncode != 0
+    # Before the build, so nothing is made from a tag that will be refused.
+    names = [s["name"] for s in _jobs(name)["build"]["steps"]]
+    assert names.index(TAG_CHECK) < names.index("Run full test suite")
 
 
 # ---------------------------------------------------------------- the hand-off

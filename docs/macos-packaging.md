@@ -214,7 +214,8 @@ the unsigned bundle, and the signed DMG before it has been smoke-tested. They
 expire after 7 days, so an approval that takes longer needs a fresh run.
 
 `build` and `sign` both refuse a tag whose commit is not an ancestor of
-`origin/main`, in `sign` before any step that names a secret. That check lives
+`refs/remotes/origin/main` (in full: a tag named `origin/main` would shadow the
+short name), in `sign` before any step that names a secret. That check lives
 in the tagged commit's own copy of the workflow, so it stops a mistake rather
 than somebody tagging an altered workflow. The controls for that are repository
 settings, created 2026-12-25:
