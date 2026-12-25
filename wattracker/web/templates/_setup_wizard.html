@@ -277,6 +277,12 @@
             scanStatus.textContent = `Scan ${result.incomplete ? 'incomplete' : 'failed'}: ${result.error}`;
             return;
         }
+        if (result.deferred) {
+            updateEstimate(result.ftp_estimate);
+            scanStatus.textContent = `Scan deferred: ${result.notice}` +
+                (result.imported ? ` ${result.imported} imported so far.` : '');
+            return;
+        }
         if (result.directory) {
             updateEstimate(result.ftp_estimate);
             scanStatus.textContent = `${result.imported || 0} ride${result.imported === 1 ? '' : 's'} imported from the folder.` +

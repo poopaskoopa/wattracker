@@ -57,6 +57,16 @@ DEFAULT_TIMEOUT_S = 60.0
 # it is.
 WS_REPLACED = 4409
 
+# Close code for "drop this connection and dial again now". Sent when a ride is
+# about to start and a file transfer still has the socket: nothing else can
+# take back a half-sent frame. An older connector just sees a dropped link.
+WS_REDIAL = 4410
+
+# Handshake header in which a connector says whether it is recording a ride
+# ("1" or "0"). A header rather than an event, so the answer is there before
+# anything can be asked of the connection. Absent from an older connector.
+RECORDING_HEADER = "X-Wattracker-Recording"
+
 
 class RpcError(RuntimeError):
     """The far end reported that it could not do what was asked."""
@@ -126,6 +136,8 @@ class RpcPeer:
         self._timeout = timeout
         self._ids = itertools.count(1)
         self._pending: Dict[int, asyncio.Future] = {}
+        # Calls that timed out, whose answer may still be on its way.
+        self._late: Dict[int, Callable[[], None]] = {}
         self._send_lock = asyncio.Lock()
         self._closed = False
 
@@ -141,8 +153,14 @@ class RpcPeer:
     async def call(
         self, method: str, params: Optional[dict] = None,
         *, timeout: Optional[float] = None,
+        on_late: Optional[Callable[[], None]] = None,
     ) -> Any:
-        """Ask the far end to do something and wait for its answer."""
+        """Ask the far end to do something and wait for its answer.
+
+        Giving up on a call does not stop the far end sending the answer. If
+        this one times out, ``on_late`` is called once that is over: the answer
+        arrived after all, or the connection closed.
+        """
         if self._closed:
             raise ConnectorUnavailable("connector connection is closed")
         request_id = next(self._ids)
@@ -156,6 +174,11 @@ class RpcPeer:
                 future, timeout if timeout is not None else self._timeout
             )
         except asyncio.TimeoutError as exc:
+            if on_late is not None:
+                if self._closed or request_id not in self._pending:
+                    on_late()  # answered or closed just as the time ran out
+                else:
+                    self._late[request_id] = on_late
             raise ConnectorTimeout(
                 f"connector did not answer {method} within the timeout"
             ) from exc
@@ -181,6 +204,9 @@ class RpcPeer:
         if future is None or future.done():
             # A late answer to a call that already timed out. Dropping it is
             # correct: the caller has long since been told it failed.
+            on_late = self._late.pop(request_id, None)
+            if on_late is not None:
+                on_late()
             return True
         if "error" in message:
             future.set_exception(RpcError(str(message.get("error"))))
@@ -233,3 +259,6 @@ class RpcPeer:
             if not future.done():
                 future.set_exception(ConnectorUnavailable(reason))
         self._pending.clear()
+        late, self._late = self._late, {}
+        for on_late in late.values():
+            on_late()

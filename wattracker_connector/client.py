@@ -416,12 +416,22 @@ class Connector:
         except websockets.exceptions.ConnectionClosed as exc:
             if exc.rcvd is not None and exc.rcvd.code == rpc.WS_REPLACED:
                 raise _Replaced(str(exc)) from exc
+            if exc.rcvd is not None and exc.rcvd.code == rpc.WS_REDIAL:
+                # Asked for, so not a failure to back off from: a rider is
+                # waiting for this machine to come back.
+                log.info("the server asked for a fresh connection")
+                return
             raise
 
     async def _connected_session(self, websockets, url: str) -> None:
         async with websockets.connect(
             url,
-            additional_headers={"Authorization": f"Bearer {self.token}"},
+            additional_headers={
+                "Authorization": f"Bearer {self.token}",
+                # A server that restarted, or gave this ride up, has no other
+                # way to know that a file transfer now would cost samples.
+                rpc.RECORDING_HEADER: "1" if self.ble.riding else "0",
+            },
             max_size=rpc.MAX_FRAME_BYTES,
             open_timeout=_HELLO_TIMEOUT_S,
         ) as connection:

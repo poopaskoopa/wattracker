@@ -51,6 +51,7 @@ from . import (
     power_corrections,
     races,
     ramp_test as ramp_test_mod,
+    transfergate,
 )
 from .analysis import activity_cache, pipeline, power_profile, zones
 from .backend import (
@@ -157,6 +158,8 @@ _log = logging.getLogger(__name__)
 # verbatim as JSON by GET /api/scan/status.
 _scan_lock = threading.Lock()
 _scan_status: dict = {}
+# Users whose running scan is to be followed by another. Under _scan_lock.
+_scan_again: "set[int]" = set()
 # Every rescan thread currently running, so shutdown can wait them out (see
 # wait_for_scans). Guarded by _scan_lock, like the status dict beside it.
 _scan_threads: "set[threading.Thread]" = set()
@@ -267,6 +270,7 @@ def reset_scan_status() -> None:
     """
     with _scan_lock:
         _scan_status.clear()
+        _scan_again.clear()
 
 
 def _scan_status_snapshot(user_id: Optional[int]) -> Optional[dict]:
@@ -293,7 +297,8 @@ def _settle_scan_statuses(before: "dict[int, dict]", scans: "dict[int, dict]") -
         for uid, result in scans.items():
             st = _scan_status.get(uid)
             if (st is None or st is not before.get(uid)
-                    or result.get("incomplete") or not result.get("exists")):
+                    or result.get("incomplete") or result.get("deferred")
+                    or not result.get("exists")):
                 continue
             if st.get("error") or st.get("unread"):
                 st.update(error=None, incomplete=False, **{
@@ -302,16 +307,21 @@ def _settle_scan_statuses(before: "dict[int, dict]", scans: "dict[int, dict]") -
                 })
 
 
-def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
+def _start_user_scan(
+    user_id: int, directory: Optional[str], again: bool = False
+) -> Optional[dict]:
     """Begin an interactive rescan in a daemon thread.
 
     Returns None if a scan is already running for this user (caller should
     respond 409 with the current status); otherwise seeds and returns the fresh
-    running status.
+    running status. With ``again``, a scan already running is followed by one
+    more, however many times that is asked for.
     """
     with _scan_lock:
         cur = _scan_status.get(user_id)
         if cur and cur.get("running"):
+            if again:
+                _scan_again.add(user_id)
             return None
         status = {
             "running": True,
@@ -323,6 +333,10 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
             "not_offered": 0,
             "unread": 0,
             "incomplete": False,
+            # The files are waiting for a ride in progress to end; ``notice``
+            # says so in words. Not an error: the rest is scanned by itself.
+            "deferred": False,
+            "notice": None,
             "error": None,
             "finished_at": None,
             "ftp_estimate": None,
@@ -348,6 +362,10 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                     skipped=result.get("skipped", 0),
                     not_offered=result.get("not_offered", 0),
                     incomplete=bool(result.get("incomplete")),
+                    deferred=bool(result.get("deferred")),
+                    notice=(
+                        _SCAN_DEFERRED if result.get("deferred") else None
+                    ),
                     directory=d,
                     exists=bool(result.get("exists")),
                     ftp_estimate=(
@@ -377,6 +395,10 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                 st["finished_at"] = utc_now().isoformat(
                     timespec="seconds"
                 )
+                again = user_id in _scan_again
+                _scan_again.discard(user_id)
+            if again:
+                _start_user_scan(user_id, directory=None)
 
     thread = threading.Thread(
         target=_run, daemon=True, name=f"wattracker-scan-{user_id}"
@@ -387,6 +409,20 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
         _scan_threads.add(thread)
     thread.start()
     return snapshot
+
+
+def _resume_deferred_scan(user_id: int) -> None:
+    """Run the scan a ride held up, now that the ride is over.
+
+    Whatever asked for it, and however often: one scan of the rider's saved
+    folder finds everything. The scan that was refused may still be finishing
+    its work on what it did import, and then this one follows it.
+    """
+    _log.info("the ride is over; running user %s's deferred scan", user_id)
+    _start_user_scan(user_id, directory=None, again=True)
+
+
+transfergate.set_resume_hook(_resume_deferred_scan)
 
 
 # The shortest gap between two pieces of work nobody asked for. The connector
@@ -517,8 +553,12 @@ def _start_auto_scan(user_id: int, reason: str) -> bool:
     """Start a scan the rider did not ask for. True if one actually started.
 
     False is not a refusal to do the work, only a refusal to do it NOW: both
-    ways of saying no hand it to _defer_auto_scan instead.
+    ways of saying no hand it to _defer_auto_scan instead. During a ride it is
+    transfergate that remembers the request and answers it when the ride ends.
     """
+    if transfergate.defer_if_recording(user_id):
+        _log.debug("%s for user %s: waiting for the ride to end", reason, user_id)
+        return False
     if not _claim_auto_slot("scan", user_id, AUTO_SCAN_MIN_INTERVAL_S):
         _defer_auto_scan(user_id, reason)
         return False
@@ -1033,6 +1073,10 @@ _SCAN_INCOMPLETE = (
     "{found} of {total} files ({imported} imported). Check that the wattracker "
     "connector is running on the machine where Zwift is installed, then scan "
     "again: the other files are tried before this one."
+)
+_SCAN_DEFERRED = (
+    "a ride is being recorded, and reading activity files now could cost it "
+    "samples. The scan will run by itself when the ride ends."
 )
 # Said when the connector goes away mid-wizard. Matches the wording
 # RemoteBackend.validate_dir uses for the same condition, so a rider who
@@ -2289,6 +2333,13 @@ def create_app() -> FastAPI:
                                  "exists": False, "fit_count": 0}, status_code=400)
         try:
             listing = get_backend(uid).list_activities(clean)
+        except transfergate.TransferDeferred:
+            # Saved first: the scan that follows the ride reads this folder.
+            db.save_user_settings(uid, {"activities_dir": clean})
+            return JSONResponse(
+                {"error": f"Scan deferred: {_SCAN_DEFERRED}", "deferred": True},
+                status_code=409,
+            )
         except BackendUnavailable:
             # The connector answered validate_dir and dropped before this one.
             return JSONResponse(
@@ -3056,6 +3107,11 @@ def create_app() -> FastAPI:
             "connector '%s' uploaded a buffered ride -> activity %s",
             device["label"], activity_id,
         )
+        # It uploads a ride only once it has stopped recording it. Asked of the
+        # attached machine only: another one's old ride says nothing about it.
+        attached = connectorhub.get(device["user_id"])
+        if attached is None or attached.device_id == device["device_id"]:
+            transfergate.connector_finished(device["user_id"])
         # activity_id is None when the ride is already stored - the connector
         # retries until it gets an answer, so a duplicate upload must read as
         # success rather than driving another retry.
@@ -5846,6 +5902,10 @@ def create_app() -> FastAPI:
             loop=asyncio.get_running_loop(),
             closer=_hang_up,
         )
+        recording = websocket.headers.get(rpc.RECORDING_HEADER)
+        transfergate.connector_said(
+            session.user_id, None if recording is None else recording == "1"
+        )
         displaced = connectorhub.register(session)
         _log.info(
             "connector '%s' attached for user %s%s",
@@ -5862,6 +5922,7 @@ def create_app() -> FastAPI:
             # a request racing ahead of it would refuse every connector this
             # server accepted.
             _start_attach_exports(session)
+            transfergate.connector_ready(session.user_id)
             while True:
                 message = rpc.decode(await websocket.receive_text())
                 if peer.resolve(message):
@@ -6296,6 +6357,14 @@ def create_app() -> FastAPI:
 
     @app.websocket("/ride/ws")
     async def ride_ws(websocket: WebSocket):
+        hold = transfergate.RideHold()
+        try:
+            await _serve_ride(websocket, hold)
+        finally:
+            # Every way a ride can end comes through here, after it is saved.
+            hold.release()
+
+    async def _serve_ride(websocket: WebSocket, hold: transfergate.RideHold):
         if not _ws_origin_ok(websocket):
             # Reject cross-origin handshakes before accepting (1008 = policy
             # violation).
@@ -6349,6 +6418,23 @@ def create_app() -> FastAPI:
         ftp = importer.current_ftp(uid)
         workout_payload = _ride_workout_payload(session, ftp, ride_name)
         await websocket.send_json({"status": "workout", "workout": workout_payload})
+        # Before the radio is asked anything: a file transfer holding the
+        # connector's socket would delay the answer as well as cost samples.
+        if not sim and backend_mode() == "server" and not await hold.acquire(
+            uid,
+            on_wait=lambda: websocket.send_json({
+                "status": "waiting",
+                "message": "Waiting for an activity upload to make way for "
+                           "the ride…",
+            }),
+        ):
+            await websocket.send_json({
+                "status": "error",
+                "error": "The connector was busy with an activity upload and "
+                         "has not come back yet. Try again in a moment.",
+            })
+            await websocket.close()
+            return
         available, reason = (False, "") if sim else await _ble_available(uid)
 
         # Without a simulation request and without hardware, report the
@@ -6923,12 +7009,14 @@ def create_app() -> FastAPI:
                     # and the ride arrives as an upload instead - which is
                     # exactly the outcome that case wants.
                     live = conn.live_session
+                    hold.still_recording = True
                     if live is not None:
                         try:
                             live.ble_sink = None
                             await live.call(
                                 "ble.release", {"discard_buffer": not deferred}
                             )
+                            hold.still_recording = False
                         except BaseException:
                             pass
                 try:

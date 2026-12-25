@@ -187,12 +187,14 @@ class _Attached:
         self._token = token
         self._handlers = handlers
         self._radio = radio
+        self.headers = {}  # more of what this connector says as it dials in
         self._ws = None
         self._connector = None
 
     def __enter__(self):
         self._ws = self._client.websocket_connect(
-            "/connector/ws", headers={"Authorization": f"Bearer {self._token}"}
+            "/connector/ws",
+            headers={"Authorization": f"Bearer {self._token}", **self.headers},
         )
         session = self._ws.__enter__()
         # The server greets first; drain it so the connector loop starts clean.

@@ -68,7 +68,7 @@ class ConnectorSession:
 
     def call_sync(
         self, method: str, params: Optional[dict] = None,
-        *, timeout: Optional[float] = None,
+        *, timeout: Optional[float] = None, on_late=None,
     ) -> Any:
         """Call the connector from a worker thread, blocking until it answers.
 
@@ -85,7 +85,10 @@ class ConnectorSession:
             raise ConnectorUnavailable("connector disconnected")
         try:
             future = asyncio.run_coroutine_threadsafe(
-                self.peer.call(method, params, timeout=timeout), self._loop
+                self.peer.call(
+                    method, params, timeout=timeout, on_late=on_late
+                ),
+                self._loop,
             )
         except RuntimeError as exc:  # loop already shut down
             raise ConnectorUnavailable("server is shutting down") from exc

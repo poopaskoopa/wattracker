@@ -1606,6 +1606,25 @@ def test_ride_stop_wording_says_whether_the_ride_is_saved(
     _assert_clean(console_errors, "/ride stop wording")
 
 
+def test_ride_page_says_what_a_starting_ride_is_waiting_for(
+    page, live_server, console_errors, monkeypatch
+):
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#connectBtn")
+    page.evaluate(
+        "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+        {"status": "waiting", "message": "Waiting for an upload"})
+    assert page.locator(
+        "#connectionStatus").inner_text() == "Waiting for an upload"
+    assert page.locator("#rStatus").inner_text() == "connecting"
+    _assert_clean(console_errors, "/ride waiting")
+
+
 @pytest.mark.parametrize("first, wording", [
     ("#simBtn", _SIM_STOP_WORDING),
     ("#connectBtn", _REAL_STOP_WORDING),
@@ -3151,6 +3170,8 @@ SCAN_MESSAGES = [
      "Scan incomplete: the connector stopped responding"),
     ({"error": "boom"}, "Scan failed: boom"),
     ({"unread": 1}, "1 could not be imported and will be retried"),
+    ({"deferred": True, "notice": "It will run when the ride ends."},
+     "Scan deferred: It will run when the ride ends. 2 "),
 ]
 
 

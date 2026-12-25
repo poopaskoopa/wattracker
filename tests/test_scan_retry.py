@@ -247,6 +247,101 @@ def test_stalled_files_are_bounded_and_forgotten_once_unlisted(
     assert not importer._stalled_files[uid]
 
 
+# ------------------------------- more bad files than the list above can hold
+def _bad_first(folder, count):
+    names = [f"a{i:03d}.fit" for i in range(count)]
+    for name in names:
+        (folder / name).write_bytes(b"dummy")
+    return names
+
+
+@pytest.mark.parametrize("cap, bad, scans", [(2, 3, 4), (100, 101, 102)])
+def test_more_dead_files_than_the_cap_do_not_starve_the_rest(
+    uid, backend, rides, monkeypatch, cap, bad, scans
+):
+    monkeypatch.setattr(importer, "_MAX_STALLED_FILES", cap)
+    names = _bad_first(rides, bad)
+    backend.fail = {name: GONE for name in names}
+    for _ in range(scans):
+        result = importer.scan_activities(uid, directory=str(rides))
+        assert len(importer._stalled_files[uid]) <= cap
+    assert _imported(uid) == ALL
+    assert _cached(uid) == ALL, "an unread file was recorded as settled"
+    assert result["incomplete"] is True
+
+    # Each scan reads on from the last, so none is spent on the same file.
+    assert backend.reads[:bad] == names
+
+    # The first of them is not in the bounded list by now. One that recovers
+    # still gets its turn.
+    del backend.fail[names[0]]
+    monkeypatch.setattr(importer, "parse_fit", lambda path: _fake_parsed(
+        start_time="2026-07-01T10:00:00"))
+    for _ in range(bad + cap):
+        importer.scan_activities(uid, directory=str(rides))
+        if names[0] in _imported(uid):
+            break
+    assert _imported(uid) == [names[0]] + ALL
+
+    backend.fail = {}
+    assert importer.scan_activities(
+        uid, directory=str(rides))["incomplete"] is False
+    assert not importer._scan_cursors[uid]
+
+
+def test_dead_files_that_time_out_do_not_starve_the_rest(
+    uid, backend, rides, monkeypatch
+):
+    monkeypatch.setattr(importer, "_MAX_STALLED_FILES", 2)
+    backend.fail = {name: SLOW for name in _bad_first(rides, 6)}
+    for _ in range(4):
+        importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == ALL
+
+
+def test_each_user_and_folder_has_its_own_place(uid, backend, rides):
+    other = db.create_user("other", auth.hash_password("password123"))
+    second = rides.parent / "Second"
+    second.mkdir()
+    for name in ALL:
+        (second / name).write_bytes(b"dummy")
+    backend.fail = {"ride2.fit": GONE}
+
+    def first_read(user, folder):
+        backend.reads = []
+        importer.scan_activities(user, directory=str(folder))
+        return backend.reads[0]
+
+    importer.scan_activities(uid, directory=str(rides))
+    assert first_read(uid, second) == "ride1.fit"
+    assert first_read(other, rides) == "ride1.fit"
+    assert first_read(uid, rides) == "ride3.fit"
+
+
+def test_places_are_remembered_for_a_few_folders_only(uid):
+    for i in range(20):
+        importer._set_cursor(uid, f"folder{i}", "x.fit")
+    assert list(importer._scan_cursors[uid]) == [
+        f"folder{i}" for i in range(12, 20)]
+
+
+def test_deleting_the_file_a_scan_stopped_on_keeps_its_place(
+    uid, backend, rides, monkeypatch
+):
+    monkeypatch.setattr(importer, "_MAX_STALLED_FILES", 2)
+    names = _bad_first(rides, 5)
+    backend.fail = {name: GONE for name in names}
+    for name in names:
+        importer.scan_activities(uid, directory=str(rides))
+        assert backend.reads[-1] == name
+        (rides / name).unlink()
+        # And one that arrives behind it waits for the wrap.
+        (rides / "a000-new.fit").write_bytes(b"dummy")
+        backend.fail["a000-new.fit"] = GONE
+    importer.scan_activities(uid, directory=str(rides))
+    assert _imported(uid) == ALL
+
+
 def test_a_failed_duplicate_check_still_counts_as_an_import(
     uid, backend, rides, monkeypatch
 ):

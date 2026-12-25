@@ -42,6 +42,7 @@ from ..prescribe.plan import HARD_STEADY_POWER
 from ..ramp_test import SOURCE as RAMP_TEST_SOURCE, is_declared_ftp_test
 from ..rpc import ConnectorTimeout, ConnectorUnavailable
 from ..timeutil import parse_naive, to_user_timezone, utc_now, utc_today
+from ..transfergate import TransferDeferred
 from .fit_parser import parse_fit
 
 log = logging.getLogger(__name__)
@@ -819,6 +820,44 @@ def _stalled_last(user_id: int, files: list) -> list:
     return sorted(files, key=lambda entry: order.get(entry.path, 0))
 
 
+# Where each user's next scan of a folder picks up after the connector stopped
+# one: straight after the file it stopped on. The list above is bounded, so on
+# its own a folder with more bad files than it holds would forget the first
+# ones, try them first again, and never get past them.
+_MAX_SCAN_CURSORS = 8  # folders per user; only the ones scanned lately matter
+_scan_cursors: Dict[int, Dict[str, str]] = {}
+
+
+def _set_cursor(user_id: int, directory: str, path: Optional[str]) -> None:
+    """Start this folder's next scan after ``path``, or at the top for None."""
+    with _stalled_lock:
+        cursors = _scan_cursors.setdefault(user_id, {})
+        cursors.pop(directory, None)
+        if path is not None:
+            cursors[directory] = path
+            if len(cursors) > _MAX_SCAN_CURSORS:
+                del cursors[next(iter(cursors))]
+
+
+def _scan_order(user_id: int, directory: str, files: list) -> list:
+    """Every file once, from just after the cursor, with stalled ones last.
+
+    The cursor is a position in path order rather than an entry of the list, so
+    it still means the same place when its own file or others come and go.
+
+    Putting the stalled files last does not undo its progress. A scan can only
+    stop in that part after offering every other file, and stopping before it
+    moves the cursor past one more file each time.
+    """
+    ordered = sorted(files, key=lambda entry: entry.path)
+    with _stalled_lock:
+        cursor = _scan_cursors.get(user_id, {}).get(directory)
+    if cursor is not None:
+        at = bisect.bisect_right([entry.path for entry in ordered], cursor)
+        ordered = ordered[at:] + ordered[:at]
+    return _stalled_last(user_id, ordered)
+
+
 def _note_read(user_id: int, path: str, stalled: bool) -> None:
     with _stalled_lock:
         paths = _stalled_files.setdefault(user_id, {})
@@ -847,6 +886,9 @@ def scan_activities(
     retries it; it is counted in ``unread``, not ``skipped``. If the connector
     goes away the scan stops there, finishes its work on what it did import,
     and returns ``incomplete: True`` with the file it was on as ``stopped_at``.
+    If a ride is being recorded through that connector it stops in the same way
+    but returns ``deferred: True``. Nothing is held against the file, and the
+    scan is run again when the ride ends (see ``transfergate``).
 
     ``progress`` (optional) is called with incremental field updates so a caller
     can surface live status: once with ``{"total": N}`` after listing, then
@@ -860,21 +902,28 @@ def scan_activities(
     """
     db.init_db()
     backend = get_backend(user_id)
-    directory = directory or _user_activities_dir(user_id, backend)
     imported = 0
 
     def _report(**fields):
         if progress:
             progress(fields)
 
-    listing = backend.list_activities(directory)
+    try:
+        backend.check_transfers()
+        directory = directory or _user_activities_dir(user_id, backend)
+        listing = backend.list_activities(directory)
+    except TransferDeferred:
+        log.info("scan for user %s deferred until the ride ends", user_id)
+        return {"found": 0, "imported": 0, "skipped": 0, "not_offered": 0,
+                "unread": 0, "incomplete": False, "deferred": True,
+                "completed": 0, "directory": directory, "exists": True}
     # The backend resolves the folder in remote mode, so believe it over the
     # value we asked for.
     directory = listing.directory
     if not listing.exists:
         _report(total=0, processed=0, imported=0, skipped=0, not_offered=0)
         return {"found": 0, "imported": 0, "skipped": 0, "not_offered": 0,
-                "unread": 0, "incomplete": False,
+                "unread": 0, "incomplete": False, "deferred": False,
                 "completed": 0, "directory": directory, "exists": False}
 
     ftp = current_ftp(user_id)
@@ -892,6 +941,7 @@ def scan_activities(
 
     unread = 0
     incomplete = False
+    deferred = False
     stopped_at = None
     last_timed_out = False
 
@@ -905,7 +955,8 @@ def scan_activities(
                         exc_info=True)
 
     seen = db.seen_files(user_id)
-    for entry in _stalled_last(user_id, listing.files):
+    cursor_key = directory or ""
+    for entry in _scan_order(user_id, cursor_key, listing.files):
         found += 1
         prev = seen.get(entry.path)
         if prev is not None and prev[0] == entry.mtime and prev[1] == entry.size:
@@ -921,6 +972,12 @@ def scan_activities(
                     user_id, local_path, ftp=ftp, filename=entry.name,
                     ensure_curve=False,
                 )
+        except TransferDeferred:
+            found -= 1
+            deferred = True
+            log.info("scan for user %s deferred at %s until the ride ends",
+                     user_id, entry.path)
+            break
         except ConnectorUnavailable as exc:
             _note_read(user_id, entry.path, stalled=True)
             # One slow file must not hide every file after it, so a single
@@ -935,6 +992,7 @@ def scan_activities(
             found -= 1
             incomplete = True
             stopped_at = entry.name
+            _set_cursor(user_id, cursor_key, entry.path)
             log.warning("scan for user %s stopped at %s, after %d of %d files: %s",
                         user_id, entry.path, found,
                         listing.skipped + len(listing.files), exc)
@@ -977,6 +1035,9 @@ def scan_activities(
         # skipped files never reach here, so the fast path is unaffected.
         time.sleep(0.01)
 
+    if not (incomplete or deferred):
+        _set_cursor(user_id, cursor_key, None)
+
     # Only the (relatively expensive) post-scan work runs when something new
     # actually landed - a rescan that imported nothing changes no derived state.
     completed = 0
@@ -1006,6 +1067,7 @@ def scan_activities(
         "not_offered": listing.skipped,
         "unread": unread,
         "incomplete": incomplete,
+        "deferred": deferred,
         "stopped_at": stopped_at,
         "completed": completed,
         "directory": directory,
@@ -2466,7 +2528,7 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
     db.init_db()
     scans: Dict[int, dict] = {}
     totals = {"users": 0, "imported": 0, "completed": 0, "unreachable": 0,
-              "scans": scans}
+              "deferred": 0, "scans": scans}
     for uid in db.all_user_ids():
         totals["users"] += 1
         try:
@@ -2478,6 +2540,8 @@ def run_auto_scan(now: Optional[_dt.datetime] = None) -> Dict[str, int]:
             totals["completed"] += int(result.get("completed", 0))
             if result.get("incomplete"):
                 totals["unreachable"] += 1
+            if result.get("deferred"):
+                totals["deferred"] += 1
             # Re-evaluate FTP for every user even when nothing new imported:
             # existing DBs may hold a stale collapsed 'estimated' row from the
             # old hard-window anchoring, and evaluate_ftp self-heals the latest

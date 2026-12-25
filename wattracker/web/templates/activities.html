@@ -129,6 +129,10 @@
         if (s.error) {
             return (s.incomplete ? "Scan incomplete: " : "Scan failed: ") + s.error;
         }
+        if (s.deferred) {
+            return "Scan deferred: " + s.notice +
+                   (s.imported ? " " + s.imported + " ride(s) imported so far." : "");
+        }
         if (s.exists === false) {
             return "Scanned " + dir + " — directory not found. " +
                    "Check the path below or set it in Settings.";
@@ -160,7 +164,7 @@
     function finish(s) {
         if (polling) { clearInterval(polling); polling = null; }
         btn.disabled = false;
-        var cls = s.error ? "alert"
+        var cls = s.error ? "alert" : s.deferred ? "hint"
                 : ((s.imported || s.found) ? "ok" : "alert");
         show(doneMsg(s), cls);
         // A scan this page was polling has finished - reload so newly imported
@@ -216,6 +220,7 @@
         .then(function (s) {
             if (s && s.running) { startPolling(); }
             // finish() reloads the page, which would wipe these messages.
+            else if (s && s.deferred) { show(doneMsg(s), "hint"); }
             else if (s && (s.error || s.unread)) { show(doneMsg(s), "alert"); }
         }).catch(function () {});
 })();

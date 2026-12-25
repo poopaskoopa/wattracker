@@ -116,6 +116,13 @@ class Backend(abc.ABC):
     #: Short identifier used in logs and surfaced in Settings.
     name: str = "backend"
 
+    def check_transfers(self) -> None:
+        """Raise ``TransferDeferred`` if activity files must wait for a ride.
+
+        Lets a scan stop before it asks for anything. The transfers check for
+        themselves as well, since a ride can start at any point in a scan.
+        """
+
     # ----------------------------------------------------- discovery
 
     @abc.abstractmethod

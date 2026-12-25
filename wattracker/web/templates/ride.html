@@ -1696,6 +1696,10 @@
                 if (!sim) setConnectBusy(false);
                 return;
             }
+            if (st.status === "waiting") {
+                setLive(document.getElementById("connectionStatus"), st.message, "working");
+                return;
+            }
             if (st.status === "inactivity_timeout") {
                 setLive(document.getElementById("connectionStatus"), st.message, "failure");
                 preserveDisconnectMessage = true;
