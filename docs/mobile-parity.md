@@ -12,19 +12,58 @@ on #195–#199) is folded in below; those comments stay as history.
 
 ## How the two apps stay in sync
 
-**1. Every PR that touches shared surface says what it means for Android.**
-`.github/workflows/mobile-parity.yml` fails any pull request that changes
-`ios/`, `wattracker/cloud/` or `tests/vectors/` unless its description has a
-line of its own in one of these forms:
+**1. Every PR that touches product code answers for all four components.**
+`.github/workflows/mobile-parity.yml` fails such a pull request unless its
+description has these four lines, each on a line of its own:
 
 ```
-Android: posted on #198
+Desktop: this PR
+Cloud: #520
+iOS: #502
 Android: n/a - server-only refactor, no client-visible change
 ```
 
-The first names the Android issue or PR that has the note. The second needs a
-reason; a bare `Android: n/a` fails. Editing the description re-runs the check.
-The logic is `scripts/check_android_parity.py`.
+Each value is one of:
+
+- `this PR`: valid only if the diff changes that component's product files.
+- `#N`: the issue or PR in this repository that carries the work or the note.
+  It must exist, so file it first. Words around it are fine
+  (`Android: posted on #198`).
+- `n/a <reason>`: a bare `n/a` or a placeholder fails, and so does `n/a` for a
+  component whose own files the diff changes. If that change is internal, the
+  answer is `this PR`. Reviewers challenge each `n/a`; the check cannot tell a
+  good reason from a bad one.
+
+The last line for each component counts, even when it is blank, so put the block
+at the end. A summary bullet such as `- iOS: same as #502` further up does not
+answer for it.
+
+What counts as product code:
+
+| Component | Paths |
+|---|---|
+| Desktop | `wattracker/` outside `cloud/`, `wattracker/cloud/desktop_sync.py`, `wattracker_connector/`, `packaging/`, and the local server's `Dockerfile`, `docker-compose.yml`, `start.sh` and `stop.sh` |
+| Cloud | the rest of `wattracker/cloud/`, `infra/`, `Dockerfile.cloud` |
+| Desktop or Cloud | `__init__.py`, `client.py`, `credentials.py`, `models.py`, `security.py` and `snapshot.py` in `wattracker/cloud/`, which the desktop app and the cloud server or its operator tools all use; and `pyproject.toml` |
+| iOS | `ios/` outside `WatTrackerTests/` |
+| Android | `android/` outside `src/test*/` and `src/androidTest*/` |
+| None, but the lines are still required | `tests/vectors/`, which all of them share |
+
+For the "Desktop or Cloud" files, `this PR` is valid for either, and at least one
+of the two must not be `n/a`. `pyproject.toml` is exempt from that: it is often
+edited for tooling alone, so both may be `n/a`.
+
+These do not count, so a PR that changes nothing else needs no lines: Markdown,
+`.gitignore`, the test trees above, `docs/`, `.github/`, the rest of `tests/`,
+and `scripts/`. `scripts/` is excluded on purpose: it holds deploy, release and
+developer tooling, not what a rider runs. Adding a Swift test file also edits
+`project.pbxproj`, which does count.
+
+If GitHub's API cannot say whether a `#N` exists, the check retries, then fails
+and says to re-run the job; it does not pass a reference it could not check. It
+looks up at most 20 numbers. Editing the description re-runs the check. The
+logic is `scripts/check_android_parity.py`; the required status check keeps its
+old name, `android-line`, because branch protection matches on it.
 
 **2. Notes go on the specific Android screen issue, not the epic.** Pairing is
 #195, Dashboard #196, Activities #197, Calendar and Volume #198, release #199,
