@@ -19,6 +19,7 @@
    a window opened by a connector device may not issue credentials. #}
 {% if refusal_message %}<p class="alert" role="alert">{{ refusal_message }}</p>{% endif %}
 {% if cred_message %}<p class="{{ 'alert' if cred_is_alert else 'ok' }}">{{ cred_message }}</p>{% endif %}
+{% if cred_note %}<p class="hint">{{ cred_note }}</p>{% endif %}
 {% if backup_message %}<p class="{{ 'alert' if 'failed' in backup_message else 'ok' }}">{{ backup_message }}</p>{% endif %}
 {% if dir_message %}<p class="alert">{{ dir_message }}</p>{% endif %}
 {% if ftp_message %}<p class="alert" role="alert">{{ ftp_message }}</p>{% endif %}
@@ -40,8 +41,14 @@
    activity windows and models. Setting FTP below records a manual entry for today.</p>
 
 <form method="post" action="/settings" class="settings-form" id="settings-form">
+    {# No min, max or step limit on the number fields: a browser enforces those
+       by refusing to submit the WHOLE form, and it applies them to the stored
+       value this page prefills as well as to a typed one. Zwift supplies
+       weights like 72.57, and older installs can hold values outside today's
+       range. The server checks each field on its own, reports a bad one and
+       saves the rest. #}
     <label>Training FTP ({{ ftp_min }}&ndash;{{ ftp_max }} watts, overrides estimate):
-        <input type="number" step="any" min="{{ ftp_min }}" max="{{ ftp_max }}" name="ftp"
+        <input type="number" step="any" name="ftp"
                value="{{ ftp_form_value }}">
     </label>
     {% if ftp_confirm_required %}
@@ -54,9 +61,9 @@
         <input type="text" name="zwift_id"
                value="{{ settings.zwift_id or '' }}">
     </label>
-    <label>Weight (kg) &mdash; used for W/kg everywhere:
-        <input type="number" step="0.1" min="{{ weight_min }}" max="{{ weight_max }}"
-               name="weight_kg" value="{{ weight_form_value }}">
+    <label>Weight ({{ weight_min }}&ndash;{{ weight_max }} kg) &mdash; used for W/kg everywhere:
+        <input type="number" step="any" name="weight_kg"
+               value="{{ weight_form_value }}">
         <span class="hint">Saving records a dated log for today. Dated
             weigh-ins logged on the Profile page take precedence per date, and
             Zwift fills dates you have not logged.</span>
@@ -140,7 +147,7 @@
                value="{{ settings.workouts_dir or '' }}">
     </label>
     <fieldset class="zwift-account">
-        <legend>Zwift account (for fetching your race results)</legend>
+        <legend>Zwift account (optional, for fetching your race results)</legend>
         <p class="hint">Used only to log in to Zwift / ZwiftPower and download
            your race results and rider ID. Credentials never leave this
            machine except to Zwift&rsquo;s own servers.
@@ -154,7 +161,11 @@
            {% endif %}
         </p>
         <label>Zwift email:
-            <input type="email" name="zwift_email"
+            {# Not type=email: a browser refuses to submit the WHOLE form over
+               a malformed value in one, so an optional Zwift field could block
+               saving FTP or folders. The server checks it instead. #}
+            <input type="text" inputmode="email" name="zwift_email"
+                   autocapitalize="none" spellcheck="false"
                    value="{{ settings.zwift_email or '' }}" autocomplete="off">
         </label>
         <label>Zwift password{% if zwift_creds_saved %} (saved &mdash; leave blank to keep){% endif %}:
