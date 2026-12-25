@@ -2786,7 +2786,10 @@ def create_app() -> FastAPI:
             # Judged against an FTP the rider is no longer on (every FTP change
             # retires pending suggestions; this is the backstop for one that
             # slipped through). Applying it would step from the wrong base.
-            db.resolve_ftp_suggestion(uid, suggestion_id, "superseded")
+            if db.resolve_ftp_suggestion(uid, suggestion_id, "superseded") is None:
+                # Resolved elsewhere meanwhile (accepted in another tab, say,
+                # which is what moved the FTP): that outcome stands.
+                return RedirectResponse(target, status_code=303)
             db.dismiss_ftp_checks_for_suggestion(uid, suggestion_id)
             return RedirectResponse(f"{target}?ftp_suggestion=stale", status_code=303)
         if decision == "use":

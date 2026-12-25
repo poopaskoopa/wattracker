@@ -4341,28 +4341,32 @@ def pending_ftp_suggestion_by_id(
 def resolve_ftp_suggestion(
     user_id: int, suggestion_id: int, status: str, path: Optional[str] = None
 ) -> Optional[dict]:
-    """Close a pending suggestion as accepted, rejected, or dismissed.
+    """Close a pending suggestion as rejected, dismissed or superseded.
 
-    Returns the row that was closed (so the caller can act on the number it
-    proposed), or None when it was not this user's, or already resolved. The
-    evidence stays consumed either way - a dismissed suggestion must not come
-    straight back from the same workouts.
+    Returns the row as closed, or None, with nothing written, when it was not
+    this user's or was already resolved: the guarded UPDATE is the only check,
+    so of two competing resolutions the first to commit stands. The evidence
+    stays consumed either way - a dismissed suggestion must not come straight
+    back from the same workouts.
+
+    "accepted" is not a status this can set. Only ``set_rider_ftp`` accepts,
+    in the transaction that applies the FTP.
     """
-    if status not in ("accepted", "rejected", "dismissed", "superseded"):
+    if status not in ("rejected", "dismissed", "superseded"):
         return None
     conn = connect(path)
     try:
-        row = conn.execute(
-            "SELECT * FROM ftp_suggestions WHERE id=? AND user_id=? "
-            "AND status='pending'",
-            (suggestion_id, user_id),
-        ).fetchone()
-        if not row:
-            return None
-        conn.execute(
-            "UPDATE ftp_suggestions SET status=?,resolved=? WHERE id=? AND user_id=?",
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "UPDATE ftp_suggestions SET status=?,resolved=? "
+            "WHERE id=? AND user_id=? AND status='pending'",
             (status, utc_now().isoformat(), suggestion_id, user_id),
-        )
+        ).rowcount != 1:
+            conn.rollback()
+            return None
+        row = conn.execute(
+            "SELECT * FROM ftp_suggestions WHERE id=?", (suggestion_id,)
+        ).fetchone()
         conn.commit()
         return _suggestion_row(row)
     finally:
