@@ -820,13 +820,18 @@ the same minutes. If the 20 requests appear there, assume they count toward the
      [Lost or stolen phone](disaster-recovery.md#lost-or-stolen-phone) **now**, and
      finish its checks before you go on. After step 5, a desktop that moved cannot
      revoke a phone or generate a pairing code until it is enrolled again.
-     - If this cuts off a desktop you keep, enroll it again in step 6, not now
-       (unless step 2 told you to stop after this). If step 2 did not count it, count
-       again with it.
+     - If this cuts off a desktop you keep, enroll it again in step 6, not now. If
+       step 2 did not count it, count again with it. If there is no room now, stop
+       after this step.
+     - **If you must stop after this step,** enroll that desktop once Cloudflare
+       works, if there is room for it. First repeat Part D step 8, then follow Part E
+       steps 4 and 5, with `https://cloud.wattracker.com` as the read endpoint. If
+       there is no room for it, leave it disconnected.
      - **If Cloudflare is down,** the desktops that moved cannot do either of these
        already. Use the part for the **Owner** there. A desktop that moved and cannot
-       generate a code does not show that you revoked the wrong handle. Its rider
-       cannot be checked yet, so revoke only a handle that
+       generate a code does not show that you revoked the wrong handle. Check its
+       rider when Cloudflare is back, or once they are proven in step 6. Until then,
+       revoke only a handle that
        [Rule 3](disaster-recovery.md#rule-3) allows, and otherwise
        [contain it](disaster-recovery.md#contain-a-missing-device).
   4. Set the iOS and Android release host secrets back to the Azure hostname,
@@ -849,11 +854,13 @@ the same minutes. If the 20 requests appear there, assume they count toward the
      Cloudflare works, put the three values from step 5 back as in Part B step 4,
      with `restrictIngressToCloudflare = false`, and deploy again. The DNS records
      and the certificate are still there, so the desktops that are not enrolled again
-     work through the custom names as before. Then stop here: leave the Azure
+     work through the custom names as before, except one that you cut off in step 3.
+     Then stop here: leave the Azure
      hostname open, because the others use it. Do not do Part F or steps 7 to 9.
   7. Revoke the replaced installations only when **every** rider from steps 2 and 3
      whom you keep is enrolled again and proven. Before that, the check after revoking
-     fails for desktops that you did not revoke. Then do it as in Part E step 6, with
+     fails for desktops that you did not revoke, so revoke nothing here until then.
+     Leaving old handles does not hold up step 8. When they are, do it as in Part E step 6, with
      **all** its conditions and checks again. The handle a rider replaced is now the
      one you proved when that same account on that computer last enrolled, in Part E
      or later. The list you saved before the move does not have it. If a handle does
