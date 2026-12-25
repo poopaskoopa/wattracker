@@ -1432,8 +1432,10 @@ def _object_wire_size(obj: CloudObject) -> int:
 
 
 @contextmanager
-def _publication_connection(path: str | os.PathLike[str]) -> Iterator[sqlite3.Connection]:
-    conn = db.connect(str(path))
+def _publication_connection(
+    path: str | os.PathLike[str], *, durable: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    conn = db.connect(str(path), durable=durable)
     try:
         yield conn
     finally:
@@ -1847,11 +1849,12 @@ def commit_snapshot_batch(
 
 def clear_snapshot_publication(
     path: str | os.PathLike[str], user_id: int, *, reject_pending: bool = False,
+    durable: bool = False,
 ) -> None:
     """Forget object acknowledgements while retaining the revision high-water mark."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
         raise ValueError("user_id must be positive")
-    with _publication_connection(path) as conn:
+    with _publication_connection(path, durable=durable) as conn:
         if not _publication_schema_available(conn):
             raise SnapshotError("publication ledger is unavailable")
         conn.execute("BEGIN IMMEDIATE")

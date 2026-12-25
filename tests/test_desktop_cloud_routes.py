@@ -3,6 +3,7 @@
 import base64
 import datetime as dt
 import json
+import re
 import time
 
 import pytest
@@ -13,7 +14,13 @@ from fastapi.testclient import TestClient
 from wattracker import db
 from wattracker.cloud.client import SyncCredentials
 from wattracker.cloud.credentials import CloudCredentialStore
-from wattracker.cloud.desktop_sync import DesktopCloudSync
+from wattracker.cloud.desktop_sync import (
+    CloudCredentialUnreadable,
+    CloudInstallationBusy,
+    CloudInstallationChanged,
+    CloudInstallationIncomplete,
+    DesktopCloudSync,
+)
 import wattracker.server as server
 
 
@@ -28,10 +35,22 @@ class FakeSync:
         self.revoke_result = True
         self.wipe_result = True
         self.enroll_error = None
+        self.installations = {}
+        self.during_pairing = lambda: None
+        # Runs once, between the next status read and the use of its result.
+        self.after_status = None
 
     def start(self): pass
     def stop(self): pass
-    def status(self, uid): return dict(self.state)
+    def status(self, uid):
+        installation = self.installations.get(uid, "first")
+        reference = f"{installation}-reference" if self.state["enrolled"] else None
+        status = {**self.state, "installation": installation,
+                  "installation_reference": reference}
+        after, self.after_status = self.after_status, None
+        if after is not None:
+            after()
+        return status
     def set_enabled(self, uid, enabled): self.calls.append(("enabled", enabled)); self.state["enabled"] = enabled
     def request_sync(self, uid): self.calls.append(("request", uid))
     def sync_once(self, uid): self.calls.append(("sync", uid))
@@ -41,9 +60,13 @@ class FakeSync:
             raise self.enroll_error
         self.state["enrolled"] = True
         self.state["read_endpoint"] = endpoint
+        self.installations[uid] = "second"
     def mint_pairing_code(self, uid):
         self.calls.append(("pairing", uid))
-        return {"pairing_code": "123456", "expires_at": time.time() + 900}
+        minted_by = self.installations.get(uid, "first")
+        self.during_pairing()
+        return {"pairing_code": "123456", "expires_at": time.time() + 900,
+                "installation": minted_by}
     def list_devices(self, uid):
         self.calls.append(("list", uid))
         return list(self.state["devices"])
@@ -53,8 +76,8 @@ class FakeSync:
     def set_device_capabilities(self, uid, credential_id, annotate):
         self.calls.append(("capabilities", credential_id, annotate))
         return True
-    def wipe_cloud_data(self, uid):
-        self.calls.append(("wipe", uid))
+    def wipe_cloud_data(self, uid, reference):
+        self.calls.append(("wipe", reference))
         return self.wipe_result
 
 
@@ -294,6 +317,52 @@ def test_cloud_action_errors_survive_redirect_once(client, monkeypatch, path, me
     assert message not in web.get("/settings").text
 
 
+@pytest.mark.parametrize("error", [
+    CloudCredentialUnreadable, CloudInstallationBusy, CloudInstallationChanged,
+    CloudInstallationIncomplete,
+])
+@pytest.mark.parametrize("path,method,data", [
+    ("/settings/cloud", "enroll",
+     {"read_endpoint": "https://cloud.example", "invitation": "I" * 32}),
+    ("/settings/cloud/pairing", "mint_pairing_code", {}),
+    ("/settings/cloud/devices", "list_devices", {}),
+    ("/settings/cloud/devices/device-1/revoke", "revoke_device", {}),
+    ("/settings/cloud/devices/device-1/capabilities", "set_device_capabilities",
+     {"annotate": "true"}),
+    ("/settings/cloud/wipe", "wipe_cloud_data", {"confirmation": "DELETE ALL CLOUD DATA"}),
+])
+def test_cloud_action_says_why_it_was_not_attempted(
+    client, monkeypatch, path, method, data, error,
+):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+
+    def refuse(*_args):
+        raise error()
+
+    monkeypatch.setattr(sync, method, refuse)
+    assert web.post(path, data=data, follow_redirects=False).status_code == 303
+    assert str(error()) in web.get("/settings").text
+
+
+@pytest.mark.parametrize("path,data,message", [
+    ("/settings/cloud/devices/device-1/revoke", {}, "Paired device revoked."),
+    ("/settings/cloud/devices/device-1/capabilities", {"annotate": "true"},
+     "Paired device permissions updated."),
+])
+def test_failed_device_refresh_does_not_misreport_a_completed_change(
+    client, monkeypatch, path, data, message,
+):
+    web, sync = client
+
+    def busy(_uid):
+        raise CloudInstallationBusy()
+
+    monkeypatch.setattr(sync, "list_devices", busy)
+    web.post(path, data=data, follow_redirects=False)
+    assert message in web.get("/settings").text
+
+
 def test_sync_route_only_queues(client):
     web, sync = client
     response = web.post("/settings/cloud/sync", follow_redirects=False)
@@ -360,6 +429,13 @@ def test_revoke_redirects_with_one_time_message_and_does_not_repeat(client, revo
     assert sync.calls == calls
 
 
+def _wipe_form(page):
+    """What the rendered wipe form sends once the phrase is typed."""
+    form = page.split('action="/settings/cloud/wipe"', 1)[1].split("</form>", 1)[0]
+    hidden = re.findall(r'<input type="hidden" name="([^"]+)"[^>]*?\svalue="([^"]*)"', form)
+    return {**dict(hidden), "confirmation": "DELETE ALL CLOUD DATA"}
+
+
 def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypatch):
     web, sync = client
     sync.state.update(enabled=True, enrolled=True)
@@ -370,10 +446,11 @@ def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypa
     assert "Delete all cloud data" in text
     assert "This permanently destroys" in text
     assert "DELETE ALL CLOUD DATA" in text
+    assert "at <strong>cloud.example</strong>" in text
 
     rejected = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "delete all cloud data"},
+        data={**_wipe_form(text), "confirmation": "delete all cloud data"},
         follow_redirects=False,
     )
     assert rejected.status_code == 303
@@ -382,11 +459,11 @@ def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypa
 
     accepted = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(text),
         follow_redirects=False,
     )
     assert accepted.status_code == 303
-    assert [call[0] for call in sync.calls] == ["wipe"]
+    assert sync.calls == [("wipe", "first-reference")]
     assert "Cloud data permanently deleted." in web.get("/settings").text
 
 
@@ -415,12 +492,31 @@ def test_cloud_wipe_does_not_retry_an_unconfirmed_request(client, monkeypatch):
 
     response = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(web.get("/settings").text),
         follow_redirects=False,
     )
     assert response.status_code == 303
     assert "Cloud data wipe could not be confirmed" in web.get("/settings").text
     assert [call[0] for call in sync.calls] == ["wipe"]
+
+
+@pytest.mark.parametrize("state", [
+    {"installation": None, "installation_reference": None, "enrolled": False},
+    {"installation": None, "installation_reference": None, "enrolled": False, "busy": True},
+    {"installation_reference": None},
+], ids=["not-enrolled", "busy", "unusable-endpoint"])
+def test_cloud_wipe_is_not_offered_without_a_confirmable_installation(
+    client, monkeypatch, state,
+):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    sync.state["enrolled"] = True
+    assert "/settings/cloud/wipe" in web.get("/settings").text
+    status = sync.status
+    monkeypatch.setattr(sync, "status", lambda uid: {**status(uid), **state})
+    page = web.get("/settings").text
+    assert "/settings/cloud/wipe" not in page
+    assert ("Busy with another cloud operation." in page) is state.get("busy", False)
 
 
 def test_cloud_wipe_404_reports_operator_follow_up(client, monkeypatch):
@@ -430,7 +526,7 @@ def test_cloud_wipe_404_reports_operator_follow_up(client, monkeypatch):
     sync.wipe_result = False
     response = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(web.get("/settings").text),
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -451,6 +547,144 @@ def test_expired_pairing_is_removed_from_server_state(client):
 
     assert "123456" not in text
     assert uid not in web.app.state.cloud_pairings
+
+
+def _enroll_again(web):
+    return web.post("/settings/cloud", data={
+        "enabled": "on", "read_endpoint": "https://cloud.example", "invitation": "I" * 32,
+    }, follow_redirects=False)
+
+
+def _shows_code(web):
+    text = web.get("/settings").text
+    assert ("123456" in text) == ("Scan the QR code" in text)
+    return "123456" in text
+
+
+def test_enrolling_again_drops_the_old_installations_pairing_code(client):
+    web, sync = client
+    web.post("/settings/cloud/pairing")
+    assert _shows_code(web)
+
+    _enroll_again(web)
+    assert web.app.state.cloud_pairings == {}
+    assert not _shows_code(web)
+    web.post("/settings/cloud/pairing")
+    assert _shows_code(web)
+
+
+@pytest.mark.parametrize("installation", ["second", None], ids=["replaced", "unknown"])
+def test_pairing_code_is_shown_only_for_the_enrolled_installation(client, installation):
+    # Covers a replacement the page did not make: another process, or an
+    # enrollment that failed after the credential had changed.
+    web, sync = client
+    web.post("/settings/cloud/pairing")
+    uid = next(iter(web.app.state.cloud_pairings))
+    sync.installations[uid] = installation
+    assert not _shows_code(web)
+    assert web.app.state.cloud_pairings == {}
+
+
+def test_delayed_pairing_response_is_not_kept_for_the_new_installation(client):
+    web, sync = client
+    sync.during_pairing = lambda: _enroll_again(web)
+    web.post("/settings/cloud/pairing", follow_redirects=False)
+    assert web.app.state.cloud_pairings == {}
+    text = web.get("/settings").text
+    assert "123456" not in text
+    assert "A pairing code could not be generated right now." in text
+
+
+@pytest.mark.parametrize("result", [True, False, None])
+def test_wipe_drops_the_pairing_code(client, monkeypatch, result):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    sync.state["enrolled"] = True
+    page = web.post("/settings/cloud/pairing").text
+    assert len(web.app.state.cloud_pairings) == 1
+    sync.wipe_result = result
+    web.post("/settings/cloud/wipe", data=_wipe_form(page), follow_redirects=False)
+    assert web.app.state.cloud_pairings == {}
+
+
+def _pair(web):
+    web.post("/settings/cloud/pairing", follow_redirects=False)
+
+
+def test_page_that_found_a_stale_code_keeps_the_one_generated_meanwhile(client):
+    web, sync = client
+    _pair(web)
+    (uid, stale), = web.app.state.cloud_pairings.items()
+    sync.installations[uid] = "second"
+    sync.after_status = lambda: _pair(web)
+    web.get("/settings")
+    assert web.app.state.cloud_pairings[uid] is not stale
+    assert _shows_code(web)
+
+
+@pytest.mark.parametrize("delayed", ["pairing", "page"])
+def test_delayed_request_keeps_the_new_installations_code(client, delayed):
+    """Its status is from before the replacement, the cached code from after."""
+    web, sync = client
+
+    def replace_and_pair():
+        _enroll_again(web)
+        _pair(web)
+
+    sync.after_status = replace_and_pair
+    _pair(web) if delayed == "pairing" else web.get("/settings")
+    pairing, = web.app.state.cloud_pairings.values()
+    assert pairing["installation"] == "second"
+    assert _shows_code(web)
+
+
+def test_old_installations_late_code_does_not_displace_the_current_one(client):
+    web, sync = client
+    _pair(web)
+    (uid, old), = web.app.state.cloud_pairings.items()
+    _enroll_again(web)
+    sync.after_status = lambda: web.app.state.cloud_pairings.update({uid: old})
+    _pair(web)
+    assert web.app.state.cloud_pairings[uid]["installation"] == "second"
+    assert _shows_code(web)
+
+
+def test_every_pairing_cache_access_holds_the_lock(client, monkeypatch):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    sync.state["enrolled"] = True
+    accesses = []
+
+    class Guarded(dict):
+        def _locked(name):
+            def access(self, *args):
+                accesses.append((name, web.app.state.cloud_pairings_lock.locked()))
+                return getattr(dict, name)(self, *args)
+            return access
+
+        get, pop, __setitem__ = map(_locked, ("get", "pop", "__setitem__"))
+
+    web.app.state.cloud_pairings = Guarded()
+    _pair(web)
+    _enroll_again(web)
+    _pair(web)
+    web.post("/settings/cloud/wipe", data=_wipe_form(web.get("/settings").text))
+    assert {name for name, _ in accesses} == {"get", "pop", "__setitem__"}
+    assert all(locked for _, locked in accesses), accesses
+
+
+def test_enrolling_again_keeps_another_riders_pairing_code(client, monkeypatch):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_ALLOW_REGISTRATION", "1")
+    other = TestClient(web.app)
+    other.post("/register", data={"username": "second", "password": "password123"})
+    web.post("/settings/cloud/pairing")
+    other.post("/settings/cloud/pairing")
+    assert len(web.app.state.cloud_pairings) == 2
+
+    _enroll_again(web)
+    assert not _shows_code(web)
+    assert _shows_code(other)
 
 
 def test_missing_cloud_extra_and_retry_status_are_clear(client):

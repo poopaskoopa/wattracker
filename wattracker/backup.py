@@ -92,6 +92,8 @@ def create_backup(reason: str, src_path: Optional[str] = None) -> str:
         when += _dt.timedelta(seconds=1)
     src = sqlite3.connect(src_path)
     try:
+        # Closing the last connection checkpoints the live file; see db.connect.
+        src.execute("PRAGMA checkpoint_fullfsync=ON")
         dst = sqlite3.connect(dest)
         try:
             src.backup(dst)

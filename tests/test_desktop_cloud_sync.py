@@ -94,6 +94,11 @@ def _credentials():
     )
 
 
+def _wipe(sync, user_id):
+    """Wipe what Settings would show now."""
+    return sync.wipe_cloud_data(user_id, sync.status(user_id).installation_reference)
+
+
 def _configured_edit_sync(path, user_id, transport, *, clock):
     store = CloudCredentialStore(MemorySecrets())
     store.save_writer(_credentials(), user_id=user_id)
@@ -749,7 +754,7 @@ def test_cloud_wipe_uses_signed_empty_request_and_clears_local_credential(tmp_pa
         path=str(path),
     )
 
-    assert sync.wipe_cloud_data(user_id) is True
+    assert _wipe(sync, user_id) is True
     assert store.load_writer(user_id=user_id) is None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is False
     assert [(method, url) for method, url, _headers, _body in captured] == [
@@ -787,7 +792,7 @@ def test_cloud_wipe_404_clears_local_credential_disables_sync_and_forces_republi
         path=str(path),
     )
     sync = DesktopCloudSync(str(path), store, transport=transport, include_derived=False)
-    assert sync.wipe_cloud_data(user_id) is False
+    assert _wipe(sync, user_id) is False
     assert store.load_writer(user_id=user_id) is None
     assert not db.get_cloud_sync_state(user_id, path=str(path))["enabled"]
 
@@ -829,7 +834,7 @@ def test_cloud_wipe_503_keeps_local_writer_and_sync_enabled(tmp_path):
         transport=lambda *_args: (503, b'{"detail":"unavailable"}'),
     )
 
-    assert sync.wipe_cloud_data(user_id) is None
+    assert _wipe(sync, user_id) is None
     assert store.load_writer(user_id=user_id) is not None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is True
 
@@ -854,7 +859,7 @@ def test_cloud_wipe_transport_exception_keeps_local_writer_and_sync_enabled(tmp_
     )
     sync = DesktopCloudSync(str(path), store, transport=transport)
 
-    assert sync.wipe_cloud_data(user_id) is None
+    assert _wipe(sync, user_id) is None
     assert store.load_writer(user_id=user_id) is not None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is True
 

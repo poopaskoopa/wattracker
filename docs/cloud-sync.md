@@ -85,9 +85,36 @@ desktop enrolls against the read endpoint, stores the HTTPS sync endpoint in
 the enrollment response, and sends only `/api/v1/sync/*` requests there. The
 sync URL is deployment configuration, not a rider-editable form field. A
 migrated installation keeps its old endpoint as the read endpoint and reports
-that the sync endpoint is not configured until it is enrolled again. From there, phones are
-paired by the desktop with the normal pairing flow. Operators can audit the enrolled writer
-installations with `list-installations` and revoke one with
+that the sync endpoint is not configured until it is enrolled again. Every
+invitation creates a new, empty installation, so enrolling again (after restoring
+a database on a new machine, or to leave a persistent `409` stale revision)
+republishes that rider's whole snapshot. Phones paired with the old installation
+must be paired again. The old installation is not deleted, and its phones keep
+read access to it. Once its writer credential has been replaced, the desktop can
+no longer list or revoke those phones or wipe that data; only the operator can
+revoke the old installation. So before enrolling again, first revoke any phone
+that should lose access, then wipe if the data should go. Wiping comes last
+because it removes the credential that revoking needs. The wipe form names the
+cloud host it will empty and is valid only for the installation that page
+showed. After enrolling again or restarting the app, a page that was already
+open deletes nothing and asks for a fresh confirmation. A pairing code that has
+not expired (15 minutes at most) can still join the old installation after the
+desktop has enrolled again. Settings stops showing such a code, but do not use
+one from a screenshot or from a page that was already open.
+
+While the credential is being replaced, the desktop forgets both old endpoints,
+so that the new credential is not sent to the old deployment. If the desktop app
+stops at that point, or the system credential store refuses the change, sync and
+every device operation report that enrollment is not complete. If the credential
+store was only locked, unlock it and try again: the old installation comes back
+when its credential is still there, unless the app was restarted meanwhile.
+Otherwise enroll again with a new invitation. A power loss or an operating
+system crash is reported the same way: each step is written to disk before the
+next one relies on it. If the credential store is already locked when enrollment
+starts, it stops there; nothing has changed and the invitation can still be used.
+
+After enrolling, phones are paired by the desktop with the normal pairing flow.
+Operators can audit the enrolled writer installations with `list-installations` and revoke one with
 `revoke-installation <operator_handle-or-credential-id>`. The list's
 `operator_handle` is an opaque durable row-key handle, not the writer
 credential id shown by the rider's desktop. Revoke accepts either that handle
