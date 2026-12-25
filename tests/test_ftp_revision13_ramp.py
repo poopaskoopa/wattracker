@@ -227,6 +227,78 @@ def test_a_test_with_no_usable_time_requires_confirmation(
     _assert_refused(_accept(client, ride_id), uid, before, current_ftp=280)
 
 
+_UNUSABLE_STARTS = {
+    "null": None, "garbage": "not a time",
+    "hour-ahead": "2026-12-22T14:00:00",      # the clock below says 13:00
+    "next-year": "2027-01-05T10:00:00",
+}
+_unusable = pytest.mark.parametrize(
+    "start_time", list(_UNUSABLE_STARTS.values()), ids=list(_UNUSABLE_STARTS))
+
+
+def _undated_ramp(uid, start_time):
+    ride_id = _ramp_at(uid, _at(10, day=dt.date(2026, 12, 1)))
+    with closing(sqlite3.connect(config.db_path())) as conn:
+        conn.execute("UPDATE activities SET start_time=? WHERE id=?",
+                     (start_time, ride_id))
+        conn.commit()
+    return ride_id
+
+
+@_unusable
+@pytest.mark.parametrize("history,override", [
+    (True, False), (True, True), (False, True),
+], ids=["row", "row+override", "override"])
+def test_an_undated_test_asks_before_replacing_a_legacy_ftp(
+        client, clock, start_time, history, override):
+    """No reset row: a database from before resets. The FTP used to be
+    replaced unasked, and by a row dated in the future."""
+    uid = client.uid
+    if history:
+        db.add_ftp_entry(uid, "2026-12-21", 280, "manual")
+    if override:
+        db.set_user_ftp_override(uid, 280.0)
+    ride_id = _undated_ramp(uid, start_time)
+    clock(13)
+    before = _snapshot(uid)
+    assert before["training_ftp"] == 280 and before["latest_reset"] is None
+
+    refused = _accept(client, ride_id)
+    body = _assert_refused(refused, uid, before, current_ftp=280)
+    assert body["set_since"] is True
+    assert body["ride_date"] == "2026-12-22"
+
+    done = _confirm(client, ride_id, refused)
+    assert done.status_code == 200, done.text
+    assert done.json()["date"] == "2026-12-22"
+    assert done.json()["effective_ftp"] == RAMP_FTP
+    assert importer.training_ftp(uid) == RAMP_FTP
+    assert _history(uid)[-1] == ("2026-12-22", RAMP_FTP, "ramp_test")
+
+
+@_unusable
+def test_an_undated_first_ftp_is_accepted_and_does_not_hide_a_later_test(
+        client, clock, start_time):
+    uid = client.uid
+    ride_id = _undated_ramp(uid, start_time)
+    clock(13)
+    first = _accept(client, ride_id)
+    assert first.status_code == 200, first.text
+    assert first.json()["date"] == first.json()["ride_date"] == "2026-12-22"
+    assert _history(uid) == [("2026-12-22", RAMP_FTP, "ramp_test")]
+    assert importer.training_ftp(uid) == RAMP_FTP
+
+    tomorrow = dt.date(2026, 12, 23)
+    later = _ramp_at(uid, _at(10, day=tomorrow), ftp=260)
+    clock(13, day=tomorrow)
+    second = _accept(client, later)
+    assert second.status_code == 200, second.text
+    assert second.json()["ftp"] != RAMP_FTP
+    assert (importer.training_ftp(uid) == second.json()["ftp"]
+            == second.json()["effective_ftp"])
+    assert _history(uid)[-1][0] == "2026-12-23"
+
+
 def test_ordinary_weekly_check_does_not_trigger_ramp_confirmation(client, clock):
     uid = client.uid
     clock(8, day=dt.date(2026, 12, 14))

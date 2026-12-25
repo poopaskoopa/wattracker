@@ -3200,21 +3200,25 @@ def create_app() -> FastAPI:
         """The rider's FTP now, and whether it was set after this ramp test.
 
         ``set_since`` errs towards asking: whenever the order of the two
-        cannot be established it is True. It never claims that the current FTP
-        IS this test's result - nothing stored ties an FTP to the activity it
-        came from, and two tests can measure the same watts.
+        cannot be established and there is an FTP to replace, it is True. It
+        never claims that the current FTP IS this test's result - nothing
+        stored ties an FTP to the activity it came from, and two tests can
+        measure the same watts.
         """
         now = utc_now()
         started = parse_naive(act.get("start_time"))
+        if started is not None and started > now:
+            started = None  # orders nothing, and must not date an FTP row
         # The ride is named by its UTC date (see importer.save_ride_record), so
         # the entry is dated the same day the ride is filed under. Anything
-        # else would put the test and its result on different days.
+        # else would put the test and its result on different days. Without a
+        # usable start time that day is unknown, and today stands in for it.
         ride_date = (started or now).date().isoformat()
         # When the test was finished. The recorded duration leaves out pauses,
         # so a sound one can only put this early, which asks rather than
         # overwrites. A duration that ends in the future is not sound; the
-        # start is then the safe bound. A start in the future orders nothing.
-        tested_at = started if started is not None and started <= now else None
+        # start is then the safe bound.
+        tested_at = started
         duration_s = int(act.get("duration_s") or 0)
         if tested_at is not None and (
             0 < duration_s <= (now - tested_at).total_seconds()
@@ -3248,9 +3252,10 @@ def create_app() -> FastAPI:
                     and recorded_by_reset(newest["ftp_watts"])
                 )
             )
-        if reset is not None and (
-            tested_at is None or reset_at is None or reset_at >= tested_at
-        ):
+        if tested_at is None:
+            # Any FTP may be the newer one, whether or not a reset dates it.
+            set_since = current is not None
+        elif reset is not None and (reset_at is None or reset_at >= tested_at):
             set_since = True
         return {
             "set_since": set_since,
