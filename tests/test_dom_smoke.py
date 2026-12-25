@@ -2643,6 +2643,107 @@ def test_settings_sticky_save_submits_the_form_from_the_top_of_the_page(
     _assert_clean(console_errors, "/settings sticky save submit")
 
 
+def test_a_stray_value_in_the_zwift_email_does_not_block_saving_settings(
+        page, live_server, console_errors):
+    """#601: Zwift is optional, so its fields must not veto the form.
+
+    As a type=email input, a value with no "@" (a login username filled in by
+    the browser or a password manager) made the browser refuse to submit, and
+    nothing on the page was saved. Only a real browser enforces that, so this
+    cannot be seen by posting to the route.
+    """
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    page.fill("input[name=zwift_email]", USERNAME)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    uid = db.get_user_by_username(USERNAME)["id"]
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert "Settings saved." in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, "/settings stray Zwift email")
+
+
+@pytest.mark.parametrize("field, stored, refused", [
+    ("weight_kg", 72.57, None),
+    ("weight_kg", 12.5, "Weight not saved."),
+    ("weight_kg", 320, "Weight not saved."),
+    ("ftp", 219.4, None),
+    ("ftp", 12, "FTP not saved."),
+    ("ftp", 900, "FTP not saved."),
+])
+def test_a_stored_number_never_blocks_saving_other_settings(
+        page, live_server, console_errors, field, stored, refused):
+    """#601: Settings prefills these numbers, and a browser applies step, min
+    and max to a prefilled value too, refusing to submit the whole form.
+
+    Whatever is stored, an unrelated change has to reach the server. A value
+    the server will not take is still refused there, by itself and by name.
+    """
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        # How a Zwift-supplied weight arrives.
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+    assert float(page.input_value(f"input[name={field}]")) == stored
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    settings = db.get_user_settings(uid)
+    assert settings["timezone"] == "Asia/Tokyo"
+    assert settings[field] == stored
+    alerts = page.inner_text("#settings-alerts")
+    assert "Settings saved." in alerts
+    if refused:
+        assert refused in alerts
+    else:
+        assert "not saved" not in alerts
+    _assert_clean(console_errors, f"/settings with stored {field}={stored}")
+
+
+@pytest.mark.parametrize("field, stored, typed", [
+    ("weight_kg", 70, "72.57"),
+    ("ftp", 250, "219.4"),
+])
+def test_a_typed_number_the_server_accepts_is_never_blocked(
+        page, live_server, console_errors, field, stored, typed):
+    """Typed, not stored: with no min, a browser counts steps from the value
+    the page prefilled, so a step limit only bites once the rider types."""
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.fill(f"input[name={field}]", typed)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    assert db.get_user_settings(uid)[field] == pytest.approx(float(typed))
+    assert "not saved" not in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, f"/settings typed {field}={typed}")
+
+
 def test_a_rejected_setting_scrolls_its_message_into_view(
         page, live_server, console_errors):
     """Submitting from the bottom must not leave the reason off-screen above.
@@ -2654,8 +2755,7 @@ def test_a_rejected_setting_scrolls_its_message_into_view(
     """
     page.goto(f"{live_server.base}/settings")
     page.wait_for_load_state("networkidle")
-    # 30 W passes the input's own min/max (so the browser really submits) and
-    # is rejected server-side as implausible without a confirmation tick.
+    # 30 W is rejected server-side as implausible without a confirmation tick.
     page.fill("input[name=ftp]", "30")
     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
     page.click("#settings-save")
