@@ -1655,8 +1655,13 @@ def create_app() -> FastAPI:
         secret_key=config.session_secret(),
         session_cookie="wattracker_session",
         same_site="lax",
-        # same_site="lax" is the CSRF control and holds regardless: a
-        # cross-site POST carries no cookie at all. Secure is separate - it
+        # same_site="lax" is the CSRF control against other SITES and holds
+        # regardless: a cross-site POST carries no cookie at all. It does NOT
+        # cover a same-site, cross-ORIGIN page (http://localhost:3000 is the
+        # same site as http://localhost:8000, so its form post carries this
+        # cookie); _same_origin_or_absent on each state-changing route is what
+        # refuses that, and a route without it is open to such a page.
+        # Secure is separate - it
         # keeps the cookie off a plain-http hop - and defaults off because
         # this app speaks http. Turn it on the moment TLS is terminated in
         # front, or the cookie is readable by anyone on the same network.
@@ -2746,6 +2751,8 @@ def create_app() -> FastAPI:
         action: str = Form("save"),
         confirm_low_ftp: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if action == "reset":
             db.set_user_ftp_override(uid, None)
@@ -2782,6 +2789,8 @@ def create_app() -> FastAPI:
         does not immediately come back. A suggestion the input policy refuses
         is recorded as rejected rather than falsely accepted.
         """
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         target = next_path if next_path in ("/settings", "/profile") else "/settings"
         row = db.pending_ftp_suggestion_by_id(uid, suggestion_id)
@@ -2827,6 +2836,8 @@ def create_app() -> FastAPI:
         hr_max: str = Form(""),
         action: str = Form("save"),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if action == "reset":
             db.set_user_hr_max(uid, None)
@@ -3116,6 +3127,8 @@ def create_app() -> FastAPI:
         (``ftp_rescore.rescore_imported_activities``), never a side effect of
         accepting a test.
         """
+        if not _same_origin_or_absent(request):
+            return JSONResponse({"error": "Cross-origin request rejected."}, status_code=403)
         uid = _uid(request)
         act = db.get_activity(uid, activity_id)
         if act is None:
@@ -4382,6 +4395,10 @@ def create_app() -> FastAPI:
         rpe: int = Form(...),
         next_path: str = Form("/"),
     ):
+        # A rating feeds FTP feedback (save_workout_rpe reruns it), so a
+        # cross-origin form post here can move the rider's FTP indirectly.
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if rpe < 1 or rpe > 10:
             return JSONResponse({"error": "rpe must be between 1 and 10"}, status_code=400)
@@ -5143,6 +5160,8 @@ def create_app() -> FastAPI:
         api_key: str = Form(""),
         anthropic_api_key: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         # The FTP field is a SCORING BASIS, so it gets the same policy as every
         # other place a rider types one (wattracker.ftp_input, issue #64). A
