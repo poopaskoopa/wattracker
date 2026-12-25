@@ -331,6 +331,75 @@ def test_a_ride_whose_offset_its_power_explains_is_not_a_vote():
     _assert_held(est)
 
 
+@pytest.mark.parametrize("base,watts,hr", [
+    pytest.param([(18, 160, 127), (19, 160, 127), (20, 160, 127)], 165, 131,
+                 id="4 bpm more on 5 W more"),
+    pytest.param([(18, 158, 125.4), (19, 162, 128.6), (20, 162, 128.6)],
+                 165, 131.0, id="on the baseline's own line"),
+])
+def test_extra_beats_from_extra_watts_do_not_confirm_a_drop(base, watts, hr):
+    """Repro: 0.02% fewer watts per heartbeat had the same sign as the bpm
+    offset, so it read "4 bpm higher at matched power" and 240 W became 233."""
+    est = _estimate([_r(*b) for b in base] + _harder(hr, (1, 2), watts))
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "power per heartbeat is the same" in _hr(est).reason
+    assert not any("higher" in r for r in est.reasons)
+    _assert_held(est)
+
+
+def _hr_for(watts, change):
+    """Heart rate at ``watts`` that changes watts per heartbeat by ``change``
+    against 160 W at 128 bpm."""
+    return watts / (160 / 128 * (1 + change))
+
+
+@pytest.mark.parametrize("watts,sign", [(165, -1), (155, 1)],
+                         ids=["worse", "better"])
+@pytest.mark.parametrize("size,points", [(0.0029, False), (0.0031, True)])
+def test_power_per_heartbeat_band_boundary(watts, sign, size, points):
+    """Both directions, with the bpm offset about 4 either way: 5 W more
+    heading down, 5 W less heading up."""
+    assert fe.HR_POINT_MIN_EF == 0.003
+    sig = fe.hr_efficiency_signal(
+        _alike(160, 128) + _harder(_hr_for(watts, sign * size), (1, 2), watts),
+        CURRENT, _NOW)
+    if points:
+        assert (sig.estimate - CURRENT) * sign > 0 and sig.agreeing == 2
+        assert ("lower" if sign > 0 else "higher") in sig.reason
+    else:
+        assert sig.estimate == CURRENT and sig.agreeing == 0
+        assert "higher" not in sig.reason and "lower" not in sig.reason
+
+
+@pytest.mark.parametrize("watts,sign", [(165, -1), (155, 1)],
+                         ids=["worse", "better"])
+@pytest.mark.parametrize("size,votes", [(0.0029, 1), (0.0031, 2)])
+def test_power_per_heartbeat_band_applies_to_each_ride(watts, sign, size, votes):
+    """One ride far outside the band takes the mean out of it; the other votes
+    only when it is outside itself."""
+    sig = fe.hr_efficiency_signal(
+        _alike(160, 128) + [_r(1, 160, _hr_for(160, sign * 0.04)),
+                            _r(2, watts, _hr_for(watts, sign * size))],
+        CURRENT, _NOW)
+    assert sig.agreeing == votes
+    assert (sig.estimate != CURRENT) == (votes == 2)
+
+
+def test_fewer_beats_from_fewer_watts_do_not_raise():
+    """The mirror: 4 bpm less on 5 W less adds nothing to a raise."""
+    sig = fe.hr_efficiency_signal(
+        _alike(160, 127) + _harder(123, (1, 2), 155), CURRENT, _NOW)
+    assert sig.estimate == CURRENT and sig.agreeing == 0
+    assert "power per heartbeat is the same" in sig.reason
+
+
+@pytest.mark.parametrize("watts", [155, 160])
+def test_higher_hr_at_the_same_or_less_power_still_drops(watts):
+    est = _estimate(_alike(160, 127) + _harder(129, (1, 2), watts))
+    assert "2 bpm higher" in _hr(est).reason and _hr(est).agreeing == 2
+    assert est.direction == "down" and est.proposed_ftp < CURRENT
+
+
 def test_the_closest_baseline_power_is_preferred():
     """169 W at 146 bpm is inside the tolerance, but 165 W is there too."""
     base = [_r(18, 165, 136), _r(19, 169, 146), _r(20, 165, 136)]

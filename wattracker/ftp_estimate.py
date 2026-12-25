@@ -124,6 +124,10 @@ HR_NEUTRAL_BPM = 1.0
 # with the nearest: the ones within HR_MATCH_TIE_W of the closest.
 HR_MATCH_TOLERANCE_W = 5.0
 HR_MATCH_TIE_W = 1.0
+# Those matched powers can still differ by a few watts, and a few watts more
+# explain a few bpm more. So there power per heartbeat must also change by at
+# least this share, for the signal and for each ride's vote.
+HR_POINT_MIN_EF = 0.003
 HR_MAX_SHIFT = 0.05
 DECOUPLING_MIN_S = 2400
 DECOUPLING_STEADY_FRACTION = 0.7
@@ -576,8 +580,8 @@ def hr_efficiency_signal(
             resid = float(np.mean([h - mh for _, h, (_, mh) in matched]))
             # Power per beat against the same matched blocks. Up to the
             # tolerance the powers still differ, and a few watts more explain a
-            # few bpm more; then this points the other way from the bpm offset
-            # and the sign gate below holds.
+            # few bpm more; then this is about zero (the band below holds) or
+            # points the other way from the bpm offset (the sign gate holds).
             shift = float(np.mean([(p / h) / (mp / mh)
                                    for p, h, (mp, mh) in matched])) - 1.0
             per_ride.append((age, [(p, h) for p, h, _ in matched], dec, resid,
@@ -621,9 +625,14 @@ def hr_efficiency_signal(
     weights = [recency_weight(r[0]) * len(r[1]) * _discount(r) for r in kept]
     shift = float(np.average([r[4] for r in kept], weights=weights))
     mean_resid = float(np.average([r[3] for r in kept], weights=weights))
+    # The fitted line already allows for the power difference.
+    min_shift = HR_POINT_MIN_EF if slope is None else 0.0
     if abs(mean_resid) < HR_NEUTRAL_BPM:
         shift = 0.0
         detail = "at matched power your heart rate is the same as 2-7 weeks ago"
+    elif abs(shift) < min_shift:
+        shift = 0.0
+        detail = "your power per heartbeat is the same as 2-7 weeks ago"
     elif -mean_resid * shift <= 0:
         # The mean bpm offset and the mean per-ride shift in watts can disagree
         # on the sign: each ride's bpm is turned into a share of its own power,
@@ -665,9 +674,10 @@ def hr_efficiency_signal(
     # when their own offset is big enough to point one (it rounds to >= 1 bpm).
     def _points(r) -> bool:
         # The ride's own bpm offset on the same side as the mean's, and its own
-        # shift with the signal's.
+        # shift with the signal's and outside the same band.
         return (r[5] == "clean" and abs(r[3]) >= HR_POINT_MIN_BPM
-                and r[3] * mean_resid > 0 and r[4] * shift > 0)
+                and r[3] * mean_resid > 0 and r[4] * shift > 0
+                and abs(r[4]) >= min_shift)
 
     agreeing = sum(1 for r in kept if _points(r))
     if shift != 0 and agreeing < MIN_AGREEING_RIDES:
@@ -952,7 +962,8 @@ def _points_down(signal: Optional[Signal], current: float) -> bool:
     """A signal counts toward a drop only with weight, an estimate below
     current FTP, and ``MIN_AGREEING_RIDES`` rides pointing that way. Each
     signal holds at current FTP (no direction) below its minimum effect size:
-    ``HR_NEUTRAL_BPM`` and ``RPE_MIN_EFFECT_POINTS``."""
+    ``HR_NEUTRAL_BPM`` (and ``HR_POINT_MIN_EF`` without a fitted line) and
+    ``RPE_MIN_EFFECT_POINTS``."""
     return (signal is not None and signal.weight > 0
             and signal.estimate < current
             and signal.agreeing >= MIN_AGREEING_RIDES)
