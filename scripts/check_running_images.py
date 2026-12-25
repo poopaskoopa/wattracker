@@ -72,7 +72,9 @@ def check(parameter_file, resource_group):
     try:
         before = drift_checker.cloud_parameters.read(parameter_file)
         wanted, _digest = drift_checker.read_image_reference(parameter_file)
-    except (drift_checker.DriftError, drift_checker.cloud_parameters.ParameterError) as exc:
+    except drift_checker.cloud_parameters.ParameterError as exc:
+        raise CheckError(f"cannot use the parameter file: {exc}") from None
+    except drift_checker.DriftError as exc:
         raise CheckError(str(exc)) from None
     # read_image_reference() refuses a file whose two images are not the same one.
     in_file = {"readImage": wanted, "syncImage": wanted}

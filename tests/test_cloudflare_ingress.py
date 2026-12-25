@@ -571,6 +571,14 @@ def test_the_image_check_refuses_a_file_that_was_edited_meanwhile(monkeypatch, t
     assert "match" not in captured.out + captured.err
 
 
+def test_the_image_check_says_which_file_is_missing(tmp_path, capsys):
+    module = _load("check_running_images")
+    assert module.main([str(tmp_path / "missing.bicepparam"), "--resource-group", "rg"]) == 1
+    captured = capsys.readouterr()
+    assert "error: cannot use the parameter file: " in captured.err
+    assert "match" not in captured.out + captured.err
+
+
 def test_the_image_check_can_only_read(monkeypatch, tmp_path, capsys):
     """It has one Azure command, and a stuck one times out."""
     module = _load("check_running_images")
