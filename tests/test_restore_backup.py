@@ -362,8 +362,8 @@ def test_full_disk_mid_write_keeps_live_db_including_wal_data(monkeypatch, capsy
     real_exclusive = restore_backup._exclusive
 
     @contextmanager
-    def exclusive(live):
-        with real_exclusive(live) as conn:
+    def exclusive(live, **kwargs):
+        with real_exclusive(live, **kwargs) as conn:
             # As large as the DB is now: SQLite reports "full" part way through.
             conn.execute("PRAGMA max_page_count=1").fetchall()
             yield conn
@@ -512,9 +512,9 @@ def test_leftover_wal_is_reported_as_uncertain_and_keeps_the_snapshot(
     real_exclusive = restore_backup._exclusive
 
     @contextmanager
-    def exclusive(live):
+    def exclusive(live, **kwargs):
         try:
-            with real_exclusive(live) as conn:
+            with real_exclusive(live, **kwargs) as conn:
                 yield conn
         finally:
             with open(live + "-wal", "wb") as f:
@@ -897,7 +897,7 @@ def test_locked_db_is_never_waited_for_without_limit(stage, short_lock_wait):
     setup = (
         "import sqlite3\nfrom contextlib import contextmanager\n"
         "@contextmanager\n"
-        "def exclusive(live):\n"
+        "def exclusive(live, **kwargs):\n"
         "    yield sqlite3.connect(live, timeout=0.1)\n"
         "restore_backup._exclusive = exclusive\n"
         "restore_backup._fold_wal = lambda conn: None\n"
@@ -1429,6 +1429,142 @@ def test_db_that_goes_away_meanwhile_is_not_made_up(wal_left, monkeypatch, capsy
         with open(live + "-wal", "rb") as f:
             assert f.read() == b"orphan"
     assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+def _just_before_the_lock(monkeypatch, action):
+    """Run ``action`` once, when the restore is about to open the live DB."""
+    real_connect = sqlite3.connect
+    pending = [action]
+
+    def connect(database, *args, **kwargs):
+        if "mode=rw" in str(database) and pending:
+            pending.pop()()
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(restore_backup.sqlite3, "connect", connect)
+
+
+def _empty_live_db():
+    """SQLite has created the file, but nothing is committed yet."""
+    chosen = _remove_live_db()
+    sqlite3.connect(db_path()).close()
+    assert os.path.getsize(db_path()) == 0
+    return chosen
+
+
+@pytest.mark.parametrize("creator", ["closes", "is killed", "stays open"])
+@pytest.mark.parametrize("when", ["after the copy", "just before the lock"])
+def test_db_that_was_still_empty_at_the_start_is_kept_once_it_has_content(
+    when, creator, monkeypatch, capsys
+):
+    chosen = _empty_live_db()
+    _overfill_retention(chosen)
+    backups_before = _contents(backup.backups_dir())
+    creators = []
+
+    def create():
+        child = _start_creator()
+        creators.append(child)
+        if creator != "stays open":
+            _end_creator(child, creator)
+
+    with monkeypatch.context() as patch:
+        if when == "after the copy":
+            _during(patch, restore_backup, "_stage", "after", create)
+        else:
+            _just_before_the_lock(patch, create)
+        touched = _watch_removals(patch)
+        try:
+            rc = _restore(chosen)
+            out, err = capsys.readouterr()
+            assert len(creators) == 1
+            assert _usernames(db_path()) == {"newcomer"}
+            assert touched == []
+        finally:
+            for child in creators:
+                if child.poll() is None:
+                    _end_creator(child, "closes")
+    locked_out = (when, creator) == ("just before the lock", "stays open")
+    assert (rc, out, err) == (1, "", IN_USE if locked_out else CREATED_MEANWHILE)
+    assert _usernames(db_path()) == {"newcomer"}
+    _assert_sound(db_path())
+    assert _contents(backup.backups_dir()) == backups_before
+    assert _temp_names() == []
+
+
+@pytest.mark.parametrize("creator", ["closes", "is killed"])
+def test_content_of_a_db_that_was_empty_at_the_start_is_not_even_opened(
+    creator, monkeypatch, capsys
+):
+    """Opening it could fold the -wal, though the refusal says "not changed"."""
+    chosen = _empty_live_db()
+    created = {}
+
+    def create():
+        _end_creator(_start_creator(), creator)
+        for name, data in _contents(os.path.dirname(db_path())).items():
+            if name not in _temp_names():
+                created[name] = data
+
+    _during(monkeypatch, restore_backup, "_stage", "after", create)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr() == ("", CREATED_MEANWHILE)
+    assert _contents(os.path.dirname(db_path())) == created
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
+def test_empty_target_of_a_symlinked_db_is_kept_once_it_has_content(
+    tmp_path, monkeypatch, capsys
+):
+    chosen = _remove_live_db()
+    real = tmp_path / "elsewhere" / "real.db"
+    real.parent.mkdir()
+    real.touch()
+    os.symlink(real, db_path())
+
+    def create():
+        db.init_db()
+        db.create_user("newcomer", "hash")
+
+    _during(monkeypatch, restore_backup, "_stage", "after", create)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr() == ("", CREATED_MEANWHILE)
+    assert _usernames(real) == {"newcomer"}
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+
+
+@pytest.mark.parametrize("still_open", [True, False])
+def test_restore_over_a_db_that_stays_empty(still_open):
+    chosen = _empty_live_db()
+    with closing(sqlite3.connect(db_path())) as other:
+        if not still_open:
+            other.close()
+        assert _restore(chosen) == 0
+    _assert_sound(db_path())
+    assert _usernames(db_path()) == {"original"}
+    assert _temp_names() == []
+
+
+def test_wal_beside_an_empty_db_stops_the_restore_and_is_kept(tmp_path, capsys):
+    """SQLite deletes it on opening the DB."""
+    chosen = _empty_live_db()
+    wal = db_path() + "-wal"
+    with open(wal, "wb") as f:
+        f.write(b"orphan")
+    before = _contents(os.path.dirname(db_path()))
+    assert _restore(chosen) == 1
+    name = os.path.basename(wal)
+    folder = os.path.dirname(os.path.realpath(db_path()))
+    assert capsys.readouterr() == ("", _sidecar_refusal(
+        f"the database in {folder} is empty, but a file that belongs to one is "
+        f"still there: {name}."
+    ))
+    assert _contents(os.path.dirname(db_path())) == before
+    assert [b["path"] for b in backup.list_backups()] == [chosen]
+    # The way round it that the message gives.
+    os.rename(wal, tmp_path / "kept-wal")
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
 
 
 def test_db_that_cannot_be_looked_for_stops_the_restore(monkeypatch, capsys):

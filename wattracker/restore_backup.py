@@ -32,6 +32,12 @@ Whether there is a live DB is decided once, before anything else, and never
 again. The steps below are for when there is one. If it goes away meanwhile, the
 restore refuses: opening it does not create an empty one in its place.
 
+SQLite creates a DB as an empty file, so a file that is empty at the start may be
+a DB that another program is just creating. If it has content once it is locked,
+the restore refuses and leaves it alone. A DB that had content at the start is
+not told apart from another one put in its place meanwhile: whatever is there
+once it is locked is saved in step 3 and then replaced.
+
 1. Copy the chosen backup to a temp file next to the live DB and check that copy
    (SQLite header + ``PRAGMA quick_check``). The backup itself is never opened.
 2. Lock the live DB exclusively, or refuse because it is in use, and fold its
@@ -97,6 +103,13 @@ class _DatabaseInUse(Exception):
 
 class _NotInstalled(Exception):
     """The staged copy was not put in place. The message is for the operator."""
+
+
+_CREATED_MEANWHILE = (
+    "another program created a database during the restore.\n"
+    "Quit that program and check its database before trying again. "
+    "This restore did not change it."
+)
 
 
 def _server_running(port: Optional[int] = None) -> "tuple[bool, str]":
@@ -199,20 +212,37 @@ def _never_wait(status: int, remaining: int, total: int) -> None:
         raise _DatabaseInUse
 
 
-def _is_there(live: str) -> bool:
-    """Whether a DB has the name ``live``. Raises ``OSError`` if unknown.
+def _size(live: str) -> Optional[int]:
+    """The size of ``live``, or None if there is none. ``OSError`` if unknown.
 
     ``os.path.exists`` would report any error as "not there".
     """
     try:
-        os.lstat(live)
+        return os.lstat(live).st_size
     except FileNotFoundError:
-        return False
-    return True
+        return None
+
+
+def _check_still_empty(live: str) -> None:
+    """Raise if ``live``, an empty file at the start, may hold a DB by now.
+
+    Goes by the file size: in a transaction, PRAGMA page_count counts the page
+    that SQLite is about to add to an empty file.
+    """
+    # First, because SQLite writes to the main file before it writes to a -wal.
+    # So a -wal seen here beside a file that is empty below was left behind.
+    wal_left = _wal_may_hold_data(live)
+    if os.path.getsize(live):
+        raise _NotInstalled(_CREATED_MEANWHILE)
+    if wal_left:  # SQLite would delete it on opening the empty file
+        raise _sidecar_refusal(
+            f"the database in {os.path.dirname(live)} is empty, but a file that "
+            f"belongs to one is still there: {os.path.basename(live)}-wal."
+        )
 
 
 @contextmanager
-def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
+def _exclusive(live: str, was_empty: bool = False) -> Iterator[sqlite3.Connection]:
     """Hold the existing ``live`` locked against every other connection, or raise.
 
     A checkpoint alone cannot tell that the DB is in use: with an empty -wal it
@@ -220,7 +250,12 @@ def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
     mode the lock outlives the COMMIT and lasts until the connection closes. The
     lock shuts out this process too, so use the yielded connection for all
     access to the live DB.
+
+    ``was_empty``: the file was empty at the start, and must still be.
     """
+    if was_empty:
+        # Before opening it, which could already fold or delete a -wal.
+        _check_still_empty(live)
     # A plain connect would create a missing DB, and SQLite would then delete any
     # -wal beside it.
     uri = read_only_uri(live).replace("?mode=ro", "?mode=rw")
@@ -233,6 +268,9 @@ def _exclusive(live: str) -> Iterator[sqlite3.Connection]:
             # Must come before the first read, which would take a shared lock.
             conn.execute("PRAGMA locking_mode=EXCLUSIVE")
             conn.execute("BEGIN EXCLUSIVE")
+            if was_empty:
+                # Nobody else can write now. The COMMIT adds the first page.
+                _check_still_empty(live)
             conn.execute("COMMIT")
         except sqlite3.OperationalError as e:
             # The low byte is the primary code; the rest is an extended code.
@@ -298,14 +336,18 @@ def _check_no_sidecars(live: str) -> None:
             f"belong to one are still there: {', '.join(found)}."
         )
     if problem:
-        raise _NotInstalled(
-            f"{problem}\n"
-            "Such files may hold data that is saved nowhere else, so do not "
-            "delete them. Nothing was changed.\n"
-            "Quit WatTracker, its server and any other program that uses this "
-            "database. Then move these files, and the database if one has "
-            "appeared since, together to a new folder. Keep them, and try again."
-        )
+        raise _sidecar_refusal(problem)
+
+
+def _sidecar_refusal(problem: str) -> _NotInstalled:
+    return _NotInstalled(
+        f"{problem}\n"
+        "Such files may hold data that is saved nowhere else, so do not "
+        "delete them. Nothing was changed.\n"
+        "Quit WatTracker, its server and any other program that uses this "
+        "database. Then move these files, and the database if one has "
+        "appeared since, together to a new folder. Keep them, and try again."
+    )
 
 
 def _install(staged: str, live: str) -> None:
@@ -319,11 +361,7 @@ def _install(staged: str, live: str) -> None:
     except (_NotInstalled, OSError) as e:
         # Only words the refusal: nothing is done on the strength of this check.
         if isinstance(e, FileExistsError) or os.path.lexists(live):
-            raise _NotInstalled(
-                "another program created a database during the restore.\n"
-                "Quit that program and check its database before trying again. "
-                "This restore did not change it."
-            ) from e
+            raise _NotInstalled(_CREATED_MEANWHILE) from e
         if isinstance(e, _NotInstalled):
             raise
         raise _NotInstalled(
@@ -338,12 +376,7 @@ def _install(staged: str, live: str) -> None:
         ) from e
 
 
-def _write_may_survive(live: str) -> bool:
-    """After a failed write: could the next open still find the new data?
-
-    If the disk fails right after the commit record was written, the ``-wal``
-    may hold the complete new database, and SQLite would apply it.
-    """
+def _wal_may_hold_data(live: str) -> bool:
     try:
         return os.path.getsize(live + "-wal") > 0
     except FileNotFoundError:
@@ -358,7 +391,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     live = os.path.realpath(db_path())
     # Decided first and only here. A DB that appears later is not ours to replace.
     try:
-        had_live = _is_there(live)
+        size = _size(live)
     except OSError as e:
         print(
             f"Refusing to restore: could not check for a current database: {e}\n"
@@ -403,12 +436,14 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
         _restrict(staged, 0o600)
         _stage(chosen["path"], staged)
 
-        if had_live:
+        if size is not None:
             # A damaged live DB can already fail at the lock.
             step = "pre-restore backup failed"
-            with closing(_open_staged(staged)) as new, _exclusive(live) as conn:
+            with closing(_open_staged(staged)) as new, _exclusive(
+                live, was_empty=size == 0
+            ) as conn:
                 # Leaves the -wal empty, so anything in it after a failure can
-                # only come from the failed write (see _write_may_survive).
+                # only come from the failed write (see the handler below).
                 _fold_wal(conn)
                 pre = backup.snapshot(conn, "pre-restore", progress=_never_wait)
                 print(f"Saved current database to {os.path.basename(pre)} first.")
@@ -433,7 +468,9 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        if pre and _write_may_survive(live):
+        # If the disk fails right after the commit record was written, the -wal may
+        # hold the complete new database, and the next open would apply it.
+        if pre and _wal_may_hold_data(live):
             print(
                 f"Error: the restore failed, and may or may not have taken effect: {e}\n"
                 "The previous database is saved in your backups as "
