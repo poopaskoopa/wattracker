@@ -1,9 +1,9 @@
 package com.wattracker.android.cloud
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -37,8 +37,13 @@ data class LocalResponse(
     val location: String?
         get() = header("Location")
 
+    val setCookies: List<String>
+        get() = headers.entries
+            .filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+            .flatMap { it.value }
+
     val setCookie: String?
-        get() = header("Set-Cookie")
+        get() = setCookies.firstOrNull()
 
     val retryAfterSeconds: Double?
         get() = header("Retry-After")?.toDoubleOrNull()
@@ -67,16 +72,28 @@ interface LocalTransport {
 class HttpLocalTransport(
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 20_000,
+    private val requestDeadlineMs: Long = 40_000L,
+    private val maxResponseBytes: Int = MAX_RESPONSE_BYTES,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) : LocalTransport {
 
     override suspend fun send(request: LocalRequest): LocalResponse = withContext(Dispatchers.IO) {
-        val conn = (URL(request.url).openConnection() as HttpURLConnection).apply {
-            requestMethod = request.method
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            instanceFollowRedirects = false
-            useCaches = false
-            request.headers.forEach { (key, value) -> setRequestProperty(key, value) }
+        val deadline = clock() + requestDeadlineMs
+        val conn = try {
+            (URL(request.url).openConnection() as HttpURLConnection).apply {
+                requestMethod = request.method
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                useCaches = false
+                request.headers.forEach { (key, value) -> setRequestProperty(key, value) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("Local transport error", e)
         }
 
         try {
@@ -88,13 +105,12 @@ class HttpLocalTransport(
             val status = conn.responseCode
             val stream = if (status in 200..399) conn.inputStream else conn.errorStream
             val body = stream?.use { input ->
-                val buffer = ByteArrayOutputStream()
-                val chunk = ByteArray(8192)
-                var bytesRead: Int
-                while (input.read(chunk).also { bytesRead = it } != -1) {
-                    buffer.write(chunk, 0, bytesRead)
-                }
-                buffer.toByteArray()
+                readCapped(
+                    stream = input,
+                    cap = maxResponseBytes,
+                    deadline = deadline,
+                    now = clock,
+                )
             } ?: ByteArray(0)
 
             val finalUrl = conn.url.toString()
@@ -106,9 +122,12 @@ class HttpLocalTransport(
                 url = finalUrl,
                 headers = responseHeaders,
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw e
         } catch (e: Exception) {
-            if (e is IOException) throw e
-            throw IOException("Local transport error: ${e.message}", e)
+            throw IOException("Local transport error", e)
         } finally {
             conn.disconnect()
         }
