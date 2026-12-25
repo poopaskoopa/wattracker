@@ -21,7 +21,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPOSITORY_ROOT = SCRIPT_DIR.parent
 GH_PATH = Path("/opt/homebrew/bin/gh")
 _DEPLOYMENT_PARAMETER = Path("infra/azure/main.local.bicepparam")
-_IMAGE_PATHS = ("Dockerfile.cloud", "wattracker/")
+# pyproject.toml carries the image's dependencies. check_cloud_deploy_drift.py
+# reports drift in it, so a deploy must be able to re-pin for it.
+_IMAGE_PATHS = ("Dockerfile.cloud", "pyproject.toml")
+_IMAGE_PACKAGE = "wattracker/"
+# The GitHub Deployments environment read by scripts/check_cloud_deploy_drift.py.
+DEPLOYMENT_ENVIRONMENT = "cloud-production"
+RECORD_SCHEMA = 1
 _PARAM_LINE_RE = re.compile(
     rb"(?m)^(?P<prefix>[ \t]*param[ \t]+(?P<name>readImage|syncImage)"
     rb"[ \t]*=[ \t]*)(?P<quote>['\"])(?P<value>[^'\"]*)"
@@ -57,12 +63,17 @@ _IMAGE_REF_IN_LOG_RE = re.compile(
 
 
 def _run_process(
-    command: Sequence[str], *, label: str, cwd: Path = REPOSITORY_ROOT
+    command: Sequence[str],
+    *,
+    label: str,
+    cwd: Path = REPOSITORY_ROOT,
+    input_text: str | None = None,
 ) -> str:
     try:
         result = subprocess.run(
             list(command),
             cwd=cwd,
+            input=input_text,
             capture_output=True,
             text=True,
             check=False,
@@ -76,7 +87,7 @@ def _run_process(
     return result.stdout
 
 
-def _run_gh(args: Sequence[str]) -> str:
+def _run_gh(args: Sequence[str], input_text: str | None = None) -> str:
     if not GH_PATH.is_file() or not os.access(GH_PATH, os.X_OK):
         raise DeployError(
             "GitHub CLI is unavailable at /opt/homebrew/bin/gh; "
@@ -95,7 +106,7 @@ def _run_gh(args: Sequence[str]) -> str:
         raise DeployError(
             "/opt/homebrew/bin/gh is not an arm64 executable; refusing to use another gh"
         )
-    return _run_process([str(GH_PATH), *args], label="GitHub CLI")
+    return _run_process([str(GH_PATH), *args], label="GitHub CLI", input_text=input_text)
 
 
 def _checker_run_gh(args: Sequence[str]) -> str:
@@ -157,11 +168,17 @@ def _changed_paths(published_sha: str, main_sha: str) -> list[str]:
 
 
 def _is_image_path(path: str) -> bool:
-    return path == _IMAGE_PATHS[0] or path.startswith(_IMAGE_PATHS[1])
+    return path in _IMAGE_PATHS or path.startswith(_IMAGE_PACKAGE)
 
 
 def _resolve_published_image(main_sha: str) -> tuple[str, int]:
-    """Resolve, never synthesize, the image from a successful run for main."""
+    """Resolve, never synthesize, the image from a successful run for main.
+
+    This one reads the run's log on purpose. It chooses what to deploy, and only
+    the log ties a digest to the run without trusting the registry: anyone able
+    to push a package could move a tag or forge provenance. An expired log is
+    replaced by publishing main again.
+    """
 
     try:
         records = drift_checker._run_records()
@@ -181,8 +198,13 @@ def _resolve_published_image(main_sha: str) -> tuple[str, int]:
             continue
         try:
             log = _checker_run_gh(["run", "view", str(run_id), "--log"])
-        except DeployError:
-            raise
+        except DeployError as exc:
+            raise DeployError(
+                f"could not read the log of cloud publishing run {run_id}; GitHub deletes "
+                "logs after 90 days. If it has expired, publish main again with "
+                "`/opt/homebrew/bin/gh workflow run cloud-publish.yml --ref main`, wait "
+                "for that run to succeed, and retry"
+            ) from exc
         refs = list(dict.fromkeys(_IMAGE_REF_IN_LOG_RE.findall(log.encode("utf-8"))))
         if len(refs) != 1:
             raise DeployError(
@@ -315,6 +337,111 @@ def _running_commit() -> str:
     return commit
 
 
+def _create_deployment_record(image_commit: str, template_commit: str | None) -> None:
+    """Record a deployment on GitHub. The repository is public: commits only."""
+
+    if not _COMMIT_RE.fullmatch(image_commit) or (
+        template_commit is not None and not _COMMIT_RE.fullmatch(template_commit)
+    ):
+        raise DeployError("refusing to record an invalid commit")
+    base = f"repos/{drift_checker.REPOSITORY}/deployments"
+
+    def post(path: str, body: dict[str, Any]) -> Any:
+        return json.loads(
+            _run_gh(["api", "--method", "POST", path, "--input", "-"], json.dumps(body))
+        )
+
+    try:
+        created = post(base, {
+            "ref": image_commit,
+            "environment": DEPLOYMENT_ENVIRONMENT,
+            "description": "Cloud deployment recorded by scripts/deploy_cloud.py",
+            "payload": {
+                "schema": RECORD_SCHEMA,
+                "image_commit": image_commit,
+                "template_commit": template_commit,
+            },
+            # GitHub defaults to merging the default branch into the ref and to
+            # requiring every commit status; this only records what happened.
+            "auto_merge": False,
+            "required_contexts": [],
+            "transient_environment": False,
+            "production_environment": True,
+        })
+        deployment_id = created.get("id") if isinstance(created, dict) else None
+        if type(deployment_id) is not int or created.get("sha") != image_commit:
+            raise DeployError("GitHub returned an unexpected deployment record")
+        # Without a success status the record is ignored by the drift check.
+        status = post(f"{base}/{deployment_id}/statuses", {
+            "state": "success",
+            "description": "Running commit confirmed",
+            # Keep older records as they are; the newest success is the live one.
+            "auto_inactive": False,
+        })
+        if not isinstance(status, dict) or status.get("state") != "success":
+            raise DeployError("GitHub did not accept the deployment status")
+    except json.JSONDecodeError as exc:
+        raise DeployError("GitHub returned invalid deployment data") from exc
+
+
+def _record_after_deploy(running: str, expected: str, template_commit: str) -> None:
+    """Record a finished deployment, or warn. Never fails the deployment."""
+
+    try:
+        if running != expected:
+            raise DeployError(
+                f"the running commit is {running}, not the expected {expected}; "
+                "the new revision may still be starting"
+            )
+        _create_deployment_record(running, template_commit)
+    except Exception as exc:  # Azure already succeeded; nothing here may undo that.
+        reason = str(exc) if isinstance(exc, DeployError) else type(exc).__name__
+        print(
+            "warning: the cloud deployment succeeded but was NOT recorded on GitHub: "
+            f"{reason}\n"
+            "Until it is recorded, the daily drift check keeps reporting the previous "
+            "deployment. Retry with:\n"
+            "  .venv/bin/python scripts/deploy_cloud.py --record-only "
+            f"--template-commit {template_commit}",
+            file=sys.stderr,
+        )
+        return
+    print(f"recorded the deployment on GitHub ({DEPLOYMENT_ENVIRONMENT})")
+
+
+def _require_on_main(commit: str, label: str) -> None:
+    """Refuse a commit the drift check could not compare with main."""
+
+    try:
+        _main_sha, _ahead, behind = drift_checker.compare_to_main(commit)
+    except drift_checker.DriftError as exc:
+        raise DeployError(f"could not compare the {label} commit with main") from exc
+    if behind:
+        raise DeployError(f"refusing to record: the {label} commit is not on main")
+
+
+def record_only(template_commit: str | None = None) -> int:
+    """Record what is already running, without touching Azure or the pins."""
+
+    if template_commit is not None:
+        template_commit = template_commit.lower()
+        if not _COMMIT_RE.fullmatch(template_commit):
+            raise DeployError("--template-commit must be a full 40-character commit SHA")
+        _require_on_main(template_commit, "template")
+    running = _running_commit()
+    if running == "source":
+        raise DeployError(
+            "refusing to record: the running service reports a source build, not a commit"
+        )
+    _require_on_main(running, "running")
+    _create_deployment_record(running, template_commit)
+    print(
+        f"recorded on GitHub ({DEPLOYMENT_ENVIRONMENT}): running commit {running}; "
+        f"template commit {template_commit or 'unknown'}"
+    )
+    return 0
+
+
 def _validate_cli_value(value: str, label: str) -> str:
     if (
         not isinstance(value, str)
@@ -327,7 +454,13 @@ def _validate_cli_value(value: str, label: str) -> str:
 
 
 def _deploy_existing_pins(
-    parameter_file: Path, resource_group: str, deployment_name: str, *, dry_run: bool
+    parameter_file: Path,
+    resource_group: str,
+    deployment_name: str,
+    *,
+    pinned_commit: str,
+    template_commit: str,
+    dry_run: bool,
 ) -> int:
     """Validate and create with the image pins already in the file.
 
@@ -348,6 +481,7 @@ def _deploy_existing_pins(
     _run_azure_deployment(parameter_file, resource_group, deployment_name)
     running = _running_commit()
     print(f"cloud deployment completed; running commit: {running}")
+    _record_after_deploy(running, pinned_commit, template_commit)
     return 0
 
 
@@ -387,7 +521,8 @@ def deploy(
         if always_deploy:
             print("cloud image is current; --always-deploy keeps the existing image pins")
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, dry_run=dry_run
+                parameter_file, resource_group, deployment_name,
+                pinned_commit=main_sha, template_commit=local_head, dry_run=dry_run,
             )
         print("cloud image is current; no deployment needed")
         return 0
@@ -407,7 +542,9 @@ def deploy(
                 "existing image pins"
             )
             return _deploy_existing_pins(
-                parameter_file, resource_group, deployment_name, dry_run=dry_run
+                parameter_file, resource_group, deployment_name,
+                pinned_commit=initial["published_sha"], template_commit=local_head,
+                dry_run=dry_run,
             )
         print("drift contains no image changes; docs/tests/infra-only drift needs no deployment")
         return 0
@@ -442,11 +579,14 @@ def deploy(
         _run_azure_deployment(parameter_file, resource_group, deployment_name)
         running = _running_commit()
         print(f"cloud deployment completed; running commit: {running}")
-        return 0
     except BaseException:
         if updated and original is not None and mode is not None:
             _atomic_write(parameter_file, original, mode)
         raise
+    # Outside the block above: a recording problem, even Ctrl-C, must not roll
+    # the pins back to an image that is no longer deployed.
+    _record_after_deploy(running, main_sha, local_head)
+    return 0
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -456,7 +596,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _ArgumentParser(description=__doc__)
-    parser.add_argument("parameter_file", type=Path)
+    parser.add_argument("parameter_file", type=Path, nargs="?")
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP", ""))
     parser.add_argument("--deployment-name", default="wattracker-cloud")
     parser.add_argument("--dry-run", action="store_true")
@@ -468,8 +608,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             "keeping the existing pins (used by scripts/migrate_budget_hook.py)"
         ),
     )
+    parser.add_argument(
+        "--record-only",
+        action="store_true",
+        help=(
+            "record the commit that is running now as a GitHub deployment, without "
+            "touching Azure (first-time setup, or after deploying by hand)"
+        ),
+    )
+    parser.add_argument(
+        "--template-commit",
+        metavar="SHA",
+        help=(
+            "with --record-only: the commit whose infra/azure template was last "
+            "deployed; omit it when that is not known"
+        ),
+    )
     try:
         args = parser.parse_args(argv)
+        if args.record_only:
+            if args.parameter_file or args.dry_run or args.always_deploy:
+                raise DeployError("--record-only accepts only --template-commit")
+            return record_only(args.template_commit)
+        if args.template_commit is not None:
+            raise DeployError("--template-commit is only for --record-only")
+        if args.parameter_file is None:
+            raise DeployError("the deployment parameter file is required")
         if not args.resource_group:
             raise DeployError("resource group is required via --resource-group or RESOURCE_GROUP")
         return deploy(
