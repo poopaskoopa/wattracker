@@ -1516,9 +1516,152 @@ def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
     page.wait_for_selector("#rideDoneDialog[open]", timeout=20_000)
     assert page.locator("#rideDoneRate").is_hidden()
     assert "Simulated" in page.locator("#rideDoneStatus").inner_text()
+    assert "nothing was saved" in page.locator("#rideDoneStatus").inner_text()
+    summary = page.locator("#rideDoneSummary").inner_text()
+    assert "simulated" in summary
+    assert "ridden" not in summary and "saved" not in summary
+    assert page.locator("#rideDoneActivityLink").is_hidden()
     page.keyboard.press("Escape")
     page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
     _assert_clean(console_errors, "/ride sim finish")
+
+
+# A ride socket with no server behind it, so a simulation and a real ride can
+# each be held open, stopped and closed in turn on the same page.
+_FAKE_RIDE_SOCKET_JS = """
+(() => {
+    const Native = window.WebSocket;
+    window.__rideSockets = [];
+    function Fake(url) {
+        this.url = url;
+        this.readyState = Native.OPEN;
+        this.sent = [];
+        window.__rideSockets.push(this);
+    }
+    Fake.prototype.send = function (data) { this.sent.push(data); };
+    Fake.prototype.close = function () {
+        if (this.readyState === Native.CLOSED) return;
+        this.readyState = Native.CLOSED;
+        if (this.onclose) this.onclose({});
+    };
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Fake[k] = Native[k]; });
+    window.WebSocket = Fake;
+})();
+"""
+
+_REAL_STOP_WORDING = (
+    "End the ride now?",
+    "The rest of the workout is discarded and the ride is saved.",
+    "Finishing the ride and saving...",
+)
+_SIM_STOP_WORDING = (
+    "End the simulation now?",
+    "The simulation ends here. Nothing is saved.",
+    "Ending the simulation...",
+)
+
+
+@pytest.mark.parametrize("native_dialog", [True, False])
+def test_ride_stop_wording_says_whether_the_ride_is_saved(
+    page, live_server, console_errors, monkeypatch, native_dialog
+):
+    """Stopping a simulation must not promise a save, and a real ride started
+    afterwards on the same page must get its own wording back."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    confirms = []
+    page.on("dialog", lambda d: (confirms.append(d.message), d.accept()))
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    if not native_dialog:
+        page.evaluate(
+            "document.getElementById('endRideDialog').showModal = undefined")
+
+    rides = [
+        ("#simBtn", True, _SIM_STOP_WORDING),
+        ("#connectBtn", False, _REAL_STOP_WORDING),
+        ("#simBtn", True, _SIM_STOP_WORDING),
+    ]
+    for start, simulated, (title, text, status) in rides:
+        page.click(start)
+        page.wait_for_selector("#stopBtn:not([disabled])")
+        assert page.evaluate(
+            "window.__rideSockets.at(-1).url.includes('sim=1')") is simulated
+        page.click("#stopBtn")
+        if native_dialog:
+            page.wait_for_selector("#endRideDialog[open]")
+            assert page.locator("#endRideDialogTitle").inner_text() == title
+            assert page.locator("#endRideDialogText").inner_text() == text
+            page.click("#endRideConfirmBtn")
+        page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+        assert page.locator("#connectionStatus").inner_text() == status
+        page.evaluate("window.__rideSockets.at(-1).close()")
+        page.wait_for_selector("#stopBtn[disabled]")
+    expected = [] if native_dialog else [
+        f"{title} {text}" for _start, _sim, (title, text, _status) in rides]
+    assert confirms == expected
+    _assert_clean(console_errors, "/ride stop wording")
+
+
+@pytest.mark.parametrize("first, wording", [
+    ("#simBtn", _SIM_STOP_WORDING),
+    ("#connectBtn", _REAL_STOP_WORDING),
+])
+def test_ride_stop_dialog_does_not_outlive_the_ride_it_asked_about(
+    page, live_server, console_errors, monkeypatch, first, wording
+):
+    """A stop dialog left open while a queued connection takes over must close
+    without ending the new ride, so its answer and wording cannot carry over."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+
+    def deliver(frame):
+        page.evaluate(
+            "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+            frame)
+
+    connected = {"status": "connected", "devices": {"power": "FakePM"},
+                 "erg_available": False, "erg_enabled": False, "warnings": []}
+    running = {"status": "running", "elapsed": 5, "power": 180,
+               "target_watts": 100, "segment_index": 0, "segment_count": 3,
+               "progress": 0.1, "intensity_bias": 1}
+
+    page.click(first)
+    if first == "#connectBtn":
+        deliver(connected)
+    deliver(running)
+    page.click("#connectBtn")
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogText").inner_text() == wording[1]
+
+    # The first ride's socket closes and the queued connection opens.
+    page.evaluate("window.__rideSockets.at(-1).close()")
+    page.wait_for_function("() => window.__rideSockets.length === 2")
+    deliver(connected)
+    deliver(running)
+    page.wait_for_selector("#endRideDialog:not([open])", state="attached")
+    assert page.evaluate("window.__rideSockets[1].sent") == []
+    assert page.evaluate("window.__rideSockets[1].readyState") == 1
+    assert page.locator("#rStatus").inner_text() == "running"
+
+    # Asking again is about the real ride, and does end it.
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogTitle").inner_text() == _REAL_STOP_WORDING[0]
+    assert page.locator("#endRideDialogText").inner_text() == _REAL_STOP_WORDING[1]
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets[1].sent.length === 1")
+    assert json.loads(page.evaluate("window.__rideSockets[1].sent[0]")) == {
+        "action": "stop"}
+    _assert_clean(console_errors, "/ride stop dialog across a handover")
 
 
 # The ride socket is the only way a "connected" frame reaches the page, and a
