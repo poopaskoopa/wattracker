@@ -466,9 +466,10 @@ Do this for one rider at a time, and finish it before you invite the next.
      invitation. The second report comes within 30 minutes; if it does not, ask. A time
      appeared: go to step 6. Still `Never`, or no answer: use the table below.
    - **A different time than before the click:** go to step 6.
-6. Proven by [Rule 1](#rule-1)? Replace "not proven" with the new handle and the number of
-   rows, and save this list: you cannot list while the cloud is off. Now
-   [Rule 3](#rule-3) lets you revoke the handle it replaced, if there was one.
+6. Proven by [Rule 1](#rule-1)? Replace "not proven", and any "unknown" note for that
+   handle, with the new handle and the number of rows, and save this list: you cannot list
+   while the cloud is off. Now [Rule 3](#rule-3) lets you revoke the handle it replaced, if
+   there was one.
 
 **Not proven?** Find what happened. For a line that says "Invitation expired", list again
 after it has expired and use that list:
@@ -476,10 +477,10 @@ after it has expired and use that list:
 | What you see (use the first line that fits) | What to do |
 |---|---|
 | More new handles than the invitations you sent since the list in step 2 | Someone else can invite. Treat it as a [leaked operator token](#if-the-operator-token-leaks). |
-| No error, one new handle, but still `Never` after 30 minutes | Send no new invitation yet. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait up to 30 minutes more: when a time appears, go back to step 6. If none does, or it cannot be fixed, use the lines below: the invitation has expired by then. Start again only once the cause is fixed, because every try can use another row. |
+| No error, **Enrolled**, one new handle, but still `Never` after 30 minutes | Send no new invitation yet. The rider checks **Status** and the internet connection. If **Status** says `Disabled`, tick **Enable cloud sync** and save, with the invitation box empty. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait up to 30 minutes more: when a time appears, go back to step 6. If none does, or it cannot be fixed, use the lines below: the invitation has expired by then. Start again only once the cause is fixed, because every try can use another row. |
 | An error, **Not enrolled**, the same old time, no new handle, or the rider is not sure, and the 15 minutes are not over | The rider may enter the **same** invitation again. After the same old time, first check that the invitation box is filled in and that the build includes [#541](https://github.com/poopaskoopa/wattracker/pull/541). That is a new attempt with a new first report: go back to step 5 and judge only that one, but still compare with the list from step 2. If it fails too, wait until the 15 minutes are over and use a line below. |
 | Invitation expired, no new handle | Nothing changed. Start again at step 1. |
-| Invitation expired, one new handle | Note it as "unknown" under this attempt. It may be this rider's, or a stranger's who used the invitation. Start again at step 1. |
+| Invitation expired, one new handle | Note it as "unknown" under this attempt. It may be this rider's, or a stranger's who used the invitation. If the old time had not changed, first make sure the build includes [#541](https://github.com/poopaskoopa/wattracker/pull/541). Then start again at step 1. |
 | Two or more new handles, but no more than the invitations you sent | Note them all as "unknown" under every rider who was enrolling. Let every invitation expire, then start again at step 1, one rider at a time. |
 
 An unknown handle counts as a row. If there is no room to start again, leave everything as
