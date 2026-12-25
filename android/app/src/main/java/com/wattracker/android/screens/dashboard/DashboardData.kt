@@ -9,6 +9,7 @@ import com.wattracker.android.cloud.PowerCurve
 import com.wattracker.android.cloud.RiderProfile
 import com.wattracker.android.cloud.TrainingState
 import com.wattracker.android.screens.PublishedTime
+import java.time.Instant
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -52,6 +53,12 @@ data class DashboardData(
     val source: CloudSnapshot.Source,
     val asOf: Long,
 ) {
+    private var preParsedDates: List<Date?>? = null
+
+    private val parsedLoadDates: List<Date?> by lazy {
+        preParsedDates ?: loadPoints.map { parseDate(it.date) }
+    }
+
     companion object {
         /**
          * The recent-rides order. Stores hand activities back sorted by object
@@ -68,7 +75,13 @@ data class DashboardData(
                 .mapNotNull { (it.payload as? CloudPayload.Activity)?.value }
                 .sortedWith(newestFirst)
 
-        fun fromSnapshot(snapshot: CloudSnapshot): DashboardData {
+        fun fromSnapshot(snapshot: CloudSnapshot): DashboardData =
+            fromSnapshot(snapshot, ::parseDate)
+
+        internal fun fromSnapshot(
+            snapshot: CloudSnapshot,
+            dateParser: (String?) -> Date?,
+        ): DashboardData {
             var profile: RiderProfile? = null
             var training: TrainingState? = null
             var curve: PowerCurve? = null
@@ -87,17 +100,22 @@ data class DashboardData(
                 }
             }
 
-            val sortedPoints = points.sortedWith { lhs, rhs ->
-                val leftDate = parseDate(lhs.date)
-                val rightDate = parseDate(rhs.date)
+            // Pre-parse each point once before sorting and retain the parsed dates
+            // for `latestLoadPoint` and `points(window)` (#589 H25).
+            val keyed = points.map { it to dateParser(it.date) }
+            val sortedKeyed = keyed.sortedWith { lhs, rhs ->
+                val leftDate = lhs.second
+                val rightDate = rhs.second
                 when {
                     leftDate != null && rightDate != null -> leftDate.compareTo(rightDate)
                     leftDate != null -> -1
                     rightDate != null -> 1
-                    else -> (lhs.date ?: "").compareTo(rhs.date ?: "")
+                    else -> (lhs.first.date ?: "").compareTo(rhs.first.date ?: "")
                 }
             }
 
+            val sortedPoints = sortedKeyed.map { it.first }
+            val sortedDates = sortedKeyed.map { it.second }
             val sortedActivities = activities.sortedWith(newestFirst)
 
             return DashboardData(
@@ -108,26 +126,35 @@ data class DashboardData(
                 activities = sortedActivities,
                 source = snapshot.source,
                 asOf = snapshot.asOf,
-            )
+            ).apply {
+                preParsedDates = sortedDates
+            }
         }
 
         /**
          * A published date or timestamp as an instant, or null when this
          * client will not read it.
          *
-         * [PublishedTime] does the reading. The `SimpleDateFormat` list this
-         * replaces mis-scaled a microsecond fraction (`.123456` read as
-         * 123,456 ms) and accepted the readable prefix of a form it could
-         * not finish, and either mistake moves a load point across the
-         * window's cutoff -- which is why the window is measured from the
-         * newest load point rather than from the clock.
-         *
-         * The date-only arm is [PublishedTime.parseDay]: `load_point` objects
-         * are dated a day at a time, and `load_point` dates are the ones that
-         * set the chart's window.
+         * 10-character date-only values (`YYYY-MM-DD`) go straight to
+         * [PublishedTime.parseDay] so they never throw and catch timestamp
+         * parse exceptions on the hot path (#589 H25).
          */
         fun parseDate(value: String?): Date? =
-            (PublishedTime.parse(value) ?: PublishedTime.parseDay(value))?.let(Date::from)
+            parseDateWith(value, PublishedTime::parse, PublishedTime::parseDay)
+
+        internal fun parseDateWith(
+            value: String?,
+            parseTimestamp: (String?) -> Instant?,
+            parseDay: (String?) -> Instant?,
+        ): Date? {
+            if (value.isNullOrBlank()) return null
+            val instant = if (value.length == 10) {
+                parseDay(value)
+            } else {
+                parseTimestamp(value) ?: parseDay(value)
+            }
+            return instant?.let(Date::from)
+        }
 
         fun formatNumber(value: Double?, suffix: String = ""): String {
             if (value == null || !value.isFinite()) return "—"
@@ -159,9 +186,21 @@ data class DashboardData(
 
     /** The newest usable load record. */
     val latestLoadPoint: LoadPoint?
-        get() = loadPoints
-            .filter { parseDate(it.date) != null && (it.ctl != null || it.atl != null || it.tsb != null) }
-            .maxByOrNull { parseDate(it.date)?.time ?: 0L }
+        get() {
+            val dates = parsedLoadDates
+            var bestPoint: LoadPoint? = null
+            var bestTime = Long.MIN_VALUE
+            for (i in loadPoints.indices) {
+                val point = loadPoints[i]
+                val date = dates[i] ?: continue
+                if (point.ctl == null && point.atl == null && point.tsb == null) continue
+                if (bestPoint == null || date.time > bestTime) {
+                    bestPoint = point
+                    bestTime = date.time
+                }
+            }
+            return bestPoint
+        }
 
     val currentCTL: Double?
         get() = training?.ctl ?: latestLoadPoint?.ctl
@@ -194,15 +233,26 @@ data class DashboardData(
      * Filters load points for the selected window relative to the newest point's date in snapshot.
      */
     fun points(window: LoadWindow): List<LoadPoint> {
-        val latestDate = loadPoints.mapNotNull { parseDate(it.date) }.maxOrNull() ?: return emptyList()
+        val dates = parsedLoadDates
+        var latestDate: Date? = null
+        for (date in dates) {
+            if (date != null && (latestDate == null || date > latestDate)) {
+                latestDate = date
+            }
+        }
+        val newest = latestDate ?: return emptyList()
         val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-            time = latestDate
+            time = newest
             add(Calendar.DAY_OF_YEAR, -window.days)
         }
         val cutoff = cal.time
-        return loadPoints.filter { point ->
-            val date = parseDate(point.date) ?: return@filter false
-            date >= cutoff && date <= latestDate
+        val result = ArrayList<LoadPoint>(loadPoints.size)
+        for (i in loadPoints.indices) {
+            val date = dates[i] ?: continue
+            if (date >= cutoff && date <= newest) {
+                result.add(loadPoints[i])
+            }
         }
+        return result
     }
 }
