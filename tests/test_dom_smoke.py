@@ -1516,6 +1516,11 @@ def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
     page.wait_for_selector("#rideDoneDialog[open]", timeout=20_000)
     assert page.locator("#rideDoneRate").is_hidden()
     assert "Simulated" in page.locator("#rideDoneStatus").inner_text()
+    assert "nothing was saved" in page.locator("#rideDoneStatus").inner_text()
+    summary = page.locator("#rideDoneSummary").inner_text()
+    assert "simulated" in summary
+    assert "ridden" not in summary and "saved" not in summary
+    assert page.locator("#rideDoneActivityLink").is_hidden()
     page.keyboard.press("Escape")
     page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
     _assert_clean(console_errors, "/ride sim finish")

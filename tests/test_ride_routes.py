@@ -775,23 +775,25 @@ def test_ride_requires_auth(client):
     assert client.get("/ride", follow_redirects=False).status_code == 303
 
 
-def test_ride_ws_simulation_streams_and_saves(client):
+def test_ride_ws_simulation_streams_without_saving(client):
     _register(client)
     with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
         frames = _drain_until_close(ws)
     assert frames, "expected streamed frames"
     assert frames[-1]["status"] == "finished"
     assert any(f.get("target_watts", 0) > 0 for f in frames)
-    # A ride activity was recorded for the user.
+    # The page reads this to skip the RPE prompt for a simulation.
+    assert frames[-1]["simulated"] is True
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    # A preview of the ride screen is not a ride (#602).
     uid = db.get_user_by_username("rider")["id"]
-    assert len(db.list_activities(uid)) == 1
+    assert db.list_activities(uid) == []
 
 
-def test_ride_ws_selected_plan_workout_links_saved_activity(client):
-    _register(client)
-    uid = db.get_user_by_username("rider")["id"]
+def _add_one_minute_workout(uid):
     plan_id = db.create_plan(uid, "Ride selection", "2026-07-10", 1)
-    workout_id = db.add_plan_workout(
+    return db.add_plan_workout(
         plan_id,
         uid,
         "2026-07-10",
@@ -802,12 +804,68 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
         "<workout_file/>",
     )
 
+
+def _simulate_workout(client, workout_id):
     with client.websocket_connect(
         f"/ride/ws?sim=1&workout_id={workout_id}"
     ) as ws:
-        first = ws.receive_json()
-        assert first["status"] == "workout"
-        frames = _drain_until_close(ws)
+        assert ws.receive_json()["status"] == "workout"
+        return _drain_until_close(ws)
+
+
+def _ride_on_faked_sensors(client, monkeypatch, query):
+    """Pedal briefly on faked hardware, stop, and return the ride's frames."""
+    _patch_real_ride(
+        monkeypatch, bledevices.SimulatedTrainer(), [150] * 10 + [0] * 10
+    )
+    with client.websocket_connect(f"/ride/ws?{query}") as ws:
+        assert _receive_after_workout(ws)["status"] == "connected"
+        return _drain_until_close(ws)
+
+
+def test_ride_ws_simulated_plan_workout_stays_incomplete(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+    ftp_before = db.ftp_history_list(uid)
+
+    frames = _simulate_workout(client, workout_id)
+
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["workout_id"] == workout_id
+    assert frames[-1]["activity_id"] is None
+    assert db.get_plan_workout(uid, workout_id)["completed_activity_id"] is None
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
+def test_ride_ws_real_ride_links_after_simulating_the_same_workout(
+    client, monkeypatch
+):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    _simulate_workout(client, workout_id)
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
+
+    activity_id = frames[-1]["activity_id"]
+    assert activity_id is not None
+    assert [a["id"] for a in db.list_activities(uid)] == [activity_id]
+    linked = db.get_plan_workout(uid, workout_id)
+    assert linked["completed_activity_id"] == activity_id
+
+
+def test_ride_ws_selected_plan_workout_links_saved_activity(client, monkeypatch):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
 
     assert frames[-1]["status"] == "finished"
     assert frames[-1]["workout_id"] == workout_id
@@ -816,18 +874,19 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
     assert linked["completed_activity_id"] == frames[-1]["activity_id"]
 
 
-def test_ride_ws_finished_frame_can_be_rated_right_away(client):
+def test_ride_ws_finished_frame_can_be_rated_right_away(client, monkeypatch):
     # The post-ride prompt posts the finished frame's activity_id straight to
     # the activity RPE route; the response carries the recalculation report.
     _register(client)
     uid = db.get_user_by_username("rider")["id"]
-    with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
-        frames = _drain_until_close(ws)
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, "type=endurance&minutes=30"
+    )
     final = frames[-1]
     assert final["status"] == "finished"
     assert final["started"] is True
-    # The page reads this to skip the RPE prompt for a simulation.
-    assert final["simulated"] is True
+    # A real ride must not carry the flag that skips the RPE prompt.
+    assert "simulated" not in final
     assert final["activity_id"] is not None
 
     response = client.post(

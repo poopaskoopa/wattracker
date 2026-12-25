@@ -2658,7 +2658,7 @@
         exitChartFullscreen();
         var parts = [];
         if (st.name) parts.push(st.name);
-        parts.push(fmt(st.elapsed) + " ridden");
+        parts.push(fmt(st.elapsed) + (st.simulated ? " simulated" : " ridden"));
         document.getElementById("rideDoneSummary").textContent =
             parts.join(" \u00b7 ") + (st.activity_id != null ? " \u00b7 saved" : "");
         var rate = document.getElementById("rideDoneRate");
@@ -2676,7 +2676,7 @@
         }
         if (st.simulated) {
             rate.hidden = true;
-            setLive(status, "Simulated rides are not rated, so FTP is left alone.", null);
+            setLive(status, "Simulated ride: nothing was saved.", null);
             document.getElementById("rideDoneSkipBtn").textContent = "Done";
         } else if (st.activity_id == null) {
             rate.hidden = true;
