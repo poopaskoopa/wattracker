@@ -164,8 +164,9 @@ mkdir -p ~/.wattracker/backups
 cp "/Volumes/BACKUP/wattracker-YYYYMMDD-HHMMSS-daily.db" ~/.wattracker/backups/
 ```
 
-Without #542, restoring an old backup into a full `backups/` folder can delete
-that backup instead of restoring it.
+**Check your build first,** [as above](#install): it must include #542. Without it,
+a restore can delete the backup you chose, or lose data if WatTracker is open. Quit
+WatTracker fully, and do not reopen it until the restore finishes.
 
 List the backups with the macOS app:
 
@@ -188,16 +189,28 @@ The tool first saves any database it is about to replace.
 not move any files. Quit WatTracker, run `./stop.sh` if you used `./start.sh`,
 close anything else that has the database open, and try again.
 
-**Only if it says `pre-restore backup failed`,** the current database is probably
-damaged. With WatTracker quit, move it aside, list the backups again because the numbers
-can change, then restore:
+**If it says `pre-restore backup failed`,** read the rest of the line:
+
+- `database or disk is full`: free some space (about three times the size of the
+  database) and try again.
+- `Permission denied` or `disk I/O error`: fix access to the data folder, or check
+  the disk, and try again.
+- `malformed` or `not a database`: the current database is damaged. With WatTracker
+  quit, move it aside, list the backups again because the numbers can change, then
+  restore:
 
 ```sh
 d=~/.wattracker/damaged-$(date +%Y%m%d%H%M%S)
 mkdir "$d" && mv ~/.wattracker/wattracker.db* "$d"/
 ```
 
-Ignore any new `pre-restore` entry of 0 B.
+**If it says `different page size`,** move the current database aside with the same
+commands, then restore.
+
+**If it says `the final check failed`,** or that it cannot tell whether the restore
+worked, do not open WatTracker. The previous database is saved as the `pre-restore`
+backup it names. Check the disk and free space, list the backups again because the
+numbers have changed, then restore again.
 
 #### Windows commands
 
@@ -226,7 +239,8 @@ Copy-Item "E:\wattracker-YYYYMMDD-HHMMSS-daily.db" "$HOME\.wattracker\backups"
 & "$env:LOCALAPPDATA\Programs\wattracker\wattracker-restore.exe" --restore 1
 ```
 
-Move a damaged database aside, only after `pre-restore backup failed`:
+Move the current database aside, only when the message says the database is damaged
+(`malformed` or `not a database`) or has a different page size:
 
 ```powershell
 $d = "$HOME\.wattracker\damaged-$(Get-Date -Format yyyyMMddHHmmss)"
