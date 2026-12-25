@@ -419,9 +419,10 @@ expired and a complete list shows no new handle, that attempt changed nothing: i
 <a id="rule-3"></a>**Rule 3. Revoke only these:**
 
 - **A proven handle in your notes,** if Rule 2 lets you use them: one the rider has since
-  replaced, the one a missing device used, or the one a computer you no longer use had,
-  once any replacement computer is proven. The list does not have to show it. An unknown
-  handle may go only under the next two points.
+  replaced, the one a missing device used, or the one a computer you no longer use had.
+  For a computer you no longer use, first wait until its replacement is proven, if it has
+  one. The list does not have to show the handle. An unknown handle may go only under the
+  next two points.
 - **For a missing device, if Rule 2 lets you use its rider's notes, also every unknown
   handle from their attempts.** If other riders were enrolling at the same time, only once
   each of them has a later proven attempt. Until then, contain it.
@@ -465,8 +466,8 @@ Do this for one rider at a time, and finish it before you invite the next.
 | What you see (use the first line that fits) | What to do |
 |---|---|
 | More new handles than the invitations you sent since the list in step 2 | Someone else can invite. Treat it as a [leaked operator token](#if-the-operator-token-leaks). |
-| No error, but still `Never` | Send no new invitation. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait: when a time appears, go back to step 6. If **Enrollment** says **Not enrolled**, count it as an error instead. |
-| An error, and the 15 minutes are not over | The rider may enter the **same** invitation again. That is a new attempt: judge only that one, but still compare with the list from step 2. If it fails too, use a line below. |
+| No error, but still `Never` | Send no new invitation. Note the new handle as "unknown" meanwhile. The rider checks **Status** and the internet connection. `cloud sync failed (403)` or `(503)` can mean that the [budget](#kill-switch) paused uploads. Fix that and wait: when a time appears, go back to step 6. If it cannot be fixed, wait until the invitation has expired and use the lines below. If **Enrollment** says **Not enrolled**, count it as an error instead. |
+| An error, or the rider is not sure, and the 15 minutes are not over | The rider may enter the **same** invitation again. That is a new attempt: judge only that one, but still compare with the list from step 2. If it fails too, use a line below. |
 | Invitation expired, no new handle | Nothing changed. Start again at step 1. |
 | Invitation expired, one new handle | Note it as "unknown" under this attempt. It may be this rider's, or a stranger's who used the invitation. Start again at step 1. |
 | Two or more new handles, but no more than the invitations you sent | Note them all as "unknown" under every rider who was enrolling. Let every invitation expire, then start again at step 1, one rider at a time. |
@@ -1005,19 +1006,24 @@ rider's desktop made the code, so there is no user ID to re-enter.
 
 Do this first. Until it is cut off, the phone can keep reading that rider's data.
 
-- **This desktop has not enrolled again, or tried to, since that phone was paired:** on
-  the desktop, open **Settings > Cloud sync > Refresh paired devices**, then **Revoke**
-  beside the phone. This works even with sync turned off. It must say `Paired device
-  revoked.` If two entries have the same name, revoke both.
+- **The phone was paired from this desktop, which has not enrolled again, or tried to,
+  since then:** on the desktop, open **Settings > Cloud sync > Refresh paired devices**,
+  then **Revoke** beside the phone. This works even with sync turned off. It must say
+  `Paired device revoked.` If two entries have the same name, revoke both, then pair the
+  phone you still have again.
 - **The computer is missing, the desktop enrolled again or you are not sure, it does not
   list the phone, or revoking fails:** only the cloud's owner can cut it off. A phone with
   the same name in the list may be a different one. Call them now. **Owner:**
   - **Your notes cover every attempt of that rider, and [Rule 2](#rule-2) lets you use
     them:** run `admin revoke-installation HANDLE` for the handle the phone was paired
-    under. If any attempt of theirs was never proven, or you are unsure which handle it
-    was, revoke **all** of theirs, including every unknown handle from their attempts. If
-    an unknown one came from a time when several riders were enrolling, contain it
-    instead, unless every one of those riders now has a later proven attempt.
+    under. If any attempt of theirs that added a handle was never proven, or you are
+    unsure which handle it was, revoke **all** of theirs, including every unknown handle
+    from their attempts. If an unknown one came from a time when several riders were
+    enrolling, contain it instead, unless every one of those riders now has a later proven
+    attempt.
+
+    If this person uses more than one computer or WatTracker account and you are not sure
+    which one paired the phone, do this for **all** of them.
 
     For a missing **computer**, do this for **every** WatTracker account on it.
 
