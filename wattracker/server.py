@@ -3276,7 +3276,7 @@ def create_app() -> FastAPI:
             "error": error,
             "needs_confirmation": True,
             **{key: state[key] for key in (
-                "ride_date", "current_ftp", "current_date", "current_set_at",
+                "set_since", "ride_date", "current_ftp", "current_date", "current_set_at",
                 "ftp_version",
             )},
         }, status_code=409)

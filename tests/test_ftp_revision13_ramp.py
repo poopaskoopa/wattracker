@@ -117,6 +117,7 @@ def test_same_day_manual_ftp_after_ramp_requires_confirmation(client, clock):
     assert body == {
         "error": "This test is from 2026-12-22; your FTP was set to 280 W since.",
         "needs_confirmation": True,
+        "set_since": True,
         "ride_date": "2026-12-22",
         "current_ftp": 280.0,
         "current_date": "2026-12-22",
@@ -488,9 +489,10 @@ if dom is None:
     def test_ramp_dialog_handles_repeated_409_responses():
         pass
 else:
-    def _conflict(watts, version):
+    def _conflict(watts, version, set_since=True):
         return {"status": 409, "body": {
-            "error": "x", "needs_confirmation": True, "ride_date": "2026-07-01",
+            "error": "x", "needs_confirmation": True, "set_since": set_since,
+            "ride_date": "2026-07-01",
             "current_ftp": watts, "current_date": "2026-08-29",
             "current_set_at": "2026-08-29T12:00:00", "ftp_version": version}}
 
@@ -566,6 +568,31 @@ else:
         assert page.locator("#rampTestNotice").inner_text().startswith(
             "FTP set to 212 W on 2026-08-29.")
         dom._assert_clean(console_errors, "/ride repeated ramp 409s")
+
+    @pytest.mark.browser
+    @pytest.mark.parametrize("watts, ftp", [(280, "Your FTP is 280 W. "), (None, "")])
+    def test_ramp_dialog_does_not_claim_an_ftp_was_set_since(
+            page, live_server, console_errors, watts, ftp):  # noqa: F811
+        """A weekly check landing mid-request moves the record, not the FTP."""
+        dom._finish_ramp(page, live_server, [
+            _conflict(watts, 7, set_since=False),
+            {"status": 200, "body": {"ftp": 211.5, "date": "2026-08-29",
+                                     "ride_date": "2026-08-29"}},
+        ])
+        status = page.locator("#rampTestStatus")
+        accept = page.locator("#rampTestAcceptBtn")
+        accept.click()
+        status.filter(has_text="record changed").wait_for()
+        assert status.inner_text() == (
+            f"Not saved: your FTP record changed. {ftp}Use this result?")
+        assert accept.inner_text() == "Use this FTP"
+        accept.click()
+        page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+        assert page.evaluate("window.__rampAcceptRequests") == [
+            {"activity_id": 42},
+            {"activity_id": 42, "confirm_older": True, "ftp_version": 7},
+        ]
+        dom._assert_clean(console_errors, "/ride ramp 409 without a newer FTP")
 
     @pytest.mark.browser
     def test_ramp_dialog_ignores_a_409_that_outlives_it(

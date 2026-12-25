@@ -2579,16 +2579,23 @@
                 // Nothing was saved. Ask before replacing a newer FTP - again
                 // if it changed after the last time, so what the rider
                 // confirms is always the FTP they were just shown.
-                setLive(status, (request.confirm_older
+                // Only an FTP set after the test makes this the older result; a
+                // weekly check landing meanwhile moves the record, not the FTP.
+                var older = data.set_since !== false && data.current_ftp != null;
+                setLive(status, (request.confirm_older || !older
                         ? "Not saved: your FTP record changed. " : "")
-                    + "This test is from " + data.ride_date
-                    + "; your FTP was set to " + Math.round(data.current_ftp)
-                    + " W since. Use the older result anyway?", "working");
+                    + (older
+                        ? "This test is from " + data.ride_date
+                            + "; your FTP was set to " + Math.round(data.current_ftp)
+                            + " W since. Use the older result anyway?"
+                        : (data.current_ftp != null
+                            ? "Your FTP is " + Math.round(data.current_ftp) + " W. "
+                            : "") + "Use this result?"), "working");
                 rampTestConfirm = {
                     activityId: request.activity_id,
                     ftpVersion: data.ftp_version
                 };
-                accept.textContent = "Use the older result";
+                accept.textContent = older ? "Use the older result" : "Use this FTP";
                 accept.disabled = false;
                 return;
             }
