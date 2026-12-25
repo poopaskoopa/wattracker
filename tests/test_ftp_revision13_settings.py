@@ -97,7 +97,10 @@ def _state(uid):
 
 
 def _set(client, watts):
-    client.post("/profile/ftp", data={"ftp": str(watts)})
+    client.post("/profile/ftp", data={
+        "ftp": str(watts),
+        "ftp_original": str(db.get_user_settings(client.uid).get("ftp") or ""),
+        "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0)})
     assert importer.training_ftp(client.uid) == watts
 
 
@@ -484,7 +487,9 @@ def _rival(client, kind):
                 "ftp_version": asked.json()["ftp_version"],
             }).status_code == 200
         else:
-            client.post("/profile/ftp", data={"ftp": "265"})
+            client.post("/profile/ftp", data={
+                "ftp": "265", "ftp_original": "250",
+                "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
         return _state(uid)
     return commit
 

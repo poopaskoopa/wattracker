@@ -343,7 +343,9 @@ def test_profile_ftp_save_validation_no_reset_and_isolation(client):
     assert 'value="250.5"' in client.get("/profile").text
 
     saved = client.post(
-        "/profile/ftp", data={"ftp": "275", "action": "save"},
+        "/profile/ftp", data={
+            "ftp": "275", "action": "save", "ftp_original": "250.5",
+            "ftp_version": str(db.latest_ftp_check_id(alice) or 0)},
         follow_redirects=False,
     )
     assert saved.status_code == 303 and saved.headers["location"] == "/profile?saved=ftp"
@@ -385,7 +387,9 @@ def test_ftp_override_set_and_change_refreshes_profile(client):
     uid = _register(client, "ftp-refresh")
     client.post("/profile/ftp", data={"ftp": "280", "action": "save"})
     assert profile_store.for_user(uid).ftp == pytest.approx(280)
-    client.post("/profile/ftp", data={"ftp": "245", "action": "save"})
+    client.post("/profile/ftp", data={
+        "ftp": "245", "action": "save", "ftp_original": "280",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     assert profile_store.for_user(uid).ftp == pytest.approx(245)
 
 

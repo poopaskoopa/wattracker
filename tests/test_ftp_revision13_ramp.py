@@ -487,7 +487,9 @@ def test_confirmed_ramp_rejects_changed_ftp_version(client):
     client.post("/profile/ftp", data={"ftp": "245"})
     refused = _accept(client, ride_id)
     assert refused.json()["current_ftp"] == 245
-    client.post("/profile/ftp", data={"ftp": "280"})
+    client.post("/profile/ftp", data={
+        "ftp": "280", "ftp_original": "245",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     before = _snapshot(uid)
     stale = _confirm(client, ride_id, refused)
     body = _assert_refused(stale, uid, before, current_ftp=280)

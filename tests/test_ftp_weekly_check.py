@@ -551,7 +551,9 @@ def test_manual_ftp_overwrites_and_resets_weekly_clock(client):
     six_days_ago = utc_now() - dt.timedelta(days=6)
     _check(client.uid, "up", 247.0, checked=six_days_ago)
     assert ftp_check.weekly_check_due(client.uid, utc_now() + dt.timedelta(days=1))
-    client.post("/profile/ftp", data={"ftp": "255"})
+    client.post("/profile/ftp", data={
+        "ftp": "255", "ftp_original": "240",
+        "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0)})
     assert float(importer.scoring_ftp(client.uid)) == 255.0
     latest = db.latest_ftp_check(client.uid)
     assert latest["kind"] == "reset" and latest["current_ftp"] == 255.0
@@ -639,7 +641,10 @@ def test_manual_ftp_during_the_estimate_discards_the_check(
     seen = []
 
     def change_ftp():
-        r = client.post("/profile/ftp", data={"ftp": "255"}, follow_redirects=False)
+        r = client.post("/profile/ftp", data={
+            "ftp": "255", "ftp_original": "240",
+            "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0),
+        }, follow_redirects=False)
         assert r.status_code == 303
         seen.append(_rows(client.uid))
     _during_estimate(monkeypatch, change_ftp)
@@ -690,7 +695,12 @@ def test_check_landing_just_before_an_ftp_save_is_retired(
         landed.append(ftp_check.run_weekly_check(client.uid, now))
         return real(*args, **kwargs)
     monkeypatch.setattr(db, "set_rider_ftp", save)
-    client.post("/profile/ftp", data={"ftp": "255"})
+    # The check moves the FTP state on under the first save, which is refused;
+    # entering the FTP again, on the page that answers with, applies it.
+    for _ in range(2):
+        client.post("/profile/ftp", data={
+            "ftp": "255", "ftp_original": "240",
+            "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0)})
 
     assert landed[0]["suggestion_id"] is not None
     check, reset_row = _rows(client.uid)
