@@ -82,6 +82,7 @@ class Rider:
         self.uid = db.get_user_by_username(name)["id"]
         self.calls = []
         self.before_read = lambda name: None
+        self.threads = []
 
     def add_file(self, day):
         (self.home / "Activities" / f"ride{day}.fit").write_text(f"{day:02d}")
@@ -142,7 +143,10 @@ def stop(ws):
 
 @pytest.fixture()
 def rider(client, home_dir):
-    return Rider(client, home_dir)
+    rider = Rider(client, home_dir)
+    yield rider
+    for thread in rider.threads:
+        thread.join(WAIT)
 
 
 # ----------------------------------------------------- 1. the three ways in
@@ -269,6 +273,8 @@ def test_a_ride_starting_between_two_files_defers_the_second(
 # ------------------------------------------- 3. a transfer already on the wire
 def _start_ride_during_a_read(client, rider, results):
     """Start a ride in a thread, while a scan's read is on the wire."""
+    # Joined by the ``rider`` fixture: a socket still open as the client goes away
+    # hangs the client, which would turn a failing test into a stuck run.
     def run():
         with client.websocket_connect(
             "/ride/ws?type=endurance&minutes=30"
@@ -284,6 +290,7 @@ def _start_ride_during_a_read(client, rider, results):
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
+    rider.threads.append(thread)
     return thread
 
 
