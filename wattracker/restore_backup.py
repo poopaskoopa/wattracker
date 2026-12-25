@@ -39,11 +39,17 @@ the commit is on disk, reopening the DB finds the old data.
    SQLite's backup API, in a single step.
 5. Fold the ``-wal`` into the live DB and check the result.
 
-If there is no live DB, there is nothing to lock. Leftover ``-wal`` / ``-shm`` /
-``-journal`` files are deleted, because SQLite would apply them to the restored
-file, and the temp file is moved into place unless a DB has appeared meanwhile.
-A program that creates a DB at the very moment those files are deleted could
-still lose its own new data; that is one more reason to stop the server first.
+If there is no live DB, there is nothing to lock, and another program may create
+one at any moment. So this path never overwrites or deletes a file it did not
+make. It refuses, and leaves everything as it was, when:
+
+* a ``-wal`` / ``-shm`` / ``-journal`` file is there. SQLite would apply it to the
+  restored file, and it may be in use or hold the only copy of someone's data.
+* a DB has appeared meanwhile. The temp file is hard-linked into place, which
+  fails if the name is taken, however late that happens.
+* the hard link fails otherwise, for example because the filesystem has none.
+  There is no fallback: checking first and then replacing could lose a DB created
+  between the two.
 
 Schema note: restoring an OLDER-schema backup is fine -- ``init_db`` migrates it
 forward on the next server start (and takes its own pre-migration backup first).
@@ -79,6 +85,10 @@ _TEMP_PREFIX = ".wattracker-restore-"
 
 class _DatabaseInUse(Exception):
     """Another connection has the live DB open."""
+
+
+class _NotInstalled(Exception):
+    """The staged copy was not put in place. The message is for the operator."""
 
 
 def _server_running(port: Optional[int] = None) -> "tuple[bool, str]":
@@ -244,24 +254,63 @@ def _check_written(conn: sqlite3.Connection) -> None:
     _quick_check(conn)
 
 
-def _install(staged: str, live: str) -> List[str]:
-    """Move ``staged`` to ``live``, which does not exist. Returns files removed."""
-    removed = []
+def _check_no_sidecars(live: str) -> None:
+    """Raise if any file that SQLite would apply to ``live`` exists."""
+    found = []
+    problem = None
     for suffix in ("-wal", "-shm", "-journal"):
-        side = live + suffix
-        if os.path.exists(side):
-            os.remove(side)
-            removed.append(os.path.basename(side))
+        try:
+            os.lstat(live + suffix)  # unlike exists(), sees a broken symlink
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            problem = f"could not check for files left over from a database: {e}"
+            break
+        found.append(os.path.basename(live + suffix))
+    if found and not problem:
+        problem = (
+            f"there is no database in {os.path.dirname(live)}, but files that "
+            f"belong to one are still there: {', '.join(found)}."
+        )
+    if problem:
+        raise _NotInstalled(
+            f"{problem}\n"
+            "Such files may hold data that is saved nowhere else, so do not "
+            "delete them. Nothing was changed.\n"
+            "Quit WatTracker, its server and any other program that uses this "
+            "database. Then move these files, and the database if one has "
+            "appeared since, together to a new folder. Keep them, and try again."
+        )
+
+
+def _install(staged: str, live: str) -> None:
+    """Give ``staged`` the name ``live``, which did not exist, or raise.
+
+    Never overwrites or deletes anything: see "If there is no live DB" above.
+    """
     try:
-        # Unlike os.replace, a link never overwrites a DB created meanwhile.
+        _check_no_sidecars(live)
         os.link(staged, live)
-    except FileExistsError as e:
-        raise _DatabaseInUse from e
-    except OSError:  # a filesystem without hard links
-        if os.path.exists(live):
-            raise _DatabaseInUse
-        os.replace(staged, live)
-    return removed
+    except (_NotInstalled, OSError) as e:
+        # Only words the refusal: nothing is done on the strength of this check.
+        if isinstance(e, FileExistsError) or os.path.lexists(live):
+            raise _NotInstalled(
+                "another program created a database during the restore.\n"
+                "Quit that program and check its database before trying again. "
+                "This restore did not change it."
+            ) from e
+        if isinstance(e, _NotInstalled):
+            raise
+        raise _NotInstalled(
+            "the backup could not be put in place without risking another "
+            f"program's database: {e}\n"
+            "This step needs a drive that supports hard links. FAT, exFAT and "
+            "some network drives do not. No database was created.\n"
+            "Copy the whole data folder to a drive that does, such as this "
+            "computer's main drive. Set WATTRACKER_DATA_DIR to the copy (and "
+            "WATTRACKER_DB, if you use it), then try again. Keep it set when you "
+            "start WatTracker."
+        ) from e
 
 
 def _write_may_survive(live: str) -> bool:
@@ -305,11 +354,9 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     # SQLite keeps the sidecars beside the real file, so resolve a symlinked DB.
     live = os.path.realpath(db_path())
 
-    removed: List[str] = []
     staged = None
     pre = None
     written = False
-    missing = False
     step = f"backup {chosen['name']} is not usable"
     try:
         backup.remove_stale_temp(os.path.dirname(live), _TEMP_PREFIX)
@@ -338,24 +385,16 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
                 written = True
                 _check_written(conn)
         else:
-            missing = True
-            step = "could not replace the current database"
-            removed = _install(staged, live)
+            _install(staged, live)
+    except _NotInstalled as e:
+        print(f"Refusing to restore: {e}", file=sys.stderr)
+        return 1
     except Exception as e:
         if written:
             print(
                 f"Error: the backup was written, but the final check failed: {e}\n"
                 "The database it replaced is saved in your backups as "
                 f"{os.path.basename(pre)}.",
-                file=sys.stderr,
-            )
-            return 1
-        if missing and (isinstance(e, _DatabaseInUse) or os.path.exists(live)):
-            # Its -wal may have been deleted as a leftover before it was noticed.
-            print(
-                "Refusing to restore: another program created a database during "
-                "the restore.\nQuit that program and check its database before "
-                "trying again: its newest data may be lost.",
                 file=sys.stderr,
             )
             return 1
@@ -398,8 +437,6 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
 
     backup.prune(protect=chosen["path"])
     print(f"Restored {chosen['name']} -> {os.path.basename(live)}.")
-    if removed:
-        print(f"Removed stale sidecar file(s): {', '.join(removed)}.")
     print(
         "On next server start the schema will be migrated forward if the backup "
         "is older. If it is NEWER than this code, init_db will refuse to start "

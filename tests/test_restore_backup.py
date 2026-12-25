@@ -1,6 +1,7 @@
 """Tests for the offline restore CLI (wattracker.restore_backup)."""
 import datetime as dt
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1032,121 +1033,301 @@ def _remove_live_db():
     return chosen
 
 
-@pytest.mark.parametrize("hard_links", [True, False])
-def test_restore_into_a_missing_live_db(hard_links, monkeypatch):
-    chosen = _remove_live_db()
-    if not hard_links:
-
-        def link(src, dst):
-            raise OSError("not supported")
-
-        monkeypatch.setattr(restore_backup.os, "link", link)
-    for suffix in ("-wal", "-shm", "-journal"):
-        with open(db_path() + suffix, "wb") as f:
-            f.write(b"orphan")
-    assert _restore(chosen) == 0
-    assert _data_dir_files().isdisjoint(
-        os.path.basename(db_path()) + s for s in ("-wal", "-shm", "-journal")
-    )
-    assert not [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
-    assert _usernames(db_path()) == {"original"}
-
-
-@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
-def test_undeletable_sidecar_stops_the_restore(suffix, monkeypatch, capsys):
-    """SQLite would apply it to the restored file."""
-    chosen = _remove_live_db()
-    side = os.path.realpath(db_path()) + suffix
-    open(side, "wb").close()
-    real_remove = os.remove
-
-    def remove(path):
-        if path == side:
-            raise PermissionError("in use")
-        real_remove(path)
-
-    monkeypatch.setattr(restore_backup.os, "remove", remove)
-    assert _restore(chosen) == 1
-    assert "could not replace the current database" in capsys.readouterr().err
-    assert not os.path.exists(db_path())
-
-
-def test_failed_move_into_place_leaves_nothing_behind(monkeypatch, capsys):
-    chosen = _remove_live_db()
-    before = _data_dir_files()
-
-    def fail(src, dst):
-        raise PermissionError("simulated")
-
-    monkeypatch.setattr(restore_backup.os, "link", fail)
-    monkeypatch.setattr(restore_backup.os, "replace", fail)
-    assert _restore(chosen) == 1
-    assert "could not replace the current database" in capsys.readouterr().err
-    assert _data_dir_files() == before
-
+SIDECARS = ("-wal", "-shm", "-journal")
 
 CREATED_MEANWHILE = (
     "Refusing to restore: another program created a database during the restore.\n"
-    "Quit that program and check its database before trying again: "
-    "its newest data may be lost.\n"
+    "Quit that program and check its database before trying again. This restore "
+    "did not change it.\n"
 )
 
 
-@pytest.mark.parametrize("deletable", [True, False])
-def test_db_created_before_the_leftovers_are_deleted_is_not_called_unchanged(
-    deletable, monkeypatch, capsys
-):
-    """Its -wal is taken for a leftover, so what it committed can be lost."""
+def _sidecar_refusal(problem):
+    return (
+        f"Refusing to restore: {problem}\n"
+        "Such files may hold data that is saved nowhere else, so do not delete "
+        "them. Nothing was changed.\n"
+        "Quit WatTracker, its server and any other program that uses this "
+        "database. Then move these files, and the database if one has appeared "
+        "since, together to a new folder. Keep them, and try again.\n"
+    )
+
+
+def _sidecars_found(*names):
+    folder = os.path.dirname(os.path.realpath(db_path()))
+    return _sidecar_refusal(
+        f"there is no database in {folder}, but files that belong to one are "
+        f"still there: {', '.join(names)}."
+    )
+
+
+def _no_safe_publish(reason):
+    return (
+        "Refusing to restore: the backup could not be put in place without "
+        f"risking another program's database: {reason}\n"
+        "This step needs a drive that supports hard links. FAT, exFAT and some "
+        "network drives do not. No database was created.\n"
+        "Copy the whole data folder to a drive that does, such as this computer's "
+        "main drive. Set WATTRACKER_DATA_DIR to the copy (and WATTRACKER_DB, if "
+        "you use it), then try again. Keep it set when you start WatTracker.\n"
+    )
+
+
+def _contents(folder):
+    """Every entry's bytes, or a link's target, by name."""
+    found = {}
+    for entry in os.scandir(folder):
+        if entry.is_symlink():
+            found[entry.name] = os.readlink(entry.path)
+        elif entry.is_file():
+            with open(entry.path, "rb") as f:
+                found[entry.name] = f.read()
+    return found
+
+
+def _overfill_retention(chosen):
+    """Add newer backups, so that any prune would delete one."""
+    for i in range(backup.RETENTION["daily"] + 1):
+        shutil.copy(
+            chosen,
+            os.path.join(
+                backup.backups_dir(), f"wattracker-20210101-0000{i:02}-daily.db"
+            ),
+        )
+
+
+def _start_creator():
+    """Another process creates the live DB and leaves a commit in its -wal.
+
+    Returns once the commit is done. The process keeps the DB open until a line
+    arrives on stdin, then closes it.
+    """
+    child = _python(
+        "import sys\n"
+        "from wattracker import db\n"
+        "db.init_db()\n"
+        "conn = db.connect(sys.argv[1])\n"
+        "conn.execute('PRAGMA wal_autocheckpoint=0')\n"
+        + _ADD_USER.format(name="newcomer")
+        + "print('committed', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "conn.close()\n"
+        "print('closed', flush=True)\n"
+    )
+    assert child.stdout.readline() == "committed\n"
+    assert os.path.getsize(db_path() + "-wal") > 0
+    assert _usernames(db_path()) == {"newcomer"}
+    return child
+
+
+def _end_creator(child, how):
+    if how == "closes":
+        out, _ = child.communicate("go\n", timeout=30)
+        assert out == "closed\n"
+    else:
+        child.kill()
+        child.communicate()
+
+
+def _watch_removals(monkeypatch, refuse=False):
+    """Record attempts to delete, rename or replace a live DB file."""
+    live = os.path.realpath(db_path())
+    guarded = [live, *(live + s for s in SIDECARS)]
+    touched = []
+
+    def watch(name):
+        real = getattr(os, name)
+
+        def call(path, *args, **kwargs):
+            if path in guarded or (args and args[0] in guarded):
+                touched.append((name, path))
+                if refuse:
+                    raise PermissionError("in use")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(restore_backup.os, name, call)
+
+    for name in ("remove", "unlink", "rename", "replace"):
+        watch(name)
+    return touched
+
+
+def test_restore_into_a_missing_live_db():
     chosen = _remove_live_db()
-    wal = os.path.realpath(db_path()) + "-wal"
+    before = _data_dir_files()
+    with open(chosen, "rb") as f:
+        chosen_bytes = f.read()
+    assert _restore(chosen) == 0
+    assert _data_dir_files() == before | {os.path.basename(db_path())}
+    _assert_sound(db_path())
+    assert _usernames(db_path()) == {"original"}
+    with open(chosen, "rb") as f:
+        assert f.read() == chosen_bytes
+
+
+@pytest.mark.parametrize("deletable", [True, False])
+@pytest.mark.parametrize("suffix", SIDECARS)
+def test_orphan_sidecar_stops_the_restore_and_is_kept(
+    suffix, deletable, tmp_path, monkeypatch, capsys
+):
+    """It may be the only copy of what someone committed."""
+    chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    side = db_path() + suffix
+    with open(side, "wb") as f:
+        f.write(b"orphan")
+    data_before = _contents(os.path.dirname(db_path()))
+    backups_before = _contents(backup.backups_dir())
+
+    with monkeypatch.context() as patch:
+        touched = _watch_removals(patch, refuse=not deletable)
+        assert _restore(chosen) == 1
+
+    out, err = capsys.readouterr()
+    assert err == _sidecars_found(os.path.basename(side))
+    assert out == ""
+    assert touched == []
+    assert _contents(os.path.dirname(db_path())) == data_before
+    assert _contents(backup.backups_dir()) == backups_before
+    # The way round it that the message gives.
+    (tmp_path / "kept").mkdir()
+    os.rename(side, tmp_path / "kept" / os.path.basename(side))
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
+def test_broken_symlink_sidecar_stops_the_restore_and_is_kept(tmp_path, capsys):
+    chosen = _remove_live_db()
+    side = db_path() + "-wal"
+    os.symlink(tmp_path / "unmounted" / "real-wal", side)
+    before = _contents(os.path.dirname(db_path()))
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == _sidecars_found(os.path.basename(side))
+    assert _contents(os.path.dirname(db_path())) == before
+
+
+def test_sidecar_that_cannot_be_inspected_stops_the_restore(monkeypatch, capsys):
+    chosen = _remove_live_db()
+    side = os.path.realpath(db_path()) + "-shm"
+    before = _data_dir_files()
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path == side:
+            raise PermissionError("simulated")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(restore_backup.os, "lstat", lstat)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == _sidecar_refusal(
+        "could not check for files left over from a database: simulated"
+    )
+    assert _data_dir_files() == before
+
+
+@pytest.mark.parametrize("creator", ["closes", "is killed"])
+@pytest.mark.parametrize("deletable", [True, False])
+def test_active_wal_of_a_db_created_meanwhile_is_kept(
+    deletable, creator, monkeypatch, capsys
+):
+    """The DB appears once the restore has found none, before it looks for a -wal."""
+    chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    backups_before = _contents(backup.backups_dir())
     real_install = restore_backup._install
-    real_remove = os.remove
-    newcomers = []
-    deleted = []
+    creators = []
 
     def install(staged, live):
-        db.init_db()
-        newcomers.append(db.connect())
-        db.create_user("newcomer", "hash")
-        assert os.path.getsize(wal) > 0
+        creators.append(_start_creator())
         return real_install(staged, live)
 
-    def remove(path):
-        if path == wal:
-            if not deletable:  # as on Windows, where the file is open
-                raise PermissionError("in use")
-            deleted.append(path)
-            if os.name == "nt":
-                return
-        real_remove(path)
-
     monkeypatch.setattr(restore_backup, "_install", install)
-    monkeypatch.setattr(restore_backup.os, "remove", remove)
+    touched = _watch_removals(monkeypatch, refuse=not deletable)
     try:
-        assert _restore(chosen) == 1
+        rc = _restore(chosen)
+        err = capsys.readouterr().err
+        assert _usernames(db_path()) == {"newcomer"}
+        assert touched == []
     finally:
-        for conn in newcomers:
-            conn.close()
-    assert capsys.readouterr().err == CREATED_MEANWHILE
-    assert bool(deleted) is deletable
+        for child in creators:
+            _end_creator(child, creator)
+    assert _usernames(db_path()) == {"newcomer"}
+    _assert_sound(db_path())
+    assert (rc, err) == (1, CREATED_MEANWHILE)
+    assert _contents(backup.backups_dir()) == backups_before
 
 
+@pytest.mark.parametrize("creator", ["closes", "is killed"])
 @pytest.mark.parametrize("hard_links", [True, False])
-def test_db_created_meanwhile_is_not_overwritten(hard_links, monkeypatch, capsys):
+def test_db_created_just_before_publication_is_not_overwritten(
+    hard_links, creator, monkeypatch, capsys
+):
+    """The DB appears after every check, so only the link itself can notice."""
     chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    backups_before = _contents(backup.backups_dir())
     real_link = os.link
+    creators = []
 
     def link(src, dst):
-        db.init_db()
-        db.create_user("newcomer", "hash")
+        creators.append(_start_creator())
         if not hard_links:
             raise OSError("not supported")
         real_link(src, dst)
 
     monkeypatch.setattr(restore_backup.os, "link", link)
-    assert _restore(chosen) == 1
-    assert capsys.readouterr().err == CREATED_MEANWHILE
+    touched = _watch_removals(monkeypatch)
+    try:
+        rc = _restore(chosen)
+        out, err = capsys.readouterr()
+        assert _usernames(db_path()) == {"newcomer"}
+        assert touched == []
+    finally:
+        for child in creators:
+            _end_creator(child, creator)
     assert _usernames(db_path()) == {"newcomer"}
+    _assert_sound(db_path())
+    assert (rc, out, err) == (1, "", CREATED_MEANWHILE)
+    assert _contents(backup.backups_dir()) == backups_before
+    assert not [n for n in _data_dir_files() if n.startswith(".wattracker-restore")]
+
+
+def test_no_overwriting_fallback_without_hard_links(monkeypatch, capsys):
+    """A replace after a last check lost the DB created between the two."""
+    chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    live = os.path.realpath(db_path())
+    data_before = _contents(os.path.dirname(live))
+    backups_before = _contents(backup.backups_dir())
+    left_after_overwriting = []
+
+    def link(src, dst):
+        raise OSError("not supported")
+
+    def after_a_newcomer(real):
+        def call(src, dst, **kwargs):
+            if dst != live:
+                return real(src, dst, **kwargs)
+            db.init_db()
+            db.create_user("newcomer", "hash")
+            assert _usernames(live) == {"newcomer"}
+            real(src, dst, **kwargs)
+            left_after_overwriting.append(_usernames(live))
+
+        return call
+
+    monkeypatch.setattr(restore_backup.os, "link", link)
+    for name in ("replace", "rename"):
+        monkeypatch.setattr(
+            restore_backup.os, name, after_a_newcomer(getattr(os, name))
+        )
+    rc = _restore(chosen)
+    assert left_after_overwriting == []
+    out, err = capsys.readouterr()
+    assert (rc, out, err) == (1, "", _no_safe_publish("not supported"))
+    assert _contents(os.path.dirname(live)) == data_before
+    assert _contents(backup.backups_dir()) == backups_before
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
@@ -1178,13 +1359,21 @@ def test_restore_writes_through_a_symlinked_db(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
-def test_restore_creates_the_missing_target_of_a_symlinked_db(tmp_path):
+def test_restore_creates_the_missing_target_of_a_symlinked_db(tmp_path, capsys):
     chosen = _remove_live_db()
     real = tmp_path / "elsewhere" / "real.db"
     real.parent.mkdir()
     os.symlink(real, db_path())
-    (tmp_path / "elsewhere" / "real.db-wal").write_bytes(b"orphan")
+    # Files beside the target count, and stay. SQLite ignores ones beside the link.
+    wal = tmp_path / "elsewhere" / "real.db-wal"
+    wal.write_bytes(b"orphan")
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == _sidecars_found("real.db-wal")
+    assert os.readlink(db_path()) == str(real)
+    assert _contents(real.parent) == {"real.db-wal": b"orphan"}
+
+    os.rename(wal, tmp_path / "kept-wal")
     assert _restore(chosen) == 0
-    assert os.path.islink(db_path())
+    assert os.readlink(db_path()) == str(real)
     assert os.listdir(real.parent) == ["real.db"]
     assert _usernames(real) == {"original"}
