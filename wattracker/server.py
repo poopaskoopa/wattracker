@@ -6940,10 +6940,13 @@ def create_app() -> FastAPI:
         # Simulated ride: pedal at a steady wattage, compressing time so the
         # whole session streams quickly. (Real hardware uses monotonic loop
         # intervals; connector replay uses one-second recorded samples.)
+        # autosave stays off: nobody pedalled this, so it must not become an
+        # activity, complete the selected workout or feed FTP and the profile
+        # (#602).
         trainer = bledevices.SimulatedTrainer()
         controller = RideController(
             session, ftp, trainer=trainer, user_id=uid,
-            workout_id=selected_workout_id, autosave=True
+            workout_id=selected_workout_id, autosave=False
         )
         step_dt = 30
         pedal = max(60, int(0.55 * ftp))
