@@ -19,6 +19,7 @@
    a window opened by a connector device may not issue credentials. #}
 {% if refusal_message %}<p class="alert" role="alert">{{ refusal_message }}</p>{% endif %}
 {% if cred_message %}<p class="{{ 'alert' if cred_is_alert else 'ok' }}">{{ cred_message }}</p>{% endif %}
+{% if cred_note %}<p class="hint">{{ cred_note }}</p>{% endif %}
 {% if backup_message %}<p class="{{ 'alert' if 'failed' in backup_message else 'ok' }}">{{ backup_message }}</p>{% endif %}
 {% if dir_message %}<p class="alert">{{ dir_message }}</p>{% endif %}
 {% if ftp_message %}<p class="alert" role="alert">{{ ftp_message }}</p>{% endif %}
@@ -140,7 +141,7 @@
                value="{{ settings.workouts_dir or '' }}">
     </label>
     <fieldset class="zwift-account">
-        <legend>Zwift account (for fetching your race results)</legend>
+        <legend>Zwift account (optional, for fetching your race results)</legend>
         <p class="hint">Used only to log in to Zwift / ZwiftPower and download
            your race results and rider ID. Credentials never leave this
            machine except to Zwift&rsquo;s own servers.
@@ -154,7 +155,11 @@
            {% endif %}
         </p>
         <label>Zwift email:
-            <input type="email" name="zwift_email"
+            {# Not type=email: a browser refuses to submit the WHOLE form over
+               a malformed value in one, so an optional Zwift field could block
+               saving FTP or folders. The server checks it instead. #}
+            <input type="text" inputmode="email" name="zwift_email"
+                   autocapitalize="none" spellcheck="false"
                    value="{{ settings.zwift_email or '' }}" autocomplete="off">
         </label>
         <label>Zwift password{% if zwift_creds_saved %} (saved &mdash; leave blank to keep){% endif %}:

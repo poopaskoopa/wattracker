@@ -2624,6 +2624,32 @@ def test_settings_sticky_save_submits_the_form_from_the_top_of_the_page(
     _assert_clean(console_errors, "/settings sticky save submit")
 
 
+def test_a_stray_value_in_the_zwift_email_does_not_block_saving_settings(
+        page, live_server, console_errors):
+    """#601: Zwift is optional, so its fields must not veto the form.
+
+    As a type=email input, a value with no "@" (a login username filled in by
+    the browser or a password manager) made the browser refuse to submit, and
+    nothing on the page was saved. Only a real browser enforces that, so this
+    cannot be seen by posting to the route.
+    """
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    page.fill("input[name=zwift_email]", USERNAME)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    uid = db.get_user_by_username(USERNAME)["id"]
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert "Settings saved." in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, "/settings stray Zwift email")
+
+
 def test_a_rejected_setting_scrolls_its_message_into_view(
         page, live_server, console_errors):
     """Submitting from the bottom must not leave the reason off-screen above.
