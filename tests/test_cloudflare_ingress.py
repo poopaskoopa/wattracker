@@ -556,6 +556,21 @@ def test_the_image_check_stops_without_the_azure_cli(tmp_path):
     assert calls == []
 
 
+def test_the_image_check_refuses_a_file_that_was_edited_meanwhile(monkeypatch, tmp_path, capsys):
+    module = _load("check_running_images")
+    path = _params(tmp_path, _pins(IMAGE_A))
+
+    def show(command, **_kwargs):
+        path.write_text(_pins(IMAGE_B))
+        return subprocess.CompletedProcess(command, 0, IMAGE_A + "\n", "")
+
+    monkeypatch.setattr(subprocess, "run", show)
+    assert module.main([str(path), "--resource-group", "rg"]) == 1
+    captured = capsys.readouterr()
+    assert "edited during the check" in captured.err
+    assert "match" not in captured.out + captured.err
+
+
 def test_the_image_check_can_only_read(monkeypatch, tmp_path, capsys):
     """It has one Azure command, and a stuck one times out."""
     module = _load("check_running_images")
@@ -615,7 +630,7 @@ def test_deploy_checks_the_version_through_the_custom_domain_when_locked(tmp_pat
         return subprocess.CompletedProcess(command, 0, json.dumps({"commit": "a" * 40}), "")
 
     path = _params(tmp_path, LOCKED)
-    endpoint = module._run_azure_deployment(path, "rg", "name", path.read_bytes())
+    endpoint = module._run_azure_deployment(path, "rg", "name", path.read_bytes(), ["again"])
     monkeypatch.setattr(subprocess, "run", run)
     assert module._running_commit(endpoint) == "a" * 40
     assert seen == [["--endpoint", "https://cloud.example.com"]]

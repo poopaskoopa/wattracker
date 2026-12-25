@@ -70,12 +70,19 @@ def check(parameter_file, resource_group):
     ):
         raise CheckError("set RESOURCE_GROUP, or pass a valid --resource-group")
     try:
+        before = drift_checker.cloud_parameters.read(parameter_file)
         wanted, _digest = drift_checker.read_image_reference(parameter_file)
-    except drift_checker.DriftError as exc:
+    except (drift_checker.DriftError, drift_checker.cloud_parameters.ParameterError) as exc:
         raise CheckError(str(exc)) from None
     # read_image_reference() refuses a file whose two images are not the same one.
     in_file = {"readImage": wanted, "syncImage": wanted}
     in_azure = {setting: azure_image(app, resource_group) for app, setting in APPS}
+    try:
+        edited = drift_checker.cloud_parameters.read(parameter_file) != before
+    except drift_checker.cloud_parameters.ParameterError:
+        edited = True
+    if edited:
+        raise CheckError("the parameter file was edited during the check; run it again")
     if in_azure == in_file:
         return
     found = "\n".join(f"  {app}: {in_azure[setting]}" for app, setting in APPS)

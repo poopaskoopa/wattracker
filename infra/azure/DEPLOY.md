@@ -113,11 +113,21 @@ new image again. If `create` itself failed or was interrupted, Azure may hold
 part of the deployment, and the script prints how to check. "A failed
 post-update step" below means a failure up to and including `create`.
 
-Do not edit the parameter file while the script runs. If you do, the script keeps
-your edit: it never puts old pins over it, and it names the two images to choose
-from. Before `create` it stops and deploys nothing. If the edit came during `create`,
-it says that the deployment succeeded but does not ask any address for the version,
-because Azure may have read either version of the file. Run the command it prints.
+**Do not edit the parameter file while the script runs.** If you do, the script
+keeps your edit and does not put old pins over it. What it does next depends on
+when the edit came:
+
+- Before `create`: it stops, and nothing is deployed.
+- During `create`: Azure may have read either version, so the script does not ask
+  any address for the version and does not report a completed deployment.
+- After `create`: the version check goes on, because Azure has the file from before
+  the edit. The script says that your edit is not deployed, or that the file no
+  longer matches what Azure has.
+
+If the script had already changed the image lines and the deployment did not
+succeed, it also names the old and the new image, so that you can check both lines.
+If it prints a deployment command, use that one: it includes `--always-deploy`,
+because the file may already name the new image.
 
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a

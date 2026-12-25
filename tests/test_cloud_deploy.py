@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import re
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -436,7 +438,7 @@ def test_real_azure_path_still_validates_then_creates(monkeypatch, deploy_cloud,
     )
 
     path = _param_file(tmp_path)
-    module._run_azure_deployment(path, "resource-group", "deployment", path.read_bytes())
+    module._run_azure_deployment(path, "resource-group", "deployment", path.read_bytes(), ["again"])
 
     assert [command[:4] for command in commands] == [
         ["az", "deployment", "group", "validate"],
@@ -560,7 +562,9 @@ class _World:
         self.sleeps = []
         self.pins_at_create = None
         self.create_error = None
-        self.during = {}  # "validate" or "create": what the owner does meanwhile
+        # What the owner does during "validate", "create", "version" or a GitHub
+        # question ("runs", "main").  Runs once.
+        self.during = {}
         monkeypatch.setattr(module, "REPOSITORY_ROOT", self.root)
         monkeypatch.setattr(module, "GH_PATH", gh)
         monkeypatch.setattr(module.subprocess, "run", self.run)
@@ -601,6 +605,7 @@ class _World:
         }[args[0]]
 
     def _gh(self, args, _kwargs):
+        self._meanwhile("runs" if args[:2] == ["run", "list"] else "main" if args[0] == "api" else "")
         refs = list(self.published)
         if args[:2] == ["run", "list"]:
             return 0, json.dumps([
@@ -614,8 +619,11 @@ class _World:
         behind = 0 if args[1].split("/compare/")[1].lower().startswith(self.main_sha) else 3
         return 0, json.dumps({"ahead_by": behind, "behind_by": 0})
 
+    def _meanwhile(self, name):
+        self.during.pop(name, lambda: None)()
+
     def _az(self, args, _kwargs):
-        self.during.get(args[2], lambda: None)()
+        self._meanwhile(args[2])
         if args[2] == "create":
             self.pins_at_create = self.pins()
             if self.create_error is not None:
@@ -623,6 +631,7 @@ class _World:
         return 0, f"raw response {SERVER_SECRET}"
 
     def _admin(self, args, kwargs):
+        self._meanwhile("version")
         environment = kwargs.get("env") or os.environ
         endpoint = (
             args[args.index("--endpoint") + 1] if "--endpoint" in args
@@ -911,7 +920,6 @@ def test_an_edit_during_validation_stops_before_create_and_is_kept(path_case, ca
     assert _names_the_pins(captured.err) == (pins == [0, 2])
     assert SUCCEEDED not in captured.err and DONE not in captured.out
     # Repeating it deploys the edited file and asks the edited address.
-    world.during.clear()
     world.versions = [expected]
     assert world.deploy("--always-deploy") == 0
     assert set(world.destinations) == {"https://moved.example.com"}
@@ -985,3 +993,152 @@ def test_a_deleted_file_is_not_brought_back(world):
     assert world.deploy() == 1
     assert world.pins_at_create is None
     assert not world.path.exists()
+
+
+def _printed_deploy_command(err):
+    """The one deployment command in the messages, as arguments for the script."""
+    commands = set(re.findall(r"(?m)^  (\.venv/bin/python scripts/deploy_cloud\.py .*)$", err))
+    assert len(commands) == 1, err
+    assert "same deploy command" not in err
+    return shlex.split(commands.pop())[2:]
+
+
+def _edit_everything(world, ref):
+    """Other images and another domain."""
+    text = world.path.read_text().replace("cloud.example.com", "moved.example.com")
+    world.path.write_text(re.sub(r"(?m)^(param (?:read|sync)Image = ).*$", rf"\g<1>'{ref}'", text))
+
+
+@pytest.mark.parametrize("question", ["runs", "main"])
+@pytest.mark.parametrize("extra", [[], ["--always-deploy"], ["--dry-run"]])
+def test_an_edit_during_the_first_github_check_is_not_overwritten(question, extra, path_case, capsys):
+    world, _, _pins = path_case
+    world.write(LOCK_ON)
+    edited = []
+
+    def edit():
+        _edit_everything(world, "ghcr.io/poopaskoopa/wattracker-cloud@sha256:" + "3" * 64)
+        edited.append(world.path.read_bytes())
+
+    world.during[question] = edit
+    result = world.deploy(*extra)
+    assert world.path.read_bytes() == edited[0]
+    assert "az" not in world.children
+    assert world.destinations == []
+    assert result == 1
+    captured = capsys.readouterr()
+    assert "Nothing was deployed, and your edit was kept" in captured.err
+    assert "no deployment needed" not in captured.out
+    assert ("--dry-run" in _printed_deploy_command(captured.err)) == (extra == ["--dry-run"])
+
+
+def test_an_edit_while_the_image_is_looked_up_is_not_overwritten(world):
+    """The second list of publishing runs comes after the first check has ended."""
+    world.write(LOCK_ON)
+    real, lists = world._gh, []
+
+    def gh(args, kwargs):
+        if args[:2] == ["run", "list"]:
+            lists.append(args)
+            if len(lists) == 2:
+                _edit(world)
+        return real(args, kwargs)
+
+    world._gh = gh
+    before = world.path.read_bytes()
+    assert world.deploy() == 1
+    assert world.path.read_bytes() == before.replace(b"cloud.example.com", b"moved.example.com")
+    assert "az" not in world.children
+
+
+@pytest.mark.parametrize("moment", ["pin", "roll back"])
+def test_an_edit_while_the_new_file_is_being_written_is_kept(moment, world, monkeypatch, capsys):
+    """The last comparison comes after the slow part of writing."""
+    world.write(LOCK_ON)
+    real, writes = os.fsync, []
+
+    def fsync(descriptor):
+        real(descriptor)
+        writes.append(descriptor)
+        if len(writes) == (1 if moment == "pin" else 2):
+            _edit(world)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    if moment == "roll back":
+        world.create_error = OSError("lost")
+    assert world.deploy() == 1
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == ([2, 0] if moment == "pin" else [0, 2])
+    assert [path.name for path in world.path.parent.iterdir()] == [world.path.name]
+    # It names the images it set only if it did set them.
+    assert _names_the_pins(capsys.readouterr().err) == (moment == "roll back")
+
+
+@pytest.mark.parametrize("moment", ["validate", "create"])
+@pytest.mark.parametrize("edited", [True, False])
+def test_the_printed_command_really_deploys(moment, edited, world, monkeypatch, capsys):
+    """Without --always-deploy the pins that are already new would mean "no deployment"."""
+    world.write(LOCK_ON)
+    if edited:
+        world.during[moment] = lambda: _edit(world)
+    if moment == "create":
+        world.create_error = OSError("lost")
+    elif not edited:
+        world.during[moment] = lambda: world.path.write_bytes(world.path.read_bytes() + b"\n")
+    assert world.deploy() == 1
+    arguments = _printed_deploy_command(capsys.readouterr().err)
+    world.create_error = None
+    world.children.clear()
+    monkeypatch.chdir(world.root)
+    assert world.module.main(arguments) == 0
+    assert world.children.count("az") == 2
+    assert world.pins() == [0, 2]
+    domain = "moved" if edited else "cloud"
+    assert world.destinations == [f"https://{domain}.example.com"]
+    assert capsys.readouterr().out.splitlines()[-1] == DONE
+
+
+@pytest.mark.parametrize("answer", ["c" * 40, 2, KeyboardInterrupt()], ids=repr)
+def test_an_edit_during_a_failed_version_check_is_described(answer, path_case, capsys):
+    world, expected, pins = path_case
+    world.write(LOCK_ON)
+    world.versions = [answer]
+    world.during["version"] = lambda: _edit(world)
+    if isinstance(answer, BaseException):
+        with pytest.raises(KeyboardInterrupt):
+            world.deploy("--always-deploy")
+    else:
+        assert world.deploy("--always-deploy") == 1
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == pins
+    # Azure has the file from before the edit, so its address is the right one.
+    assert set(world.destinations) == {"https://cloud.example.com"}
+    err = capsys.readouterr().err
+    assert SUCCEEDED in err
+    assert "matches what was deployed" not in err
+    assert "edited after the deployment, so it no longer matches what Azure has" in err
+    assert "admin version --endpoint https://cloud.example.com\n" in err
+    assert f"\n  {expected}\n" in err
+    assert COMMAND.strip() in err
+
+
+def test_an_edit_during_a_successful_version_check_is_not_called_deployed(path_case, capsys):
+    world, expected, pins = path_case
+    world.write(LOCK_ON)
+    world.versions = [expected]
+    world.during["version"] = lambda: _edit(world)
+    assert world.deploy("--always-deploy") == 0
+    assert "moved.example.com" in world.path.read_text()
+    assert world.pins() == pins
+    out = capsys.readouterr().out
+    assert "The edit is not deployed" in out
+    assert COMMAND in out
+    assert out.splitlines()[-1] == DONE
+
+
+def test_no_address_is_announced_before_it_is_asked(world, capsys):
+    world.write(LOCK_ON)
+    world.during["create"] = lambda: _edit(world)
+    assert world.deploy() == 1
+    captured = capsys.readouterr()
+    assert "https://" not in captured.out + captured.err

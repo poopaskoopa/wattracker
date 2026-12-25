@@ -49,8 +49,7 @@ Run one command at a time, from the repository root, in one terminal window.
       ```
 
 - [ ] You will not edit `main.local.bicepparam` while the deployment script
-      runs. If you do, it stops or says that it cannot confirm the result, and it
-      keeps your edit.
+      runs. If you do, it keeps your edit; follow what it prints.
 
 Then set up this terminal window. If you open a new one later, do this again,
 but once Part D is done use `https://cloud.wattracker.com` for
