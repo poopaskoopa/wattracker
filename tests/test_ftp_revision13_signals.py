@@ -2,8 +2,16 @@
 
 1. Heart rate that was recorded but is faulty or cannot be compared is not a
    rider without heart rate: it never unlocks the ratings-only drop.
+2. With no line to fit through the baseline, heart rate is compared only with
+   baseline riding within ``HR_MATCH_TOLERANCE_W``: watts per heartbeat at
+   different powers cannot confirm a drop.
+3. A rating votes for a direction only when it is ``RPE_MIN_EFFECT_POINTS``
+   away from what its own ride predicts.
+
+The estimator decision matrix is at the end.
 """
 import dataclasses
+import random
 import sqlite3
 from contextlib import closing
 
@@ -15,6 +23,8 @@ from wattracker.ingest import importer
 from wattracker.timeutil import utc_now
 
 from test_ftp_revision10 import _NOW, _baseline, _r, _recent
+from test_ftp_revision11 import _typed
+from test_ftp_revision12 import _lower_low_power_higher
 
 CURRENT = 240.0
 
@@ -217,3 +227,279 @@ def test_imported_hr_channel_keeps_its_meaning_in_the_weekly_check(
     assert rpe["agreeing"] == 3
     assert row["direction"] == direction
     assert importer.training_ftp(user_id) == CURRENT
+
+
+# ================================================ R13.2 matched-power heart rate
+def _alike(watts=165, hr=136):
+    """A baseline at one power: no line can be fitted through it."""
+    return [_r(d, watts, hr) for d in (18, 19, 20)]
+
+
+def test_low_variance_fallback_cannot_drop_on_lower_matched_hr():
+    """Repro: heart rate fell from 136 to 135 bpm at 165 W, but the baseline's
+    175 W rides made watts per heartbeat 1.3% worse, and that confirmed a drop
+    to 233 W."""
+    est = _estimate([_r(18, 175, 140), _r(19, 165, 136), _r(20, 175, 140)]
+                    + _harder(135, days=(1, 2)))
+    _assert_held(est)
+    assert not fe._points_down(_hr(est), CURRENT)
+    assert _hr(est).estimate > CURRENT
+    assert "1 bpm lower" in _hr(est).reason
+    assert "heart rate is lower at matched power" in est.reasons[0]
+
+
+@pytest.mark.parametrize("hr", [128, 135, 139])
+def test_low_variance_fallback_cannot_drop_on_unmatched_power(hr):
+    """Baseline at 175 W only, recent rides at 165 W: nothing to compare with,
+    whatever watts per heartbeat says."""
+    est = _estimate(_alike(175, 140) + _harder(hr))
+    _assert_held(est)
+    assert _hr(est).estimate is None and _hr(est).abstain == "insufficient"
+    assert "within 5 W" in _hr(est).reason
+    assert "higher" not in _hr(est).reason and "lower" not in _hr(est).reason
+
+
+def test_low_variance_fallback_can_confirm_higher_matched_hr():
+    est = _estimate(_alike() + _harder(142, days=(1, 2)))
+    assert _hr(est).estimate < CURRENT and _hr(est).agreeing == 2
+    assert "6 bpm higher" in _hr(est).reason
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
+def test_a_baseline_line_with_an_impossible_slope_also_needs_matched_power():
+    """Enough spread to fit, but heart rate falling with power: the fit is
+    unusable, and the fallback is the same matched comparison."""
+    base = [_r(18, 150, 150), _r(19, 180, 130), _r(20, 150, 150)]
+    est = _estimate(base + _harder(145))
+    assert _hr(est).abstain == "insufficient"
+    _assert_held(est)
+    est = _estimate(base + _harder(156, watts=150))
+    assert "6 bpm higher" in _hr(est).reason
+    assert est.direction == "down"
+
+
+@pytest.mark.parametrize("dh", [-0.9, 0.0, 0.9])
+def test_matched_hr_neutral_band_holds_drop(dh):
+    est = _estimate(_alike() + _harder(136 + dh))
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "the same" in _hr(est).reason
+    _assert_held(est)
+
+
+def test_matched_hr_requires_independent_rides():
+    # Two rides, one of them at a power the baseline has.
+    est = _estimate(_alike() + [_r(1, 165, 142, 8), _r(2, 185, 150, 8)])
+    assert _hr(est).abstain == "insufficient"
+    _assert_held(est)
+    # Both comparable, but only one of them higher: a day, not a trend.
+    est = _estimate(_alike() + [_r(1, 165, 142, 8), _r(2, 165, 136, 8)])
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 1
+    assert "only 1 of the 2" in _hr(est).reason
+    _assert_held(est)
+
+
+@pytest.mark.parametrize("off,matched", [
+    (5.0, True), (-5.0, True), (4.9, True), (5.1, False), (-5.1, False)])
+def test_matching_tolerance_boundary(off, matched):
+    assert fe.HR_MATCH_TOLERANCE_W == 5.0
+    est = _estimate(_alike() + _harder(142, watts=165 + off))
+    if matched:
+        assert "6 bpm higher" in _hr(est).reason
+        assert est.direction == "down"
+    else:
+        assert _hr(est).abstain == "insufficient"
+        _assert_held(est)
+
+
+@pytest.mark.parametrize("watts,hr,rpe", [(165, 132, 8), (155, 128, 2)])
+def test_a_bpm_offset_the_power_difference_explains_points_nowhere(watts, hr, rpe):
+    """5 W is close enough to compare, but 2 bpm more on 5 W more is not a
+    rider getting worse (nor 2 bpm less on 5 W less one getting better): bpm
+    and watts per heartbeat must point the same way."""
+    est = _estimate(_alike(160, 130)
+                    + [_r(d, watts, hr, rpe) for d in (1, 2, 3)])
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "do not agree" in _hr(est).reason
+    assert est.direction != "down"
+
+
+def test_a_ride_whose_offset_its_power_explains_is_not_a_vote():
+    """One ride clearly higher at the same power, one only 2 bpm up on 5 W
+    more: a single ride points down."""
+    est = _estimate(_alike(160, 130) + [_r(1, 160, 137, 8), _r(2, 165, 132, 8)])
+    assert _hr(est).agreeing == 1 and _hr(est).estimate == CURRENT
+    _assert_held(est)
+
+
+def test_the_closest_baseline_power_is_preferred():
+    """169 W at 146 bpm is inside the tolerance, but 165 W is there too."""
+    base = [_r(18, 165, 136), _r(19, 169, 146), _r(20, 165, 136)]
+    sig = fe.hr_efficiency_signal(base + _harder(139), CURRENT, _NOW)
+    assert "3 bpm higher" in sig.reason
+
+
+@pytest.mark.parametrize("dh,kind", [(10, "well above"), (13, "12 bpm off"),
+                                     (-13, "12 bpm off")])
+def test_matched_hr_keeps_the_anomaly_and_fault_limits(dh, kind):
+    est = _estimate(_alike() + _harder(136 + dh))
+    assert _hr(est).abstain == "anomalous" and kind in _hr(est).reason
+    _assert_held(est)
+
+
+def test_hr_reason_and_effect_direction_agree():
+    """Random fallback weeks: the reason, the estimate and the agreeing rides
+    all name the direction of the matched-power offset, or none."""
+    rng = random.Random(13)
+    seen = {"lower": 0, "higher": 0, "neither": 0}
+    for _ in range(150):
+        base = [_r(d, rng.randint(160, 175), rng.randint(130, 144))
+                for d in (18, 19, 20)]
+        recent = [_r(d, rng.randint(158, 180), rng.randint(126, 150),
+                     rng.choice([None, 2, 5, 8, 9]))
+                  for d in rng.sample(range(1, 14), rng.randint(2, 4))]
+        est = _estimate(base + recent)
+        hr = _hr(est)
+        case = [(r.power[0], r.heartrate[0], r.rpe) for r in base + recent]
+        word = next((w for w in ("lower", "higher") if w in hr.reason), "neither")
+        seen[word] += 1
+        if word == "lower":
+            assert hr.estimate >= CURRENT, (case, hr)
+        elif word == "higher":
+            assert hr.estimate <= CURRENT, (case, hr)
+        else:
+            assert hr.estimate in (None, CURRENT), (case, hr)
+        if est.direction == "down":
+            assert word == "higher" and hr.agreeing >= 2, (case, est)
+    assert min(seen.values()) >= 10, seen
+
+
+def test_regression_path_preserves_revision12_sign_gate():
+    est = _estimate(_lower_low_power_higher(6, 10))
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "do not agree" in _hr(est).reason
+    assert est.direction == "unchanged"
+
+
+def test_the_fallback_has_the_same_sign_gate():
+    """+7 bpm on 160 against -5 on 100: higher on average in bpm, better on
+    average in watts per heartbeat. Hold."""
+    base = [_r(18, 130, 160), _r(19, 190, 100), _r(20, 130, 160)]
+    sig = fe.hr_efficiency_signal(
+        base + [_r(1, 130, 167), _r(2, 190, 95)], CURRENT, _NOW)
+    assert sig.estimate == CURRENT and sig.agreeing == 0
+    assert "do not agree" in sig.reason
+
+
+# ================================================ R13.3 individual RPE votes
+def _neutral(days, neutral, rpe):
+    return dataclasses.replace(_typed(days, rpe), neutral_rpe=neutral)
+
+
+def _rpe_signal(rides):
+    return fe.rpe_signal(rides, CURRENT, _NOW)
+
+
+def test_nearest_integer_rpe_does_not_supply_harder_vote():
+    """150 W for an hour predicts 3.985; the 4 a rider can enter is that."""
+    assert fe.expected_rpe(150 / CURRENT, 3600) == pytest.approx(3.985, abs=0.01)
+    sig = _rpe_signal([_r(1, 150, None, 4), _r(2, 150, None, 4),
+                       _r(3, 165, None, 9), _r(4, 165, None, 9)])
+    assert sig.estimate < CURRENT and sig.agreeing == 2
+
+
+def test_two_neutral_ratings_and_one_outlier_cannot_drop():
+    """Repro: 4, 4 and 9 were three rides agreeing: 240 -> 238."""
+    est = _estimate([_r(1, 150, None, 4), _r(2, 150, None, 4),
+                     _r(3, 165, None, 9)])
+    assert est.direction == "unchanged" and est.proposed_ftp == CURRENT
+    assert _rpe(est).agreeing == 1
+    assert "only 1 of 3 rated rides" in _rpe(est).reason
+
+
+def test_three_meaningfully_harder_ratings_can_drop_without_hr():
+    est = _estimate(_harder(None))
+    assert _rpe(est).agreeing == 3
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
+@pytest.mark.parametrize("neutral,direction", [(6.5, "down"), (7.5, "up")])
+def test_rpe_agreement_exactly_at_half_point(neutral, direction):
+    est = _estimate([_neutral(d, neutral, 7) for d in (1, 2, 3)])
+    assert _rpe(est).agreeing == 3
+    assert est.direction == direction
+
+
+@pytest.mark.parametrize("neutral,outlier", [(6.51, 10), (7.49, 2)])
+def test_rpe_agreement_just_inside_neutral_band(neutral, outlier):
+    """0.49 points off is no vote, though the far-off third ride takes the
+    average well past the threshold."""
+    sig = _rpe_signal([_neutral(1, neutral, 7), _neutral(2, neutral, 7),
+                       _neutral(3, 5.0, outlier)])
+    assert sig.agreeing == 1
+    assert sig.estimate == CURRENT and "holding" in sig.reason
+
+
+def test_rpe_vote_respects_workout_specific_neutral():
+    """165 W rated 7: harder than the curve's 5, easier than a neutral of 8,
+    and neutral for a workout expected to feel like a 7."""
+    rides = [_r(d, 165, None, 7) for d in (1, 2, 3)]
+    curve = _rpe_signal(rides)
+    assert curve.estimate < CURRENT and curve.agreeing == 3
+    easier = _rpe_signal([dataclasses.replace(r, neutral_rpe=8.0) for r in rides])
+    assert easier.estimate > CURRENT and easier.agreeing == 3
+    mixed = _rpe_signal([dataclasses.replace(r, neutral_rpe=7.0)
+                         for r in rides[:2]] + _harder(None, days=(3,)))
+    assert mixed.estimate == CURRENT and mixed.agreeing == 1
+
+
+def test_rpe_sign_gate_survives_agreement_change():
+    """Two meaningful easier votes, but the average gap says harder."""
+    sig = _rpe_signal([_typed(1, 9), _typed(2, 4), _typed(3, 4)])
+    assert sig.estimate == CURRENT and sig.agreeing == 0
+    assert "do not agree" in sig.reason
+
+
+# ================================================ the decision matrix
+_HARD, _NEUTRAL, _EASY = 8, 5, 2      # ratings of an hour at 165 W (predicts 5)
+
+
+def _week(ratings, hr):
+    """Rides at 165 W in the last fortnight, one per rating (None: unrated)."""
+    line = 120 + 0.25 * (165 - 140)
+    base, bpm = {
+        "higher": (_baseline(), line + 5),
+        "higher, matched blocks": (_alike(), 141),
+        "lower": (_baseline(), line - 5),
+        "neutral": (_baseline(), line),
+        "missing": ([_with_hr(r, []) for r in _baseline()], None),
+        "faulty": (_baseline(), 230),
+        "anomalous": (_baseline(), line + 10),
+        # 2.2% fewer watts per heartbeat, at another power.
+        "unmatched": (_alike(175, 140), 135),
+    }[hr]
+    return base + [_r(1 + 2 * i, 165, bpm, rpe) for i, rpe in enumerate(ratings)]
+
+
+@pytest.mark.parametrize("ratings,hr,allowed", [
+    ((None, None, None), "higher", False),
+    ((_HARD, None, None), "higher", False),
+    ((_HARD, _NEUTRAL, _NEUTRAL), "higher", False),
+    ((_HARD, _HARD), "higher", True),
+    ((_HARD, _HARD), "higher, matched blocks", True),
+    ((_HARD, _HARD), "missing", False),
+    ((_HARD, _HARD, _HARD), "missing", True),
+    ((_HARD, _HARD, _HARD), "lower", False),
+    ((_HARD, _HARD, _HARD), "neutral", False),
+    ((_HARD, _HARD, _HARD), "faulty", False),
+    ((_HARD, _HARD, _HARD), "anomalous", False),
+    ((_HARD, _HARD, _HARD), "unmatched", False),
+    ((_HARD, _NEUTRAL, _NEUTRAL), "missing", False),
+    ((_EASY, _EASY, _EASY), "higher", False),
+])
+def test_estimator_decision_matrix(ratings, hr, allowed):
+    est = _estimate(_week(ratings, hr))
+    if allowed:
+        assert est.direction == "down"
+        assert CURRENT * (1 - fe.WEEKLY_CAP) <= est.proposed_ftp < CURRENT
+    else:
+        assert est.direction != "down" and est.proposed_ftp >= CURRENT
