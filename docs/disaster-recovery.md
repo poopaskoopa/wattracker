@@ -115,9 +115,14 @@ refuses to open a newer database.
 
 **Start fresh:** open the app and register an account. Done.
 
+**Before you move, delete or restore any WatTracker data, stop WatTracker:** quit
+the app, run `./stop.sh` if you used `./start.sh`, and close anything else that has
+the database open. A program that still has the old database open can damage the
+restored one, and the restore cannot always detect it.
+
 **Restore the whole data folder** (preferred). Do this before first opening
-the app. If you already opened it, quit it (and run `./stop.sh` if you used
-`./start.sh`). These commands move any new folder aside first:
+the app. If you already opened it, stop it as above. These commands move any new
+folder aside first:
 
 ```sh
 [ -e ~/.wattracker ] && mv ~/.wattracker ~/.wattracker.before-restore-$(date +%Y%m%d%H%M%S)
@@ -187,7 +192,8 @@ The tool first saves any database it is about to replace.
 
 **If it says `the database is in use by another program`,** nothing is damaged: do
 not move any files. Quit WatTracker, run `./stop.sh` if you used `./start.sh`,
-close anything else that has the database open, and try again.
+close anything else that has the database open, and try again. `Refusing to restore:
+a wattracker process is running` or `something is listening on port` means the same.
 
 **If it says `pre-restore backup failed`,** read the rest of the line:
 
@@ -195,26 +201,50 @@ close anything else that has the database open, and try again.
   database) and try again.
 - `Permission denied` or `disk I/O error`: fix access to the data folder, or check
   the disk, and try again.
-- `malformed` or `not a database`: the current database is damaged. With WatTracker
-  quit, move it aside, list the backups again because the numbers can change, then
-  restore:
+- `malformed` or `not a database`: the current database is damaged.
+  [Move it aside](#move-the-database-aside), then restore.
 
-```sh
-d=~/.wattracker/damaged-$(date +%Y%m%d%H%M%S)
-mkdir "$d" && mv ~/.wattracker/wattracker.db* "$d"/
-```
-
-**If it says `different page size`,** move the current database aside with the same
-commands, then restore.
+**If it says `different page size`,** [move the current database
+aside](#move-the-database-aside), then restore.
 
 **If it says `the final check failed` or `may or may not have taken effect`,** do not
 open WatTracker. The previous database is saved as the `pre-restore` backup it names.
 Check the disk and free space, list the backups again because the numbers have
 changed, then restore again.
 
-**If it says `another program created a database during the restore`,** quit that
-program. If you opened WatTracker by mistake and have nothing new in it, run the
-restore again. Otherwise check that database first: its newest data may be lost.
+**If it says `another program created a database during the restore`,** nothing was
+restored, and the new database and your backups were left alone. Stop everything that
+uses WatTracker's data. Then open WatTracker, look at what is in that database, and
+quit it again. If you need nothing in it, run the restore again: it saves that
+database as a `pre-restore` backup first. If you do need something in it, [move it
+aside](#move-the-database-aside) and keep it, then restore.
+
+**If it says `files that belong to one are still there`,** the database is missing but
+its `-wal`, `-shm` or `-journal` file is not. That file may hold rides saved nowhere
+else, so do not delete it. Nothing was changed. [Move the files
+aside](#move-the-database-aside), keep them, then restore.
+
+**If it says `This step needs a drive that supports hard links`,** the data folder is
+on a drive that cannot restore safely, such as FAT, exFAT or some network drives. No
+database was created. Copy the **whole** data folder to this computer's main drive and
+set `WATTRACKER_DATA_DIR` to the copy. If you use `WATTRACKER_DB`, set it to the
+database's path inside the copy. Then restore again in the same terminal. Keep them
+set every time you start WatTracker, or it opens the old folder.
+
+#### Move the database aside
+
+Only when a message above sends you here. **Stop WatTracker first,** as above. These
+commands move `wattracker.db` **together** with any `wattracker.db-wal`, `-shm` and
+`-journal` file to a new folder. Never move or delete just one of them, and keep the
+folder. If you use `WATTRACKER_DATA_DIR` or `WATTRACKER_DB`, use that place instead of
+`~/.wattracker`.
+
+```sh
+d=~/.wattracker/set-aside-$(date +%Y%m%d%H%M%S)
+mkdir "$d" && mv ~/.wattracker/wattracker.db* "$d"/
+```
+
+Then list the backups again, because the numbers can change, and restore.
 
 #### Windows commands
 
@@ -243,11 +273,11 @@ Copy-Item "E:\wattracker-YYYYMMDD-HHMMSS-daily.db" "$HOME\.wattracker\backups"
 & "$env:LOCALAPPDATA\Programs\wattracker\wattracker-restore.exe" --restore 1
 ```
 
-Move the current database aside, only when the message says the database is damaged
-(`malformed` or `not a database`) or has a different page size:
+[Move the database aside](#move-the-database-aside), together with its `-wal`, `-shm`
+and `-journal` files, only when a message sends you there:
 
 ```powershell
-$d = "$HOME\.wattracker\damaged-$(Get-Date -Format yyyyMMddHHmmss)"
+$d = "$HOME\.wattracker\set-aside-$(Get-Date -Format yyyyMMddHHmmss)"
 New-Item -ItemType Directory $d
 Move-Item "$HOME\.wattracker\wattracker.db*" $d
 ```
@@ -308,6 +338,7 @@ read -rs WATTRACKER_CLOUD_OPERATOR_TOKEN && export WATTRACKER_CLOUD_OPERATOR_TOK
 - Revoking cuts off that desktop and all its phones. It does not delete their
   cloud data, and a revoked desktop can no longer delete it either.
 - Revoking cannot be undone.
+- **Before every `invite`,** [check for room](#check-for-room-first).
 
 ### Which handle is whose
 
@@ -324,19 +355,73 @@ Count the rows first:
 - **Fewer than 64:** the list is complete, but it still cannot tell you whose a
   handle is.
 - **0 rows** usually means the command failed. Run it without the `| grep` part.
+  Trust a zero only if it prints `{"installations": []}`.
 
-**Write each handle down when it is created.** Enroll one desktop at a time, and
-let any other unused invitation expire first (15 minutes). List before and after.
-If both lists have fewer than 64 rows and exactly one handle is new, write it down
-with the rider's name and the date. If two are new, revoke those two and enroll both
-riders again, one at a time.
+#### Check for room first
+
+**Do this before the first invitation, every time,** also when you replace a computer
+or try a failed enrollment again.
+
+1. Let every unused invitation expire (15 minutes).
+2. Count every row, including revoked ones.
+3. Add one for **every** new desktop account you expect to enroll, including
+   replacements. Each WatTracker account on a computer counts.
+4. **Go on only if the total is less than 64.** If it reaches 64, stop before sending
+   any invitation.
+
+| Rows now | You plan to enroll | Total | |
+|---|---|---|---|
+| 62 | 1 | 63 | Go on |
+| 63 | 1 | 64 | **Stop** |
+| 62 | 2 | 64 | **Stop**, also for the first one |
+
+Revoking an installation leaves its row in the list, so it does not make room. With 63
+rows you cannot identify even one more enrollment this way.
+
+**If the command failed, or you are not sure of the count, stop.** Check the command's
+full output before trusting a zero.
+
+**If there is no room,** pause ordinary enrollment. Riders already connected are not
+affected, and a handle in your notes can still be revoked. If a device is missing or the
+operator token leaked, keep the public API off and
+[contain it](#contain-a-missing-device). Do not guess, and do not delete anything just
+to make room.
+
+#### Write each handle down
+
+Do this for one desktop at a time, after [checking for room](#check-for-room-first).
+
+1. List, and keep the full output.
+2. Send one invitation and wait until that rider has enrolled.
+3. List again. Go on only if both lists have fewer than 64 rows, every old handle is
+   still there and **exactly one** is new.
+4. Write down, somewhere private, the rider's name, the new handle, the date and the
+   number of rows. Save this list too: you cannot list while the cloud is off.
+
+**No new handle?** It did not enroll, or not yet. Let the invitation expire, then
+[check for room](#check-for-room-first) again before sending another. An enrollment
+that seemed to fail may still have added a row.
+
+**Two or more new handles? Stop.** You cannot tell which is whose. Send no more
+invitations, and do not revoke by guessing. First find out who used an invitation:
+
+- **You can name everyone,** each of them can generate a pairing code, there are exactly
+  as many new handles as people, and no device is missing: nobody needs cutting off. Note
+  that these handles belong to these riders together. To settle it, and only if there is
+  [room](#check-for-room-first) for all of them, have each [enroll
+  again](#enrolling-again), one at a time. Once each has a new handle in your notes, the
+  ones you noted together are all old: revoke them. Without room, leave the note as it is.
+- **Otherwise** someone else may have enrolled. Treat it as a
+  [leaked operator token](#if-the-operator-token-leaks).
 
 **No notes yet?** If you have only ever invited one rider, the list has fewer than
-64 rows and exactly one handle is `active`, that handle is theirs. Otherwise have
-the riders [enroll again](#enrolling-again) one at a time, and note each new
-handle. They must also pair every phone again. Once **every** rider has enrolled
-again and is in your notes, and the list has fewer than 64 rows, every `active`
-handle that is not in your notes is an old one: revoke it.
+64 rows and exactly one handle is `active`, that handle is theirs. If you have ever
+invited anyone else, one `active` handle proves nothing. Then
+[check for room](#check-for-room-first) for **all** the riders. If there is room, have
+them [enroll again](#enrolling-again) one at a time, and note each new handle. They must
+also pair every phone again. Once **every** rider has enrolled again and is in your
+notes, and the list has fewer than 64 rows, every `active` handle that is not in your
+notes is an old one: revoke it.
 
 <a id="find-the-old-handle"></a>**Revoke one installation only if** its handle is
 in your notes, or the list has fewer than 64 rows and your notes name the owner of
@@ -362,17 +447,20 @@ In steps 2 and 3, ignore an older code still on the page and read the message:
 - `Cloud enrollment is not complete`: this desktop has no finished enrollment it can
   use, so the test proves nothing about the revoked handle.
 
+If **Enrollment** says `Busy with another cloud operation. Reload this page in a minute.`,
+do that before you trust anything on the page.
+
 1. The command must print `"status": "revoked"` with the handle from your notes.
 2. **Every other rider:** first check that the API is on (the
    [kill switch check](#kill-switch) prints `404`). With **Enable cloud sync**
    ticked and saved, each clicks **Generate pairing code**. A new code with no
    error message means they are fine. On a failure, check their internet connection
    and that the computer's keychain is unlocked, and try again. If it still fails,
-   treat them as wrongly revoked: they need a new invitation and must pair every
-   phone again, and the missing device **may still work**, so
-   [contain it](#contain-a-missing-device). (Their desktop still says **Enrolled**.
-   Its status may show `Cloud RPE edit pull failed.`, or `cloud sync failed (401)`
-   once there is something new to upload.)
+   treat them as wrongly revoked: the missing device **may still work**, so
+   [contain it](#contain-a-missing-device) first. Later they need a new invitation, after
+   you [check for room](#check-for-room-first), and must pair every phone again. (Their
+   desktop still says **Enrolled**. Its status may show `Cloud RPE edit pull failed.`,
+   or `cloud sync failed (401)` once there is something new to upload.)
 3. **The affected rider,** only if their desktop has not enrolled again and they got
    a code just before you revoked: with sync still on, the internet working and the
    keychain unlocked, the same click must now show the failure message, and Settings
@@ -393,21 +481,32 @@ downloaded stays on it.
    nothing turns it on by itself.
 2. While it is off, `list-installations`, `invite` and `revoke-installation` do not
    work, and a revoke misleadingly says `no such installation`. So look for your
-   notes and have your commands ready first.
+   notes and have your commands ready first. **Do not turn the API on just to count.**
 3. **If you find the handle:** turn the API on, wait until the check prints `404`,
    then revoke immediately. `no such installation` before then only means the API
    is still off. Then [check](#after-revoking-check-it-was-the-right-one). The
-   missing device can read from the moment the API is on until the revoke
-   succeeds. If any check fails, turn it off again.
-4. **If you cannot find it,** either stay off, or start everyone again. Both ways
-   below cut off **every** desktop and phone: each rider must then
+   missing device can read, and send any changes it is allowed to, from the moment the
+   API is on until the revoke succeeds. If any check fails, turn it off again. The number
+   of rows does not matter here.
+4. **If you cannot find it, stay off.** That is always safe. You can also start everyone
+   again. Both ways below cut off **every** desktop and phone: each rider must then
    [enroll again](#enrolling-again), one at a time, and pair every phone again.
    Warn them first.
-   - **Fewer than 64 rows:** turn the API on, list, and revoke every `active`
-     handle. List again: there must be fewer than 64 rows and none `active`.
-     The missing device can read until its own handle is revoked.
-   - **64 rows:** no command can show or revoke a hidden, unrecorded installation.
-     Keep the API off and [reset every enrollment](#reset-every-enrollment).
+   - **Revoke everyone,** only if **all** of this is true:
+     - you have a complete saved list (fewer than 64 rows);
+     - nobody can have enrolled since you saved it;
+     - its rows, plus one for **every** desktop account that must enroll again, total
+       less than 64.
+
+     Turn the API on and list. The list must match the saved one: if not, turn the API
+     off again. Revoke every `active` handle, then list again: the same number of rows,
+     and none `active`. If not, turn the API off again. The missing device can read, and
+     send any changes it is allowed to, until its own handle is revoked. Then
+     [check for room](#check-for-room-first) again before the first invitation.
+   - **The list is full, you are not sure of it, or there is too little room:** revoking
+     everyone cannot settle it. No command can show or revoke a hidden, unrecorded
+     installation. Keep the API off. The last resort, which only the cloud's owner may
+     choose, is to [reset every enrollment](#reset-every-enrollment).
 
 #### Reset every enrollment
 
@@ -425,12 +524,15 @@ pairing and invitation, then lets a normal redeploy create it again, empty.
 
    ```sh
    export STORAGE_NAME='YOUR_STORAGE_NAME'
-   TABLES="https://management.azure.com$(az storage account show --name "$STORAGE_NAME" \
-     --resource-group "$RESOURCE_GROUP" --query id --output tsv)/tableServices/default/tables"
+   STORAGE_ID="$(az storage account show --name "$STORAGE_NAME" \
+     --resource-group "$RESOURCE_GROUP" --query id --output tsv)"
+   echo "$STORAGE_ID"
+   TABLES="https://management.azure.com$STORAGE_ID/tableServices/default/tables"
    az rest --method get --url "$TABLES?api-version=2023-05-01" --query "value[].name" --output tsv
    ```
 
-   It must list `CloudAuth`, `CloudControl`, `CloudObjects` and `CloudReplay`. If
+   The first line must contain your subscription ID, resource group and storage name.
+   The rest must list `CloudAuth`, `CloudControl`, `CloudObjects` and `CloudReplay`. If
    not, stop. Delete only `CloudAuth`: `CloudControl` keeps the API off.
 2. **Before deleting anything, check that you can redeploy.** Run
    [3A](#3a-redeploy-storage-intact) now, with the API still off. Go on only if it
@@ -442,18 +544,25 @@ pairing and invitation, then lets a normal redeploy create it again, empty.
    az rest --method delete --url "$TABLES/CloudAuth?api-version=2023-05-01"
    ```
 
+   Run the last command of step 1 again. `CloudAuth` must be gone, which can take a
+   minute, and the other three must still be there. If another one is missing, do not
+   turn the API on.
 4. Wait five minutes, then run [3A](#3a-redeploy-storage-intact) again with the same
-   secrets. **If it fails, do not stop here:** wait ten minutes and run it again.
-   Repeating it is safe. The API stays off.
-5. Wait ten minutes for Azure to apply the permissions, then turn the API on.
-   `admin list-installations` must print `{"installations": []}`. That proves the
-   missing device is cut off.
+   secrets. **If it does not end with `cloud deployment completed`, do not stop here:**
+   wait ten minutes and run it again. Repeating it is safe. The API stays off.
+5. Wait ten minutes for Azure to apply the permissions. List the tables again: all four
+   must be there. The [kill switch check](#kill-switch) must still print `503`. Then turn
+   the API on. `admin list-installations` must print `{"installations": []}`. That
+   proves the missing device is cut off. If you have an old phone or desktop at hand,
+   check that it can no longer update or generate a pairing code.
    - **If it prints an error,** the permissions may not be ready. Turn the API off,
      wait ten minutes and try again. If it still fails, turn the API off and run 3A
      again.
    - **If it lists any installation,** the reset did not work. Turn the API off and
      leave it off.
-6. Enroll the riders one at a time, and write down each handle.
+6. [Check for room](#check-for-room-first) for **all** the riders, then enroll them one
+   at a time and [write down each handle](#write-each-handle-down). Even an empty list
+   has room for only 63, and resetting again does not change that.
 
 ### If the operator token leaks
 
@@ -464,13 +573,16 @@ other riders' data with it, or turn the public API back on.
 2. Follow [3A](#3a-redeploy-storage-intact) with a new token. `admin version` works
    while the API is off.
 3. Wait 15 minutes for any stolen invitation to expire, then turn the API on.
-4. Count the rows and list. **The 64-row limit applies here too.** Only if there are
-   fewer than 64, and your notes name the handle of every real rider, is any other
-   `active` handle the intruder's: revoke it, then
-   [check](#after-revoking-check-it-was-the-right-one). A rider the intruder revoked
-   needs a new invitation.
-5. Otherwise you cannot tell the intruder from a rider. Do not guess: turn the API
-   off again and use step 4 of [Contain a missing device](#contain-a-missing-device).
+4. Count the rows and list, **before you send any invitation. The 64-row limit applies
+   here too.** Only if there are fewer than 64, and your notes name every handle that
+   belongs to a real rider, is any other `active` handle the intruder's: revoke it, then
+   [check](#after-revoking-check-it-was-the-right-one).
+5. A rider the intruder revoked needs a new invitation. First
+   [check for room](#check-for-room-first) for **all** of them.
+6. If the list is full, your notes do not cover every real rider, or there is too little
+   room for everyone who needs a new invitation, turn the API off again. Do not guess
+   which handle is the intruder's. Use step 4 of
+   [Contain a missing device](#contain-a-missing-device).
    Leaving an unknown installation in place does not expose riders' data, but it can
    use your storage and budget.
 
@@ -519,16 +631,28 @@ Paste each saved secret at its silent prompt. To replace one, run the matching
 `openssl` command in 3B, **save the output in the password manager first**, then
 paste it.
 
-**If the script says `cloud admin version command failed`,** the deployment
-itself has finished; only the final check failed. The app may have been slow to
-start, or, if you replaced the operator token, may still hold the old one.
+**You are done only when the script ends with `cloud deployment completed`.** It prints
+that only after the running cloud reports the build it should be running. This needs
+[#549](https://github.com/poopaskoopa/wattracker/pull/549), so that page must say
+**Merged**.
 
-1. Run `admin version`. If it fails twice, restart the active revision of both
-   container apps in the Azure portal and try again.
-2. Run the same `deploy_cloud.py` command again until it ends with `cloud
-   deployment completed`. That also makes `readImage` and `syncImage` match what
-   is deployed: the script may have put the old values back. Do not deploy that
-   file with `az` before then, or you could bring back the old image.
+**If the script fails but says that the Azure deployment succeeded,** the new version is
+deployed, but the script could not confirm that it is running. The app may be slow to
+start, may still run the old build, or, if you replaced the operator token, may still
+hold the old one. `main.local.bicepparam` already matches what is deployed: do not change
+it back.
+
+1. Wait a few minutes, then run the command that the script printed.
+2. If it still fails, restart the active revision of both container apps in the Azure
+   portal and try again.
+3. Run the same `deploy_cloud.py` command again until it ends with `cloud deployment
+   completed`. Repeating it is safe.
+
+**If the script fails without saying that,** treat the redeploy as not done. The script
+puts the old `readImage` and `syncImage` back if it had changed them. If it printed a
+command to check the Azure deployment, run that until it no longer says `Running`. Fix
+what the error names, then run the same `deploy_cloud.py` command again. Do not deploy
+that file with `az` before then, or you could bring back the old image.
 
 **If the script stops with `GitHub CLI failed`** but `gh auth status` is fine,
 the image in the parameter file may be older than GitHub's 90 days of logs. Get
@@ -566,7 +690,8 @@ only if the old cloud is gone for good.** If Azure says a role still has
 assignments, stop: a running cloud may be using it. None of this has been tested.
 
 Every enrollment and pairing is gone. Each desktop needs a new invitation and
-each phone a new pairing.
+each phone a new pairing. [Check for room](#check-for-room-first) before the first one:
+even an empty list has room for only 63.
 
 1. **Secrets.** Generate them, and save them in a password manager before
    going on:
@@ -658,9 +783,11 @@ Otherwise, if the address differs:
    ```
 
 2. Ship new builds: [rebuilding the phone apps](#rebuilding-the-phone-apps).
-3. [Enroll every desktop again](#enrolling-again) with a new invitation, and pair
-   every phone again (step 5), with the new build if you shipped one. If the storage
-   is new, there is no old handle to revoke.
+3. **Owner:** [check for room](#check-for-room-first) for **every** desktop account
+   before the first invitation. If the storage is the old one, the old rows still count.
+4. [Enroll every desktop again](#enrolling-again) with a new invitation, one at a time,
+   and pair every phone again (step 5), with the new build if you shipped one. If the
+   storage is new, there is no old handle to revoke.
 
 ### Kill switch
 
@@ -713,16 +840,18 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 
 ## 4. Connect a desktop to the cloud
 
-1. **Owner:** list the installations, then run `admin invite` and send the rider
-   the invitation and the read endpoint privately. The invitation works once, for
-   15 minutes. Enroll one desktop at a time.
+1. **Owner:** [check for room](#check-for-room-first) for everyone you plan to enroll,
+   not just this rider. List the installations and keep the output, then run
+   `admin invite` and send the rider the invitation and the read endpoint privately. The
+   invitation works once, for 15 minutes. Enroll one desktop at a time.
 2. **Rider:** in **Settings > Cloud sync**, fill in **Cloud read endpoint** and
    **Enrollment invitation**, tick **Enable cloud sync**, and click **Save
    cloud settings**.
 3. Wait for **Last successful push** to show a time. Sync runs every 15
    minutes.
-4. **Owner:** list again and
-   [write down the new handle](#which-handle-is-whose) and whose it is.
+4. **Owner:** list again. If exactly one handle is new,
+   [write it down](#write-each-handle-down) with whose it is. If not, follow that section
+   before sending another invitation.
 
 ### Enrolling again
 
@@ -730,22 +859,38 @@ permissions, then try [3A](#3a-redeploy-storage-intact).
 [#541](https://github.com/poopaskoopa/wattracker/pull/541). Without it, enrolling
 again reports success but uploads almost nothing.
 
+**Every enrollment adds a row to the owner's list,** and one that seemed to fail may
+have too. **Owner: [check for room](#check-for-room-first) before every new invitation**
+mentioned below.
+
 **Enrolling again does not disconnect phones paired before.** They keep reading
 the old cloud copy, which no longer updates, until the owner revokes the old
 installation. This desktop can no longer see or revoke them. So, every time you
 enroll again:
 
-1. **Lost or stolen phone or computer?** Follow
-   [Lost or stolen phone](#lost-or-stolen-phone) **now**.
+1. **Is a phone or computer lost or stolen, or should a phone lose access?** Follow
+   [Lost or stolen phone](#lost-or-stolen-phone) **now, before you enroll**.
+   Afterwards this desktop can no longer do it.
 2. **Owner, required:** revoke the old handle as soon as you are
    [sure which one it is](#find-the-old-handle), with
    `admin revoke-installation HANDLE`, then
    [check](#after-revoking-check-it-was-the-right-one). This cuts off the old
    phones. It does not delete the old installation's cloud data, and there is no
-   command that does.
+   command that does. (Settings may offer **Delete all cloud data**. It covers only the
+   installation enrolled now, so to use it on the old one, do that before enrolling
+   again.)
 3. **On each phone you still have:** **Settings > Remove this device**, then pair
    it again ([step 5](#5-phone)). Click **Generate pairing code** for a fresh code;
-   do not use one already on the page.
+   do not use one from a screenshot or from a page that was already open.
+
+**Reload Settings after enrolling again or restarting the app.** The form to delete all
+cloud data names the cloud it will empty, and works only for the installation that page
+showed. A page that was already open deletes nothing and asks you to confirm again.
+
+**If Settings says `Busy with another cloud operation. Reload this page in a minute.`,**
+do that. It is replacing the enrollment, so it cannot say yet whether this desktop is
+enrolled. `Another cloud operation is still running` means that your click did nothing:
+try again in a minute. An invitation you entered is not used up.
 
 If you run from source, install with `pip install -e '.[desktop,ble]'` as in the
 quickstart. `./start.sh` alone does not install what enrolling needs.
@@ -757,9 +902,9 @@ computer's clock must be correct to within five minutes.
 says **Enrolled**. Otherwise the cloud can reject every upload, and Settings
 shows `cloud sync failed (409)`.
 
-**If Settings says `Cloud enrollment is not complete`,** for example because the app
-quit while enrolling, unlock the computer's keychain and try again first. If it still
-says so, enroll again with a new invitation. For `Cloud sync endpoint is not
+**If Settings says `Cloud enrollment is not complete`,** unlock the computer's keychain
+and try again. If it still says so, or the app quit while enrolling or was restarted
+since, enroll again with a new invitation. For `Cloud sync endpoint is not
 configured`, go straight to a new invitation.
 
 **If enrolling keeps saying `OS secure credential storage is unavailable`** although
@@ -798,7 +943,8 @@ Do this first. Until it is cut off, the phone can keep reading that rider's data
     `admin revoke-installation HANDLE`, then
     [check it was the right one](#after-revoking-check-it-was-the-right-one). If the
     rider's desktop still uses that handle, it is cut off too:
-    [enroll it again](#enrolling-again). If your notes show several
+    [enroll it again](#enrolling-again), after
+    [checking for room](#check-for-room-first). If your notes show several
     old handles for that rider and you are unsure which, revoke all of theirs.
   - **You did not, or are not sure:** [contain it](#contain-a-missing-device) first,
     then work out which it is. Do not revoke by guessing: that can cut off other
