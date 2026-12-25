@@ -14,7 +14,9 @@ something accepting TCP on port 8000. It also refuses when it cannot get SQLite'
 exclusive lock on the live DB, which any other WAL connection that has read the
 DB blocks, even an idle one. The lock is a second check, not a replacement for
 stopping the server: a connection that was opened but has never touched the DB
-holds no lock and goes unnoticed. It then simply reads the restored database.
+holds no lock and goes unnoticed. It then simply reads the restored database,
+unless the DB file was deleted or moved away after it was opened: it still has
+the old file, and writing through it can corrupt the restored one.
 
 Safety
 ------
