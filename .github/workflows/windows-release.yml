@@ -1,5 +1,10 @@
 name: Windows signed release
 
+# Disabled (both jobs carry `if: false`) until there is a code-signing
+# certificate and #578 is fixed. Same boundary as macos-release.yml, which
+# explains it: `build` runs all third-party code with no environment and no
+# secrets, `sign` is the only job in `windows-code-signing` and installs
+# nothing.
 on:
   push:
     tags:
@@ -9,24 +14,33 @@ permissions:
   contents: read
 
 jobs:
-  build-test-sign:
+  build:
     if: ${{ false }}
     runs-on: windows-latest
-    environment: windows-code-signing
     timeout-minutes: 45
     env:
       WATTRACKER_AUTO_SCAN: "0"
       WATTRACKER_OPEN_BROWSER: "0"
 
     steps:
+      # checkout v6.0.2 or newer: see macos-release.yml on annotated tags.
       - name: Check out selected source
-        uses: actions/checkout@v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Require the tagged commit to be on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tag points at a commit that is not an ancestor of origin/main." >&2
+            exit 1
+          fi
+
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
@@ -129,6 +143,63 @@ jobs:
         run: |
           python "packaging\smoke_frozen_connector.py" "dist\WattrackerConnector.exe"
 
+      - name: Pack the unsigned binaries for the signing job
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p handoff
+          tar -czf handoff/wattracker-windows-unsigned.tar.gz -C dist \
+            wattracker WattrackerConnector.exe
+
+      # Not a release: an internal hand-off.
+      - name: Hand the unsigned binaries to the signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: internal-windows-unsigned-handoff
+          path: handoff/wattracker-windows-unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    if: ${{ false }}
+    needs: build
+    runs-on: windows-latest
+    environment: windows-code-signing
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out selected source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the tagged commit to be on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tag points at a commit that is not an ancestor of origin/main." >&2
+            exit 1
+          fi
+
+      - name: Download the unsigned binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: internal-windows-unsigned-handoff
+          path: handoff
+
+      # Into an empty directory, so nothing in the archive can land on top of
+      # the packaging/ scripts this job is about to run.
+      - name: Unpack the unsigned binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          tar -xzf handoff/wattracker-windows-unsigned.tar.gz -C dist
+          test -f dist/wattracker/wattracker.exe
+          test -f dist/WattrackerConnector.exe
+
       - name: Sign and verify every frozen binary
         shell: pwsh
         env:
@@ -171,7 +242,7 @@ jobs:
             Set-Content -Path "release\WattrackerConnector.exe.sha256" -Encoding ascii
 
       - name: Upload signed artifact only
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wattracker-windows-x64-signed
           path: |
