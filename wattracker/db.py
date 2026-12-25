@@ -1704,6 +1704,9 @@ def _numeric_ftp(value) -> Optional[float]:
 def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) -> dict:
     """Merge non-empty updates into a user's settings row (upsert).
 
+    Only the columns in ``updates`` that pass validation are written. Returns
+    the merged settings.
+
     Three keys are filtered here rather than at each caller, because this is the
     single choke point every writer goes through: ``timezone`` (must be a real
     IANA zone), ``zwift_id`` (becomes one folder name under the Zwift Workouts
@@ -1719,71 +1722,58 @@ def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) 
     decides it on the way out. Storing an out-of-range number is therefore still
     allowed here - it is inert, and both readers already refuse it.
     """
-    current = get_user_settings(user_id, path=path)
-    previous_cutoff = current.get("history_start_date")
-    previous_timezone = current.get("timezone")
-    for key in _SETTING_KEYS:
-        if key == "history_start_date" and key in updates and updates[key] in (None, ""):
-            current[key] = None
-        elif key in updates and updates[key] not in (None, ""):
-            value = updates[key]
-            if key == "ftp":
-                number = _numeric_ftp(value)
-                if number is None:
-                    _log.warning("refusing to store non-numeric ftp: %r", value)
-                else:
-                    current[key] = number
-            elif key == "timezone":
-                timezone = value.strip() if isinstance(value, str) else value
-                if valid_timezone(timezone):
-                    current[key] = timezone
-            elif key == "history_start_date":
-                try:
-                    current[key] = _dt.date.fromisoformat(str(value)).isoformat()
-                except (TypeError, ValueError):
-                    _log.warning("refusing invalid history_start_date: %r", value)
-            elif key == "zwift_id":
-                safe = safe_zwift_id(str(value))
-                if safe:
-                    current[key] = safe
-                else:
-                    _log.warning("refusing to store unusable zwift_id: %r", value)
-            else:
-                current[key] = value
     conn = connect(path)
     try:
+        # One write transaction from the read to the commit, and only the
+        # accepted columns written: a change committed by another request (an
+        # FTP above all) is never put back to what it was before.
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            """
-            INSERT INTO user_settings
-                (user_id, ftp, zwift_id, activities_dir, workouts_dir,
-                 zwift_email, weight_kg, hr_max, timezone, history_start_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                ftp=excluded.ftp,
-                zwift_id=excluded.zwift_id,
-                activities_dir=excluded.activities_dir,
-                workouts_dir=excluded.workouts_dir,
-                zwift_email=excluded.zwift_email,
-                weight_kg=excluded.weight_kg,
-                hr_max=excluded.hr_max,
-                timezone=excluded.timezone,
-                history_start_date=excluded.history_start_date
-            """,
-            (
-                user_id,
-                current["ftp"],
-                current["zwift_id"],
-                current["activities_dir"],
-                current["workouts_dir"],
-                current["zwift_email"],
-                current["weight_kg"],
-                current["hr_max"],
-                current["timezone"],
-                current["history_start_date"],
-            ),
+            "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,)
         )
-        history_changed = current["history_start_date"] != previous_cutoff
-        if (history_changed or current["timezone"] != previous_timezone):
+        current = dict(conn.execute(
+            f"SELECT {', '.join(_SETTING_KEYS)} FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        ).fetchone())
+        accepted: dict = {}
+        for key in _SETTING_KEYS:
+            if key == "history_start_date" and key in updates and updates[key] in (None, ""):
+                accepted[key] = None
+            elif key in updates and updates[key] not in (None, ""):
+                value = updates[key]
+                if key == "ftp":
+                    number = _numeric_ftp(value)
+                    if number is None:
+                        _log.warning("refusing to store non-numeric ftp: %r", value)
+                    else:
+                        accepted[key] = number
+                elif key == "timezone":
+                    timezone = value.strip() if isinstance(value, str) else value
+                    if valid_timezone(timezone):
+                        accepted[key] = timezone
+                elif key == "history_start_date":
+                    try:
+                        accepted[key] = _dt.date.fromisoformat(str(value)).isoformat()
+                    except (TypeError, ValueError):
+                        _log.warning("refusing invalid history_start_date: %r", value)
+                elif key == "zwift_id":
+                    safe = safe_zwift_id(str(value))
+                    if safe:
+                        accepted[key] = safe
+                    else:
+                        _log.warning("refusing to store unusable zwift_id: %r", value)
+                else:
+                    accepted[key] = value
+        if accepted:
+            # Column names come from _SETTING_KEYS, never from the caller.
+            conn.execute(
+                f"UPDATE user_settings SET {', '.join(f'{k} = ?' for k in accepted)} "
+                "WHERE user_id = ?",
+                (*accepted.values(), user_id),
+            )
+        merged = {**current, **accepted}
+        history_changed = merged["history_start_date"] != current["history_start_date"]
+        if history_changed or merged["timezone"] != current["timezone"]:
             try:
                 _invalidate_curve_cache(conn, user_id)
             except sqlite3.OperationalError as exc:
@@ -1799,7 +1789,7 @@ def save_user_settings(user_id: int, updates: dict, path: Optional[str] = None) 
                 if "no such table" not in str(exc).lower():
                     raise
         conn.commit()
-        return current
+        return merged
     finally:
         conn.close()
 

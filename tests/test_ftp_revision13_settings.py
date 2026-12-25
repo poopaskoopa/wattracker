@@ -421,6 +421,149 @@ def test_a_form_without_a_version_can_set_a_first_ftp(client):
     assert importer.training_ftp(client.uid) == 250
 
 
+# ------------------------------------ another FTP landing inside a settings save
+def _land_inside_save(monkeypatch, rival):
+    """Commit ``rival()`` at the last moment ``save_user_settings`` lets it.
+
+    That is just before its connection first takes the write lock, by BEGIN
+    IMMEDIATE or by the first write statement. Whatever it read before then is
+    out of date by the time it writes. Not tied to how it reads the row.
+    """
+    real_save, real_connect = db.save_user_settings, db.connect
+    inside, landed = [], []
+
+    class Racing:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def execute(self, sql, *args):
+            takes_lock = sql.split()[0].upper() in (
+                "BEGIN", "INSERT", "UPDATE", "DELETE")
+            if takes_lock and not landed:
+                assert not self._conn.in_transaction
+                landed.append(None)
+                inside.clear()              # the rival's own connections are plain
+                landed[0] = rival()
+            return self._conn.execute(sql, *args)
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        return Racing(conn) if inside else conn
+
+    def save(*args, **kwargs):
+        if not landed:
+            inside.append(1)
+        try:
+            return real_save(*args, **kwargs)
+        finally:
+            inside.clear()
+    monkeypatch.setattr(db, "connect", connect)
+    monkeypatch.setattr(db, "save_user_settings", save)
+    return landed
+
+
+def _rival(client, kind):
+    """An FTP change by another request, ready to commit; returns its state."""
+    uid = client.uid
+    suggestion = _weekly_check(uid, 250, 257, "up")["suggestion_id"]
+    ride_id = _ramp(uid, 0)
+
+    def commit():
+        if kind == "weekly":
+            client.post("/ftp-suggestion", data={
+                "suggestion_id": suggestion, "decision": "use"})
+        elif kind == "ramp":
+            asked = client.post("/api/ftp/ramp-test/accept",
+                                json={"activity_id": ride_id})
+            assert asked.status_code == 409
+            assert client.post("/api/ftp/ramp-test/accept", json={
+                "activity_id": ride_id, "confirm_older": True,
+                "ftp_version": asked.json()["ftp_version"],
+            }).status_code == 200
+        else:
+            client.post("/profile/ftp", data={"ftp": "265"})
+        return _state(uid)
+    return commit
+
+
+_RIVALS = [("weekly", 257, 257), ("ramp", 172.5, None), ("profile", 265, 265)]
+
+
+@pytest.mark.parametrize("kind,watts,override", _RIVALS)
+def test_timezone_only_save_keeps_an_ftp_committed_during_it(
+        client, monkeypatch, kind, watts, override):
+    uid = client.uid
+    _set(client, 250)
+    rival = _rival(client, kind)
+    form = _open(client)
+    landed = _land_inside_save(monkeypatch, rival)
+
+    text = _save(client, form, timezone="Europe/Paris")
+
+    won = landed[0]
+    assert (won["training_ftp"], won["override"]) == (watts, override)
+    assert _state(uid) == won
+    assert db.get_user_settings(uid)["timezone"] == "Europe/Paris"
+    assert "FTP not saved" not in text
+
+
+@pytest.mark.parametrize("kind,watts,override", _RIVALS)
+def test_direct_settings_save_keeps_an_ftp_committed_during_it(
+        client, monkeypatch, kind, watts, override):
+    """The call races.py makes when it detects the rider's Zwift id."""
+    uid = client.uid
+    _set(client, 250)
+    landed = _land_inside_save(monkeypatch, _rival(client, kind))
+
+    merged = db.save_user_settings(uid, {"zwift_id": "4242"})
+
+    assert landed[0]["training_ftp"] == watts
+    assert _state(uid) == landed[0]
+    assert merged == db.get_user_settings(uid)
+    assert (merged["zwift_id"], merged["ftp"]) == ("4242", override)
+
+
+def test_a_refused_value_writes_nothing_over_a_concurrent_ftp(
+        client, monkeypatch):
+    uid = client.uid
+    _set(client, 250)
+    landed = _land_inside_save(monkeypatch, _rival(client, "profile"))
+    merged = db.save_user_settings(
+        uid, {"ftp": "abc", "zwift_id": "../up", "timezone": "Not/AZone"})
+    assert _state(uid) == landed[0]
+    assert merged == db.get_user_settings(uid)
+    assert merged["ftp"] == 265 and merged["zwift_id"] is None
+
+
+def test_cutoff_change_is_judged_against_the_row_it_replaces(
+        client, monkeypatch):
+    """A cutoff set during the save and then cleared by it is a change: files
+    cached as rejected under that cutoff must be scanned again."""
+    uid = client.uid
+
+    def rows():
+        conn = sqlite3.connect(config.db_path())
+        try:
+            return conn.execute("SELECT count(*) FROM scanned_files "
+                                "WHERE user_id=?", (uid,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def rival():
+        db.save_user_settings(uid, {"history_start_date": _day(-5)})
+        db.record_scanned_file(uid, "old.fit", 1.0, 1)
+        return rows()
+    landed = _land_inside_save(monkeypatch, rival)
+    merged = db.save_user_settings(uid, {"history_start_date": ""})
+    assert landed == [1]
+    assert merged["history_start_date"] is None
+    assert db.get_user_settings(uid)["history_start_date"] is None
+    assert rows() == 0
+
+
 # --------------------------------------------------------- two real tabs
 @pytest.fixture()
 def live(client):
