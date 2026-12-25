@@ -1664,6 +1664,9 @@
         var preserveDisconnectMessage = false;
         ws = socket;
         rideSimulated = sim;
+        // An "end the ride?" still open was asked about the previous socket.
+        // Its answer must not end this ride, nor its wording describe it.
+        if (endRideDialog && endRideDialog.open) endRideDialog.close("cancel");
         document.getElementById("rStatus").textContent = "connecting";
         setLive(document.getElementById("connectionStatus"),
             sim ? "Starting simulation..." : "Connecting sensors...", "working");
