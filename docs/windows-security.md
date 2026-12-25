@@ -399,7 +399,10 @@ prefer a signed native launcher.
 `.github/workflows/windows-release.yml` creates no unsigned release artifact.
 It runs only from the exact commit that triggered a `v*` tag push and uses the
 protected `windows-code-signing` environment. There is no arbitrary-ref manual
-dispatch path into the signing job. Configure:
+dispatch path into the signing job. The workflow is disabled. Its `build` job has
+no environment and no secrets; its `sign` job installs nothing and refuses a tag
+that is not on `main`. See [macOS packaging](macos-packaging.md#ci) for the
+shared environment and tag settings. Configure on the environment:
 
 - secret `WATTRACKER_SIGNING_PFX_B64`: base64 of the code-signing PFX;
 - secret `WATTRACKER_SIGNING_PFX_PASSWORD`: PFX password;
@@ -422,12 +425,9 @@ signing account is available. The PFX workflow is an interim design and must
 remain protected by tag rules, required reviewers, and environment-scoped
 secrets.
 
-The workflow uses maintained major tags for GitHub-authored actions because
-their immutable commit SHAs have not yet been recorded in this repository.
-That is a residual supply-chain risk. Before a production release, pin each
-action to a reviewed commit SHA, lock all Python runtime dependencies with
-hashes, enable artifact attestations/SBOM generation, and verify the certificate
-and timestamp on a clean Windows machine.
+The workflow pins its actions to commit SHAs. Before a production release, lock
+all Python runtime dependencies with hashes, enable artifact attestations/SBOM
+generation, and verify the certificate and timestamp on a clean Windows machine.
 
 No build may be described as signed unless `signtool verify` and
 `Get-AuthenticodeSignature` both succeed for every `.exe`, `.dll`, and `.pyd`
