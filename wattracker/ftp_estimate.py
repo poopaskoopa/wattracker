@@ -15,7 +15,8 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
    sub-threshold sections, recent fortnight against the five weeks before it.
    Lower HR for the same power means more aerobic power, and so does less HR
    drift (aerobic decoupling) on long steady rides. Rides with no HR are
-   skipped; a ride more than ``HR_IMPLAUSIBLE_BPM`` off its prediction is left
+   skipped, but HR that was recorded and is unusable is never read as a rider
+   without HR; a ride more than ``HR_IMPLAUSIBLE_BPM`` off its prediction is left
    out as a sensor fault or illness, and one well above it but inside that
    limit (heat, fatigue) is discounted and never counts toward agreement.
 3. **RPE vs expected strain** - each rated ride's intensity factor and duration
@@ -66,9 +67,9 @@ LOW_CONFIDENCE = 0.35       # combined confidence below this is flagged
 FULL_CONFIDENCE = 0.6       # combined confidence at which no shrinkage applies
 MIN_AGREEING_RIDES = 2      # rides that must point the same way to move FTP
 # A drop needs effort ratings AND heart rate pointing down. A rider with no
-# usable heart rate may drop on ratings alone, but only with this many rides
-# agreeing; heart rate set aside as anomalous is missing confirmation, not
-# a rider without heart rate, and blocks the drop.
+# heart rate recorded may drop on ratings alone, but only with this many rides
+# agreeing; heart rate that was recorded but is faulty or cannot be compared is
+# missing confirmation, not a rider without heart rate, and blocks the drop.
 RPE_ONLY_DROP_RIDES = 3
 # The 20-minute floor: holding P for FLOOR_HOLD_S shows an FTP of at least
 # FLOOR_FRACTION * P (the standard 20-minute-test conversion). The floor uses
@@ -102,6 +103,8 @@ HR_WARMUP_S = 300
 HR_STEADY_MIN_IF = 0.50
 HR_STEADY_MAX_IF = 0.90
 HR_STEADY_MAX_CV = 0.12
+HR_MIN_BASE_BLOCKS = 6      # baseline blocks a comparison needs
+HR_MIN_RECENT_BLOCKS = 3    # recent blocks, over MIN_AGREEING_RIDES rides
 HR_ANOMALY_MIN_BPM = 8.0
 HR_ANOMALY_WEIGHT = 0.2
 # Heart rate at matched power does not move this far in a fortnight from
@@ -184,9 +187,11 @@ class Signal:
     # Rides that point the signal's way (RPE and heart rate). A drop on RPE
     # alone needs ``RPE_ONLY_DROP_RIDES`` of them.
     agreeing: int = 0
-    # Why an abstaining signal (estimate None) abstained: "no_data" (not
-    # enough to compare) or "anomalous" (rides set aside as heat, illness or a
-    # sensor fault). Empty when the signal did not abstain.
+    # Why an abstaining signal (estimate None) abstained. For heart rate:
+    # "no_data" (none recorded in the window - the only one that lets ratings
+    # drop FTP on their own), "insufficient" (recorded, but not enough to
+    # compare) or "anomalous" (set aside as heat, illness or a sensor fault).
+    # Empty when the signal did not abstain.
     abstain: str = ""
 
     @property
@@ -242,6 +247,16 @@ def in_window(rides: Iterable[Ride], now: _dt.datetime) -> List[Ride]:
 def _has_channel(values: Sequence) -> bool:
     arr = _arr(values)
     return arr.size > 0 and bool(np.nanmax(np.nan_to_num(arr, nan=0.0)) > 0)
+
+
+def _hr_recorded(values: Sequence) -> bool:
+    """Did a heart-rate device report anything on this ride, good or bad?
+
+    A FIT file or in-app ride without heart rate is stored as ``None`` samples
+    (or an empty stream), never as zeros: a 0 is a reading some device sent
+    (a strap without skin contact), so it is faulty heart rate, not absent.
+    """
+    return bool((~np.isnan(_arr(values))).any())
 
 
 def _rolling_median(arr: np.ndarray, window: int) -> np.ndarray:
@@ -387,8 +402,11 @@ def power_duration_signal(
 
 
 # --------------------------------------------------- 2. heart-rate efficiency
-def _steady_blocks(ride: Ride, current: float):
-    """(power, hr) per steady sub-threshold 5-minute block of one ride."""
+def _suitable_blocks(ride: Ride, current: float) -> list:
+    """(power, hr) per 5-minute block with steady sub-threshold power and heart
+    rate recorded; hr is None where the readings are not a heart's (zeros, or a
+    mean outside 60-215 bpm).
+    """
     p = clean_power(ride.power)
     h = _arr(ride.heartrate)
     n = min(p.size, h.size)
@@ -396,19 +414,36 @@ def _steady_blocks(ride: Ride, current: float):
     for start in range(HR_WARMUP_S, n - HR_BLOCK_S + 1, HR_BLOCK_S):
         bp = p[start:start + HR_BLOCK_S]
         bh = h[start:start + HR_BLOCK_S]
-        valid = ~np.isnan(bp) & ~np.isnan(bh) & (bh > 0)
-        if valid.mean() < 0.9:
+        recorded = ~np.isnan(bp) & ~np.isnan(bh)
+        if recorded.mean() < 0.9:
             continue
-        mp = float(np.mean(bp[valid]))
-        mh = float(np.mean(bh[valid]))
-        if mp <= 0 or not 60 <= mh <= 215:
+        used = recorded & (bh > 0)
+        mh = float(np.mean(bh[used])) if used.mean() >= 0.9 else None
+        if mh is None or not 60 <= mh <= 215:
+            used, mh = recorded, None
+        mp = float(np.mean(bp[used]))
+        if mp <= 0:
             continue
         if not HR_STEADY_MIN_IF * current <= mp <= HR_STEADY_MAX_IF * current:
             continue
-        if float(np.std(bp[valid])) / mp > HR_STEADY_MAX_CV:
+        if float(np.std(bp[used])) / mp > HR_STEADY_MAX_CV:
             continue
         blocks.append((mp, mh))
+    return blocks
+
+
+def _steady_blocks(ride: Ride, current: float):
+    """The usable ``_suitable_blocks``, and how many the ride has room for."""
+    n = min(len(ride.power or ()), len(ride.heartrate or ()))
+    blocks = [b for b in _suitable_blocks(ride, current) if b[1] is not None]
     return blocks, max(0, n - HR_WARMUP_S) // HR_BLOCK_S
+
+
+def _enough_to_compare(base_blocks: int, recent_blocks: Sequence[int]) -> bool:
+    """``recent_blocks`` is the block count of each recent ride that has any."""
+    return (base_blocks >= HR_MIN_BASE_BLOCKS
+            and sum(recent_blocks) >= HR_MIN_RECENT_BLOCKS
+            and len(recent_blocks) >= MIN_AGREEING_RIDES)
 
 
 def _ride_decoupling(ride: Ride, steady: int, possible: int) -> Optional[float]:
@@ -417,6 +452,34 @@ def _ride_decoupling(ride: Ride, steady: int, possible: int) -> Optional[float]:
     p = _zeroed(clean_power(ride.power))[HR_WARMUP_S:]
     h = list(ride.heartrate)[HR_WARMUP_S:]
     return aerobic_decoupling(p, h, min_seconds=DECOUPLING_MIN_S)
+
+
+def _no_comparison(
+    recorded: Sequence[Ride], current: float, now: _dt.datetime
+) -> Signal:
+    """Why recorded heart rate cannot be compared: faulty, or too little.
+
+    Faulty when the rejected readings are all that stands between these rides
+    and a comparison.
+    """
+    base_n, recent_n, faulty = 0, [], 0
+    for ride in recorded:
+        blocks = _suitable_blocks(ride, current)
+        faulty += any(hr is None for _, hr in blocks)
+        if _age_days(ride, now) > RECENT_DAYS:
+            base_n += len(blocks)
+        elif blocks:
+            recent_n.append(len(blocks))
+    if faulty and _enough_to_compare(base_n, recent_n):
+        return Signal("hr_efficiency", None, 0.0,
+                      f"Heart rate: {faulty} ride{'s' if faulty != 1 else ''} "
+                      f"had readings no heart produces (a sensor fault?), which "
+                      f"leaves too little to compare; heart rate is not used "
+                      f"this week.", abstain="anomalous")
+    return Signal("hr_efficiency", None, 0.0,
+                  "Heart rate: not enough steady rides with heart rate in "
+                  "both the last 2 weeks and the 5 weeks before to compare.",
+                  abstain="insufficient")
 
 
 def hr_efficiency_signal(
@@ -435,9 +498,12 @@ def hr_efficiency_signal(
     base = []                      # (power, hr, weight)
     recent_rides = []              # (age, [(p, hr)], decoupling or None)
     base_dec = []
-    for ride in rides:
-        if not (_has_channel(ride.heartrate) and _has_channel(ride.power)):
-            continue
+    recorded = [r for r in rides if _hr_recorded(r.heartrate)]
+    if not recorded:
+        return Signal("hr_efficiency", None, 0.0,
+                      "Heart rate: none recorded in the last 7 weeks.",
+                      abstain="no_data")
+    for ride in recorded:
         blocks, possible = _steady_blocks(ride, current)
         age = _age_days(ride, now)
         dec = _ride_decoupling(ride, len(blocks), possible)
@@ -447,12 +513,8 @@ def hr_efficiency_signal(
                 base_dec.append(dec)
         elif blocks:
             recent_rides.append((age, blocks, dec))
-    if (len(base) < 6 or sum(len(b) for _, b, _ in recent_rides) < 3
-            or len(recent_rides) < MIN_AGREEING_RIDES):
-        return Signal("hr_efficiency", None, 0.0,
-                      "Heart rate: not enough steady rides with heart rate in "
-                      "both the last 2 weeks and the 5 weeks before to compare.",
-                      abstain="no_data")
+    if not _enough_to_compare(len(base), [len(b) for _, b, _ in recent_rides]):
+        return _no_comparison(recorded, current, now)
     total = len(recent_rides)
     bp = np.array([b[0] for b in base])
     bh = np.array([b[1] for b in base])
@@ -863,9 +925,10 @@ def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
     """Why a drop is not allowed, or None when it is.
 
     A drop needs both kinds of evidence: effort ratings that felt harder AND
-    heart rate higher at matched power. A rider with no usable heart rate may
+    heart rate higher at matched power. A rider with no heart rate recorded may
     drop on ratings alone with ``RPE_ONLY_DROP_RIDES`` agreeing rides. Heart
-    rate set aside as anomalous (heat, illness, a strap fault) is missing
+    rate that was recorded but abstained for any other reason - set aside as
+    anomalous, too little to compare, or a reason not known here - is missing
     confirmation and holds the drop back. Raises are not gated here.
     """
     by_name = {s.name: s for s in signals}
@@ -876,10 +939,8 @@ def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
     # A missing heart-rate signal is no heart-rate data, not an anomaly.
     if hr is None:
         hr_abstain = "no_data"
-    elif hr.estimate is None:
-        hr_abstain = hr.abstain or "no_data"
     else:
-        hr_abstain = ""
+        hr_abstain = hr.abstain if hr.estimate is None else ""
     if rpe_down:
         if hr_abstain == "no_data":
             if rpe.agreeing >= RPE_ONLY_DROP_RIDES:
@@ -891,7 +952,10 @@ def drop_held_back(signals: Sequence[Signal], current: float) -> Optional[str]:
             return ("Rides felt harder, but heart rate was set aside this week "
                     "(heat, illness or a sensor fault?), so nothing confirms "
                     "it — no drop.")
-        if hr.estimate > current:
+        if hr_abstain == "insufficient":
+            return ("Rides felt harder, but there is not enough comparable "
+                    "heart rate to confirm it — no drop.")
+        if hr.estimate is not None and hr.estimate > current:
             return ("Rides felt harder, but heart rate is lower at matched "
                     "power — no drop.")
         return "Rides felt harder, but heart rate does not confirm it — no drop."
