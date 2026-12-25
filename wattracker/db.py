@@ -2220,7 +2220,7 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
     conn = connect(path)
     try:
         rows = conn.execute(
-            "SELECT id, streams FROM activities "
+            "SELECT id, start_time, streams FROM activities "
             f"WHERE user_id = ? AND start_time >= ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time",
             (user_id, cutoff),
@@ -2228,7 +2228,6 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
         out: List[List[float]] = []
         rows = _visible_rows(conn, user_id, rows)
         ranges = _correction_ranges(conn, user_id, [int(r["id"]) for r in rows])
-        rows = _visible_rows(conn, user_id, rows)
         for r in rows:
             streams = _effective_streams(
                 r["streams"], ranges.get(int(r["id"]), [])
