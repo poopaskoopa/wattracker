@@ -374,8 +374,9 @@ In steps 2 and 3, ignore an older code still on the page and read the message:
    Its status may show `Cloud RPE edit pull failed.`, or `cloud sync failed (401)`
    once there is something new to upload.)
 3. **The affected rider,** only if their desktop has not enrolled again and they got
-   a code just before you revoked: with sync still on, the same click must now
-   show the failure message. A greyed-out button proves nothing. If they still have
+   a code just before you revoked: with sync still on, the internet working and the
+   keychain unlocked, the same click must now show the failure message, and Settings
+   must still say **Enrolled**. A greyed-out button proves nothing. If they still have
    another phone paired from the same installation, it must stop updating.
 4. **If step 3 is not possible,** nothing can test it directly. Rely on it only if
    the handle came from your notes and step 2 passed. Otherwise treat it as not cut
@@ -776,7 +777,8 @@ sqlite3 ~/.wattracker/wattracker.db "SELECT id, username FROM users"
 
 Quit WatTracker. In **Keychain Access**, delete only the `wattracker.cloud` entry whose
 account is `writer-credentials:user:N`, then enroll. If you are not sure which entry
-is yours, stop.
+is yours, stop. If enrolling still refuses afterwards, stop too: deleting more entries
+will not help.
 
 ## 5. Phone
 
