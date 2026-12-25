@@ -94,7 +94,10 @@ read access to it. Once its writer credential has been replaced, the desktop can
 no longer list or revoke those phones or wipe that data; only the operator can
 revoke the old installation. So before enrolling again, first revoke any phone
 that should lose access, then wipe if the data should go. Wiping comes last
-because it removes the credential that revoking needs. A pairing code that has
+because it removes the credential that revoking needs. The wipe form names the
+cloud host it will empty and is valid only for the installation that page
+showed. After enrolling again or restarting the app, a page that was already
+open deletes nothing and asks for a fresh confirmation. A pairing code that has
 not expired (15 minutes at most) can still join the old installation after the
 desktop has enrolled again. Settings stops showing such a code, but do not use
 one from a screenshot or from a page that was already open.

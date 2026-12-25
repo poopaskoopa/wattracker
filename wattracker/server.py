@@ -4817,6 +4817,10 @@ def create_app() -> FastAPI:
             cloud_message=cloud_message,
             cloud_sync=cloud_sync,
             cloud_wipe_enabled=config.desktop_cloud_wipe_enabled(),
+            cloud_wipe_host=(
+                _url.urlparse(cloud_sync["read_endpoint"]).netloc
+                if cloud_sync.get("installation_reference") else None
+            ),
             cloud_pairing=pairing,
             cloud_pairing_qr=(
                 pairing_qr_svg(pairing_code)
@@ -5129,7 +5133,8 @@ def create_app() -> FastAPI:
 
     @app.post("/settings/cloud/wipe")
     def settings_cloud_wipe(
-        request: Request, confirmation: str = Form("")
+        request: Request, confirmation: str = Form(""),
+        installation: str = Form(""),
     ):
         if not _same_origin_or_absent(request):
             return PlainTextResponse("Origin not allowed", status_code=403)
@@ -5147,7 +5152,9 @@ def create_app() -> FastAPI:
             )
         sync = getattr(app.state, "cloud_sync", None)
         try:
-            result = sync.wipe_cloud_data(uid)
+            # What the rider's page showed.  Never filled in here: without it
+            # there is no telling which installation the rider meant.
+            result = sync.wipe_cloud_data(uid, installation)
         except CloudInstallationUnavailable as exc:
             return _cloud_settings_redirect(request, str(exc))
         except Exception:

@@ -3,6 +3,7 @@
 import base64
 import datetime as dt
 import json
+import re
 import time
 
 import pytest
@@ -15,6 +16,7 @@ from wattracker.cloud.client import SyncCredentials
 from wattracker.cloud.credentials import CloudCredentialStore
 from wattracker.cloud.desktop_sync import (
     CloudInstallationBusy,
+    CloudInstallationChanged,
     CloudInstallationIncomplete,
     DesktopCloudSync,
 )
@@ -38,7 +40,10 @@ class FakeSync:
     def start(self): pass
     def stop(self): pass
     def status(self, uid):
-        return {**self.state, "installation": self.installations.get(uid, "first")}
+        installation = self.installations.get(uid, "first")
+        reference = f"{installation}-reference" if self.state["enrolled"] else None
+        return {**self.state, "installation": installation,
+                "installation_reference": reference}
     def set_enabled(self, uid, enabled): self.calls.append(("enabled", enabled)); self.state["enabled"] = enabled
     def request_sync(self, uid): self.calls.append(("request", uid))
     def sync_once(self, uid): self.calls.append(("sync", uid))
@@ -64,8 +69,8 @@ class FakeSync:
     def set_device_capabilities(self, uid, credential_id, annotate):
         self.calls.append(("capabilities", credential_id, annotate))
         return True
-    def wipe_cloud_data(self, uid):
-        self.calls.append(("wipe", uid))
+    def wipe_cloud_data(self, uid, reference):
+        self.calls.append(("wipe", reference))
         return self.wipe_result
 
 
@@ -305,7 +310,9 @@ def test_cloud_action_errors_survive_redirect_once(client, monkeypatch, path, me
     assert message not in web.get("/settings").text
 
 
-@pytest.mark.parametrize("error", [CloudInstallationBusy, CloudInstallationIncomplete])
+@pytest.mark.parametrize("error", [
+    CloudInstallationBusy, CloudInstallationChanged, CloudInstallationIncomplete,
+])
 @pytest.mark.parametrize("path,method,data", [
     ("/settings/cloud", "enroll",
      {"read_endpoint": "https://cloud.example", "invitation": "I" * 32}),
@@ -414,6 +421,13 @@ def test_revoke_redirects_with_one_time_message_and_does_not_repeat(client, revo
     assert sync.calls == calls
 
 
+def _wipe_form(page):
+    """What the rendered wipe form sends once the phrase is typed."""
+    form = page.split('action="/settings/cloud/wipe"', 1)[1].split("</form>", 1)[0]
+    hidden = re.findall(r'<input type="hidden" name="([^"]+)"[^>]*?\svalue="([^"]*)"', form)
+    return {**dict(hidden), "confirmation": "DELETE ALL CLOUD DATA"}
+
+
 def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypatch):
     web, sync = client
     sync.state.update(enabled=True, enrolled=True)
@@ -424,10 +438,11 @@ def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypa
     assert "Delete all cloud data" in text
     assert "This permanently destroys" in text
     assert "DELETE ALL CLOUD DATA" in text
+    assert "at <strong>cloud.example</strong>" in text
 
     rejected = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "delete all cloud data"},
+        data={**_wipe_form(text), "confirmation": "delete all cloud data"},
         follow_redirects=False,
     )
     assert rejected.status_code == 303
@@ -436,11 +451,11 @@ def test_cloud_wipe_is_distinct_and_requires_typed_confirmation(client, monkeypa
 
     accepted = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(text),
         follow_redirects=False,
     )
     assert accepted.status_code == 303
-    assert [call[0] for call in sync.calls] == ["wipe"]
+    assert sync.calls == [("wipe", "first-reference")]
     assert "Cloud data permanently deleted." in web.get("/settings").text
 
 
@@ -469,12 +484,31 @@ def test_cloud_wipe_does_not_retry_an_unconfirmed_request(client, monkeypatch):
 
     response = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(web.get("/settings").text),
         follow_redirects=False,
     )
     assert response.status_code == 303
     assert "Cloud data wipe could not be confirmed" in web.get("/settings").text
     assert [call[0] for call in sync.calls] == ["wipe"]
+
+
+@pytest.mark.parametrize("state", [
+    {"installation": None, "installation_reference": None, "enrolled": False},
+    {"installation": None, "installation_reference": None, "enrolled": False, "busy": True},
+    {"installation_reference": None},
+], ids=["not-enrolled", "busy", "unusable-endpoint"])
+def test_cloud_wipe_is_not_offered_without_a_confirmable_installation(
+    client, monkeypatch, state,
+):
+    web, sync = client
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    sync.state["enrolled"] = True
+    assert "/settings/cloud/wipe" in web.get("/settings").text
+    status = sync.status
+    monkeypatch.setattr(sync, "status", lambda uid: {**status(uid), **state})
+    page = web.get("/settings").text
+    assert "/settings/cloud/wipe" not in page
+    assert ("Busy with another cloud operation." in page) is state.get("busy", False)
 
 
 def test_cloud_wipe_404_reports_operator_follow_up(client, monkeypatch):
@@ -484,7 +518,7 @@ def test_cloud_wipe_404_reports_operator_follow_up(client, monkeypatch):
     sync.wipe_result = False
     response = web.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data=_wipe_form(web.get("/settings").text),
         follow_redirects=False,
     )
     assert response.status_code == 303

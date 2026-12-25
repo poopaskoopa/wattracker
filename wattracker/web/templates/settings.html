@@ -228,7 +228,7 @@
         <button type="submit">Save cloud settings</button>
     </form>
     <dl class="cloud-sync-status">
-        <dt>Enrollment</dt><dd>{{ 'Enrolled' if cloud_sync.enrolled else 'Not enrolled' }}</dd>
+        <dt>Enrollment</dt><dd>{% if cloud_sync.busy %}Busy with another cloud operation. Reload this page in a minute.{% elif cloud_sync.enrolled %}Enrolled{% else %}Not enrolled{% endif %}</dd>
         <dt>Last successful push</dt><dd>{{ cloud_sync.last_success_display or 'Never' }}</dd>
         <dt>Pending objects</dt><dd>{{ cloud_sync.pending }}</dd>
         <dt>Status</dt><dd>{% if cloud_sync.last_error %}{{ cloud_sync.last_error }}{% elif cloud_sync.retry %}Retry scheduled (attempt {{ cloud_sync.retry }}){% elif cloud_sync.enabled and cloud_sync.pending %}Queued ({{ cloud_sync.pending }} objects){% elif cloud_sync.enabled and cloud_sync.last_success is none %}Waiting for first sync{% elif cloud_sync.enabled %}Up to date{% else %}Disabled{% endif %}</dd>
@@ -283,13 +283,15 @@
     {% endfor %}
     </tbody></table>
     {% endif %}
-    {% if cloud_sync.enrolled and cloud_wipe_enabled %}
+    {% if cloud_wipe_host and cloud_wipe_enabled %}
     <section class="cloud-wipe-settings" aria-labelledby="cloud-wipe-heading">
         <h4 id="cloud-wipe-heading">Delete all cloud data</h4>
         <p class="hint"><strong>This permanently destroys all data synced to the cloud</strong>
-           and all paired-device access. It is different from revoking a device:
-           revocation keeps your cloud data.</p>
+           at <strong>{{ cloud_wipe_host }}</strong> and all paired-device access.
+           It is different from revoking a device: revocation keeps your cloud data.</p>
         <form method="post" action="/settings/cloud/wipe">
+            <input type="hidden" name="installation" autocomplete="off"
+                   value="{{ cloud_sync.installation_reference }}">
             <label>Type <code>DELETE ALL CLOUD DATA</code> to confirm
                 <input type="text" name="confirmation" autocomplete="off"
                        required></label>

@@ -1,4 +1,5 @@
 """Re-enrolling a desktop must republish everything into the new cloud scope."""
+import re
 import sqlite3
 import threading
 import time
@@ -6,7 +7,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from wattracker import db
+from wattracker import config, db, server
 from wattracker.cloud import client as cloud_client
 from wattracker.cloud.api import CloudConfig, CloudState, create_cloud_app
 from wattracker.cloud.client import CloudEnrollmentError
@@ -22,6 +23,12 @@ from wattracker.cloud.snapshot import snapshot_batch, snapshot_objects
 READ_ENDPOINT = "https://read.example"
 SYNC_ENDPOINT = "https://sync.example"
 SYNC_ROUTE = "/api/v1/sync/batches"
+BUSY = "Busy with another cloud operation. Reload this page in a minute."
+WIPE_ROUTE = "/api/v1/account/wipe"
+STALE_CONFIRMATION = (
+    "Cloud enrollment changed or this page is out of date, so this request did "
+    "not delete anything. Review the current installation before confirming again."
+)
 
 pytest.importorskip("cryptography")
 
@@ -174,14 +181,22 @@ def _pair_phone(cloud, desktop, user_id):
     return response.json()["device_credential"]
 
 
+def _wipe(desktop, user_id):
+    """Wipe what Settings would show now."""
+    reference = desktop.status(user_id).installation_reference
+    return desktop.wipe_cloud_data(user_id, reference)
+
+
 def _every_cloud_operation(desktop, user_id):
     device = "d" * 64
+    # Well-formed even where no installation can be shown.
+    reference = desktop.status(user_id).installation_reference or "0" * 64
     return [
         lambda: desktop.list_devices(user_id),
         lambda: desktop.mint_pairing_code(user_id),
         lambda: desktop.revoke_device(user_id, device),
         lambda: desktop.set_device_capabilities(user_id, device, True),
-        lambda: desktop.wipe_cloud_data(user_id),
+        lambda: desktop.wipe_cloud_data(user_id, reference),
     ]
 
 
@@ -836,9 +851,9 @@ def test_delayed_wipe_cannot_remove_the_replacement_writer(tmp_path):
     desktop = _desktop(path, cloud, MemorySecrets())
     old_writer = _enroll_and_sync(desktop, cloud, user_id)
     invitation = cloud.invite()
-    held = Held(cloud, "/api/v1/account/wipe")
+    held = Held(cloud, WIPE_ROUTE)
     desktop.transport = held.transport
-    wiping, wiped = _in_thread(desktop.wipe_cloud_data, user_id)
+    wiping, wiped = _in_thread(_wipe, desktop, user_id)
     assert held.reached.wait(10)
 
     # A bounded wait refuses without spending the invitation.
@@ -919,9 +934,9 @@ def test_one_riders_slow_operation_does_not_hold_up_another_rider(tmp_path):
     _enroll_and_sync(desktop, cloud, first)
     _enroll_and_sync(desktop, cloud, second)
     _add_ride(path, second, 2)
-    held = Held(cloud, "/api/v1/account/wipe")
+    held = Held(cloud, WIPE_ROUTE)
     desktop.transport = held.transport
-    wiping, wiped = _in_thread(desktop.wipe_cloud_data, first)
+    wiping, wiped = _in_thread(_wipe, desktop, first)
     assert held.reached.wait(10)
     desktop._scheduled.clear()
 
@@ -1010,4 +1025,341 @@ def test_devices_stay_manageable_while_sync_is_off(tmp_path, sync_endpoint):
     assert desktop.revoke_device(user_id, phone) is True
     assert desktop.status(user_id).devices[0]["revoked"] is True
     assert desktop.mint_pairing_code(user_id) is None
-    assert desktop.wipe_cloud_data(user_id) is True
+    assert _wipe(desktop, user_id) is True
+
+
+class Settings:
+    """The real Settings page of a rider enrolled, and published, on A."""
+
+    def __init__(self, app, web, clouds, secrets):
+        self.app, self.web, self.clouds, self.secrets = app, web, clouds, secrets
+        self.desktop, self.path = app.state.cloud_sync, config.db_path()
+        self.user_id = self.register(web, "rider")
+        self.writer = self.enroll(self.user_id, clouds.old)
+
+    def register(self, web, name):
+        web.post("/register", data={"username": name, "password": "password123"})
+        user_id = db.get_user_by_username(name)["id"]
+        for number in range(1, 4):
+            _add_ride(self.path, user_id, number)
+        return user_id
+
+    def enroll(self, user_id, cloud):
+        self.desktop.enroll(user_id, cloud.read_endpoint, cloud.invite())
+        self.desktop.set_enabled(user_id, True)
+        assert all(result.ok for result in self.desktop.sync_once(user_id))
+        writer = self.stored_writer(user_id)
+        assert cloud.object_ids(writer) == _local_ids(self.path, user_id)
+        return writer
+
+    def stored_writer(self, user_id):
+        return self.desktop.credential_store.load_writer(user_id=user_id)
+
+    def page(self):
+        return self.web.get("/settings").text
+
+    def form(self, web=None):
+        """What the rendered wipe form would send once the phrase is typed."""
+        page = (web or self.web).get("/settings").text
+        if 'action="/settings/cloud/wipe"' not in page:
+            return None
+        form = page.split('action="/settings/cloud/wipe"', 1)[1].split("</form>", 1)[0]
+        hidden = re.findall(r'<input type="hidden" name="([^"]+)"[^>]*?\svalue="([^"]*)"', form)
+        return {**dict(hidden), "confirmation": "DELETE ALL CLOUD DATA"}
+
+    def submit(self, form):
+        response = self.web.post("/settings/cloud/wipe", data=form, follow_redirects=False)
+        assert response.status_code == 303
+        return response
+
+    def wipes(self):
+        return [sent for sent in self.clouds.sent if sent[0].endswith(WIPE_ROUTE)]
+
+    def cache_pairing(self, user_id, writer):
+        self.app.state.cloud_pairings[user_id] = pairing = {
+            "code": "123456", "expires_at": time.time() + 900,
+            "installation": writer.credential_id,
+        }
+        return pairing
+
+    def local_state(self, user_id):
+        return (
+            self.stored_writer(user_id), _publication(self.path, user_id),
+            db.get_cloud_sync_state(user_id, path=self.path),
+            dict(self.app.state.cloud_pairings.get(user_id) or {}),
+        )
+
+
+@pytest.fixture()
+def settings(monkeypatch):
+    clouds, secrets = TwoClouds(), LockingSecrets()
+
+    class Desktop(DesktopCloudSync):
+        def __init__(self, path):
+            super().__init__(
+                path, CloudCredentialStore(secrets), transport=clouds.transport,
+                include_derived=False, clock=lambda: 1_000,
+            )
+
+        def start(self):
+            """Cycles run only where a test asks for one."""
+
+    monkeypatch.setattr(server, "DesktopCloudSync", Desktop)
+    monkeypatch.setenv("WATTRACKER_DESKTOP_ALLOW_ACCOUNT_WIPE", "1")
+    monkeypatch.setenv("WATTRACKER_ALLOW_REGISTRATION", "1")
+    app = server.create_app()
+    with TestClient(app) as web:
+        yield Settings(app, web, clouds, secrets)
+
+
+def test_wipe_queued_behind_an_enrollment_deletes_nothing(settings):
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    form = settings.form()
+    cached = settings.cache_pairing(user_id, settings.writer)
+    held = Held(clouds, "/api/v1/enrollment/complete")
+    desktop.transport = held.transport
+    enrolling, enrolled = _in_thread(
+        desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
+    )
+    try:
+        assert held.reached.wait(10)
+        wiping, wiped = _in_thread(settings.submit, form)
+        _wait_for(lambda: wiped or desktop._installation_waiters[user_id])
+    finally:
+        held.release.set()
+    enrolling.join(10)
+    wiping.join(10)
+
+    assert settings.wipes() == []
+    assert enrolled[0].enrolled and wiped[0].status_code == 303
+    assert settings.app.state.cloud_pairings == {user_id: cached}
+    page = settings.page()
+    assert STALE_CONFIRMATION in page
+    assert "permanently deleted" not in page
+    assert clouds.old.object_ids(settings.writer) == _local_ids(settings.path, user_id)
+    writer = settings.stored_writer(user_id)
+    assert writer is not None and writer.credential_id in clouds.new.issued
+    assert desktop.status(user_id).enabled
+    assert all(result.ok for result in desktop.sync_once(user_id))
+    assert clouds.new.object_ids(writer) == _local_ids(settings.path, user_id)
+    assert clouds.misdirected == []
+
+
+def test_wipe_ahead_of_an_enrollment_deletes_only_the_old_installation(settings):
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    held = Held(clouds, WIPE_ROUTE)
+    desktop.transport = held.transport
+    wiping, wiped = _in_thread(settings.submit, settings.form())
+    try:
+        assert held.reached.wait(10)
+        enrolling, enrolled = _in_thread(
+            desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
+        )
+        _wait_for(lambda: enrolled or desktop._installation_waiters[user_id])
+    finally:
+        held.release.set()
+    wiping.join(10)
+    enrolling.join(10)
+
+    assert wiped[0].status_code == 303 and enrolled[0].enrolled
+    assert "Cloud data permanently deleted." in settings.page()
+    assert settings.wipes() == [
+        (clouds.old.read_endpoint + WIPE_ROUTE, settings.writer.credential_id),
+    ]
+    # The wipe turned sync off; turning it on again publishes to B as usual.
+    assert not desktop.status(user_id).enabled
+    desktop.set_enabled(user_id, True)
+    assert all(result.ok for result in desktop.sync_once(user_id))
+    writer = settings.stored_writer(user_id)
+    assert clouds.new.object_ids(writer) == _local_ids(settings.path, user_id)
+    assert clouds.misdirected == []
+
+
+def test_status_never_mixes_two_installations(settings, monkeypatch):
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    desktop._devices_cache[user_id] = [{"credential_id": "old-phone"}]
+    store = desktop.credential_store
+    stored_writer_id, reading, resume = store.stored_writer_id, threading.Event(), threading.Event()
+
+    def held_read(user_id=None):
+        if not reading.is_set():
+            reading.set()
+            assert resume.wait(20)
+        return stored_writer_id(user_id=user_id)
+
+    monkeypatch.setattr(store, "stored_writer_id", held_read)
+    status_read, statuses = _in_thread(desktop.status, user_id)
+    try:
+        assert reading.wait(10)
+        enrolling, enrolled = _in_thread(
+            desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
+        )
+        # Without the lock the whole replacement fits in here.
+        enrolling.join(1)
+    finally:
+        resume.set()
+    status_read.join(10)
+    enrolling.join(10)
+
+    new_writer = settings.stored_writer(user_id)
+    assert enrolled[0].installation == new_writer.credential_id
+    shown = statuses[0]
+    assert (shown.read_endpoint, shown.sync_endpoint, shown.installation, shown.devices) in [
+        (clouds.old.read_endpoint, clouds.old.sync_endpoint,
+         settings.writer.credential_id, [{"credential_id": "old-phone"}]),
+        (clouds.new.read_endpoint, clouds.new.sync_endpoint,
+         new_writer.credential_id, []),
+    ]
+
+
+@pytest.mark.parametrize("replacement", ["old", "new"], ids=["same-host", "other-host"])
+def test_stale_settings_tab_cannot_wipe_the_replacement(settings, replacement):
+    clouds, user_id = settings.clouds, settings.user_id
+    stale = settings.form()
+    cloud = getattr(clouds, replacement)
+    writer = settings.enroll(user_id, cloud)
+    settings.cache_pairing(user_id, writer)
+    before = settings.local_state(user_id)
+
+    settings.submit(stale)
+    assert settings.wipes() == []
+    assert settings.local_state(user_id) == before
+    page = settings.page()
+    assert STALE_CONFIRMATION in page
+    assert "permanently deleted" not in page
+    assert clouds.old.object_ids(settings.writer) == _local_ids(settings.path, user_id)
+
+    # A fresh confirmation works, and only once.
+    fresh = settings.form()
+    assert fresh != stale
+    settings.submit(fresh)
+    assert "Cloud data permanently deleted." in settings.page()
+    settings.submit(fresh)
+    assert STALE_CONFIRMATION in settings.page()
+    assert settings.wipes() == [(cloud.read_endpoint + WIPE_ROUTE, writer.credential_id)]
+    assert settings.stored_writer(user_id) is None
+    assert settings.form() is None
+
+
+@pytest.mark.parametrize("reference", [
+    "missing", "empty", "malformed", "non-ascii", "guess", "writer-id", "other-rider",
+])
+def test_wipe_needs_the_reference_from_the_riders_own_page(settings, reference):
+    clouds, user_id = settings.clouds, settings.user_id
+    other_web = TestClient(settings.app)
+    other = settings.register(other_web, "second")
+    settings.enroll(other, clouds.old)
+    form = {
+        "missing": {}, "empty": {"installation": ""},
+        "malformed": {"installation": "x" * 5_000},
+        "non-ascii": {"installation": "\u00e9" * 64},
+        "guess": {"installation": "0" * 64},
+        "writer-id": {"installation": settings.writer.credential_id},
+        "other-rider": settings.form(other_web),
+    }[reference] | {"confirmation": "DELETE ALL CLOUD DATA"}
+    before = [settings.local_state(rider) for rider in (user_id, other)]
+    clouds.sent.clear()
+
+    settings.submit(form)
+
+    assert clouds.sent == []
+    assert [settings.local_state(rider) for rider in (user_id, other)] == before
+    assert STALE_CONFIRMATION in settings.page()
+
+
+def test_wipe_confirmation_names_its_cloud_and_keeps_the_writer_id_private(settings):
+    page, writer = settings.page(), settings.writer
+    section = page.split('class="cloud-wipe-settings"', 1)[1].split("</section>", 1)[0]
+    assert "<strong>read.example</strong>" in section
+    assert settings.form()["installation"]
+    for private in (writer.credential_id, writer.subscription_key, writer.namespace):
+        assert private not in page
+    # A page reload does not invalidate the confirmation in another tab.
+    assert settings.form() == settings.form()
+
+
+def test_migrated_read_only_installation_can_still_be_wiped(settings):
+    db.save_cloud_sync_state(
+        settings.user_id, {"sync_endpoint": None}, path=settings.path,
+    )
+    settings.submit(settings.form())
+    assert "Cloud data permanently deleted." in settings.page()
+    assert settings.wipes() == [
+        (settings.clouds.old.read_endpoint + WIPE_ROUTE, settings.writer.credential_id),
+    ]
+
+
+def test_unreadable_credential_offers_and_performs_no_wipe(settings):
+    form = settings.form()
+    before = settings.local_state(settings.user_id)
+    settings.secrets.mode = "locked"
+    assert settings.form() is None
+    settings.clouds.sent.clear()
+    settings.submit(form)
+    assert STALE_CONFIRMATION in settings.page()
+    assert settings.clouds.sent == []
+    settings.secrets.mode = None
+    assert settings.local_state(settings.user_id) == before
+    # The confirmation is valid again: nothing was replaced meanwhile.
+    assert settings.form() == form
+
+
+@pytest.mark.parametrize("suffix", ["/api/v1/enrollment/complete", SYNC_ROUTE])
+def test_settings_neither_waits_for_nor_interrupts_a_slow_cloud(settings, suffix):
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    form = settings.form()
+    held = Held(clouds, suffix)
+    desktop.transport = held.transport
+    if suffix == SYNC_ROUTE:
+        _add_ride(settings.path, user_id, 9)
+        running, outcome = _in_thread(desktop.sync_once, user_id)
+    else:
+        running, outcome = _in_thread(
+            desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
+        )
+    try:
+        assert held.reached.wait(10)
+        loading, pages = _in_thread(settings.form)
+        loading.join(10)
+        # The old installation is still the current one, so it is what shows.
+        assert pages == [form]
+        assert user_id not in desktop._deferred_syncs
+        # An action does wait, but only for so long, and says so.
+        desktop.lock_wait_seconds = 0.05
+        settings.submit(form)
+        assert str(CloudInstallationBusy()) in settings.page()
+        assert settings.wipes() == []
+    finally:
+        held.release.set()
+        running.join(10)
+    assert outcome and not isinstance(outcome[0], Exception)
+
+
+def test_settings_offers_no_wipe_while_the_credential_is_being_stored(settings, monkeypatch):
+    clouds, desktop, user_id = settings.clouds, settings.desktop, settings.user_id
+    store = desktop.credential_store
+    save_writer, storing, stored = store.save_writer, threading.Event(), threading.Event()
+
+    def held_save(credentials, user_id=None):
+        storing.set()
+        assert stored.wait(20)
+        save_writer(credentials, user_id=user_id)
+
+    monkeypatch.setattr(store, "save_writer", held_save)
+    desktop.status_wait_seconds = 0.05
+    enrolling, enrolled = _in_thread(
+        desktop.enroll, user_id, clouds.new.read_endpoint, clouds.new.invite(),
+    )
+    try:
+        assert storing.wait(10)
+        loading, pages = _in_thread(settings.page)
+        loading.join(10)
+        assert pages and BUSY in pages[0]
+        assert "/settings/cloud/wipe" not in pages[0]
+        assert desktop.status(user_id).installation is None
+    finally:
+        stored.set()
+        enrolling.join(10)
+    assert enrolled[0].enrolled
+    page = settings.page()
+    assert BUSY not in page and "/settings/cloud/wipe" in page
