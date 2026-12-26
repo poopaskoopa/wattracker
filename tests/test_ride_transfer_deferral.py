@@ -500,6 +500,26 @@ def test_a_page_closed_before_its_turn_never_touches_the_radio(client, rider):
         assert len(asked) == 1
 
 
+def test_a_page_that_closes_just_as_its_wait_ends_does_not_connect(
+    client, rider, monkeypatch
+):
+    """The wait and the closing can come in the same turn of the event loop."""
+    async def no_help(self, work):
+        return await work
+
+    monkeypatch.setattr(servermod._RidePage, "unless_closed", no_help)
+    with hung_read(rider) as (connector, finish):
+        asked = _watch_connects(connector)
+        close = _open_page(client, rider)
+        close()
+        time.sleep(0.2)
+        finish.set()
+        _until(lambda: _rides(rider) == 0, "the closed page's ride end")
+        _until(rider.imported, "the import")
+        rider.scanned()
+        assert asked == []
+
+
 def _watch_connects(connector, before=lambda names: None):
     """The rides the connector was asked to connect, as they get there."""
     real, names = connector._handlers["ble.connect"], []
