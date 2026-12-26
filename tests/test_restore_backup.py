@@ -232,6 +232,56 @@ def test_restore_spares_its_own_snapshot_beyond_retention(monkeypatch, capsys):
     assert len(backup.list_backups()) == backup.RETENTION["pre-restore"]
 
 
+@pytest.mark.parametrize(
+    "folder", ["same", "other case", "symlinked", "link to the db"]
+)
+def test_restore_spares_a_live_db_in_the_backup_folder(folder, tmp_path, monkeypatch):
+    """However its path is spelled, and also if only a link to it is there."""
+    live = os.path.join(
+        backup.backups_dir(), "wattracker-20190101-000000-manual.db"
+    )
+    monkeypatch.setenv("WATTRACKER_DB", live)
+    data_dir = os.environ["WATTRACKER_DATA_DIR"]
+    if folder == "other case":
+        other = os.path.join(os.path.dirname(data_dir), "DATA")
+        if not os.path.exists(other):
+            pytest.skip("the filesystem is case-sensitive")
+        monkeypatch.setenv("WATTRACKER_DATA_DIR", other)
+    elif folder == "symlinked":
+        if os.name == "nt":
+            pytest.skip("symlinks need privileges")
+        os.symlink(data_dir, tmp_path / "way round")
+        monkeypatch.setenv("WATTRACKER_DATA_DIR", str(tmp_path / "way round"))
+    elif folder == "link to the db":
+        if os.name == "nt":
+            pytest.skip("symlinks need privileges")
+        os.symlink(tmp_path / "real.db", live)
+    db.init_db()
+    db.create_user("original", "hash")
+    *_, chosen = history = [
+        _old_backup("manual", hours=i)
+        for i in range(backup.RETENTION["manual"] + 1)
+    ]
+    db.create_user("added_later", "hash")
+    with open(chosen, "rb") as f:
+        chosen_bytes = f.read()
+    assert _index_of(chosen) == 1
+
+    assert _restore(chosen) == 0
+
+    assert os.path.exists(live)
+    assert _usernames(live) == {"original"}
+    _assert_sound(live)
+    with open(chosen, "rb") as f:
+        assert f.read() == chosen_bytes
+    (pre,) = [b["path"] for b in backup.list_backups() if b["reason"] == "pre-restore"]
+    assert _usernames(pre) == {"original", "added_later"}
+    # The cap still applies to the others.
+    assert [os.path.exists(p) for p in history] == [False] + [True] * 5
+    # The protection is for this restore only.
+    assert [os.path.basename(p) for p in backup.prune()] == [os.path.basename(live)]
+
+
 def test_restore_leaves_no_sidecars_beside_backup_or_live():
     db.init_db()
     db.create_user("original", "hash")
@@ -1099,15 +1149,24 @@ def test_live_db_is_kept_whatever_its_name(name, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
-@pytest.mark.parametrize("kind", ["restore", "backup"])
-def test_db_found_at_the_start_is_kept_when_its_link_changes(kind, monkeypatch):
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".wattracker-restore-abcdefgh.tmp",
+        ".wattracker-backup-abcdefgh.tmp",
+        "wattracker-20190101-000000-manual.db",
+    ],
+)
+def test_db_found_at_the_start_is_kept_when_its_link_changes(name, monkeypatch):
     """The restore goes on with the DB it found at the start."""
     db.init_db()
     db.create_user("original", "hash")
     chosen = _old_backup("daily")
-    index = _index_of(chosen)
-    real = os.path.join(backup.backups_dir(), f".wattracker-{kind}-abcdefgh.tmp")
+    for i in range(backup.RETENTION["manual"]):
+        _old_backup("manual", hours=i)
+    real = os.path.join(backup.backups_dir(), name)
     os.rename(db_path(), real)
+    index = _index_of(chosen)
     os.symlink(real, db_path())
     _age(real)
 

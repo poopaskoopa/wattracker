@@ -224,9 +224,9 @@ def list_backups() -> List[dict]:
 def prune(*protect: Optional[str]) -> List[str]:
     """Enforce per-reason retention caps, deleting the oldest excess backups.
 
-    ``protect`` are ``list_backups`` paths this pass must not delete, whatever
-    their age. They are only spared, not exempted: a later prune may still remove
-    them. None is ignored.
+    ``protect`` are files this pass must not delete, whatever their age and
+    however their path is spelled. They are only spared, not exempted: a later
+    prune may still remove them. None is ignored.
     Returns the list of deleted paths.
     """
     by_reason: Dict[str, List[dict]] = {}
@@ -236,9 +236,9 @@ def prune(*protect: Optional[str]) -> List[str]:
     for reason, items in by_reason.items():
         keep = RETENTION.get(reason, 0)
         for b in items[keep:]:
-            if b["path"] in protect:
-                continue
             try:
+                if any(p and _is_at(os.stat(b["path"]), p) for p in protect):
+                    continue
                 os.remove(b["path"])
                 deleted.append(b["path"])
             except OSError:

@@ -47,7 +47,7 @@ then replaced.
 3. Take a ``pre-restore`` backup of the *current* DB, so a mistaken restore is
    itself reversible. If the restore then fails with the live DB unchanged, that
    backup is deleted again. Old ones are pruned only after a success, and never
-   the chosen one or this new one.
+   the chosen one, this new one, or the live DB itself if it is among them.
 4. Write the checked copy over the live DB through the locked connection, with
    SQLite's backup API, in a single step.
 5. Fold the ``-wal`` into the live DB and check the result.
@@ -538,7 +538,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
             except OSError:
                 pass
 
-    backup.prune(chosen["path"], pre)
+    backup.prune(chosen["path"], pre, live)
     print(f"Restored {chosen['name']} -> {os.path.basename(live)}.")
     print(
         "On next server start the schema will be migrated forward if the backup "
