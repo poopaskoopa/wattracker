@@ -238,9 +238,7 @@ class RideHold:
         if self._user_id is None:
             yield  # this machine's own radio, which needs no gate
             return
-        with _lock:
-            state = _state(self._user_id)
-        async with _turn(state, wait):
+        async with _turn(self._user_id, wait):
             yield
 
     @contextmanager
@@ -318,8 +316,10 @@ class _Connect:
 
 
 @asynccontextmanager
-async def _turn(state: _State, wait=None) -> AsyncIterator[None]:
+async def _turn(user_id: int, wait=None) -> AsyncIterator[None]:
     """Have the radio to oneself. See ``RideHold.radio`` for ``wait``."""
+    with _lock:
+        state = _state(user_id)
     turn, over = object(), False
 
     def take() -> bool:
@@ -335,6 +335,7 @@ async def _turn(state: _State, wait=None) -> AsyncIterator[None]:
         if wait is None:
             await _wait_for(state, take, None)
         elif not await wait(_wait_for(state, take, RADIO_WAIT_S)):
+            _hang_up_on_a_stuck_connect(user_id, state)
             raise RuntimeError(RADIO_SILENT)
         yield
     finally:
@@ -343,6 +344,24 @@ async def _turn(state: _State, wait=None) -> AsyncIterator[None]:
             if state.radio is turn:
                 state.radio = None
                 _wake(state)
+
+
+def _hang_up_on_a_stuck_connect(user_id: int, state: _State) -> None:
+    """Let the next ride try, if only an unanswered connect is in the way.
+
+    An older connector has no limit on one. By now it is long past any that
+    could succeed, and waiting for it would refuse every ride. Transfers stay
+    deferred: a lost link says nothing about recording.
+    """
+    with _lock:
+        stuck = state.radio is None and bool(state.connects)
+    session = connectorhub.get(user_id)
+    if stuck and session is not None:
+        log.warning(
+            "user %s's connector never answered a connect; asking it to dial "
+            "again", user_id,
+        )
+        session.close("a connect was never answered", code=WS_REDIAL)
 
 
 def _redial_due(state: _State) -> bool:
@@ -483,11 +502,10 @@ async def _confirm_idle(user_id: int) -> None:
     that asks again: the late answer to a connect, the end of the ride that has
     the radio now, or the connector's return.
     """
-    with _lock:
-        state = _state(user_id)
-    async with _turn(state):
+    async with _turn(user_id):
         session = connectorhub.get(user_id)
         with _lock:
+            state = _state(user_id)
             if (
                 session is None or not state.unconfirmed or state.connects
                 or state.rider is not None

@@ -1068,6 +1068,12 @@ def test_a_connector_that_never_answers_a_connect_is_named_as_the_cause(
                 error, = [m["error"] for m in _drain_until_close(ws)
                           if m["status"] == "error"]
             assert error == transfergate.RADIO_SILENT
+        # And is not left to refuse every ride: it is made to dial again.
+        _until(lambda: not connectorhub.is_attached(rider.uid), "the hang-up")
+        assert transfergate.is_recording(rider.uid)
+    with rider.connector():
+        with riding(client) as ws:
+            stop(ws)
 
 
 def test_a_trainer_that_ignores_its_last_target_does_not_hold_the_radio(
