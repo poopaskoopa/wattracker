@@ -48,6 +48,7 @@ class FakeConnector:
 
     async def _serve(self) -> None:
         peer = rpc.RpcPeer(_TestSocket(self._session))
+        serving = set()
         while not self._stop.is_set():
             # WebSocketTestSession.receive_text blocks the calling thread, and
             # this one is running an event loop. Awaiting it directly would
@@ -57,7 +58,12 @@ class FakeConnector:
             # on this loop, and a blocked loop never lets it take a sample.
             message = rpc.decode(await asyncio.to_thread(self._session.receive_text))
             if "method" in message:
-                await peer.serve(message, self._handlers)
+                # As a task, like the real client: a slow call does not hold
+                # up the ones behind it.
+                task = asyncio.create_task(
+                    peer.serve(message, self._handlers))
+                serving.add(task)
+                task.add_done_callback(serving.discard)
 
     def send_event(self, event: str, **fields) -> None:
         """Push a connector -> server event, the way the real client does.
@@ -187,12 +193,14 @@ class _Attached:
         self._token = token
         self._handlers = handlers
         self._radio = radio
+        self.headers = {}  # more of what this connector says as it dials in
         self._ws = None
         self._connector = None
 
     def __enter__(self):
         self._ws = self._client.websocket_connect(
-            "/connector/ws", headers={"Authorization": f"Bearer {self._token}"}
+            "/connector/ws",
+            headers={"Authorization": f"Bearer {self._token}", **self.headers},
         )
         session = self._ws.__enter__()
         # The server greets first; drain it so the connector loop starts clean.
