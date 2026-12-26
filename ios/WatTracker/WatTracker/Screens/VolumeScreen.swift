@@ -28,35 +28,36 @@ struct VolumeScreen: View {
         switch model.state {
         case .starting:
             if !model.wake.isShowing {
-                VolumeStatusPanel(
+                StatusPanel(
                     symbol: "arrow.triangle.2.circlepath",
                     title: "Syncing volume…",
                     showsProgress: true
                 )
             }
         case .unpaired:
-            VolumeStatusPanel(
+            StatusPanel(
                 symbol: "link.badge.plus",
                 title: "Pair your desktop",
                 message: "Pair this device to see your training volume."
             )
         case .removed:
-            VolumeStatusPanel(
+            StatusPanel(
                 symbol: "lock.slash",
                 title: "Device removed",
                 message: "Pair this device again from the desktop to continue."
             )
         case .noData:
-            VolumeStatusPanel(
+            StatusPanel(
                 symbol: "chart.bar",
                 title: "No volume data yet",
                 message: "Your paired desktop has not published any weekly totals yet."
             )
         case let .error(message):
-            VolumeStatusPanel(
+            StatusPanel(
                 symbol: "exclamationmark.triangle",
                 title: "Volume unavailable",
-                message: message
+                message: message,
+                level: .alert
             )
         case let .ready(data):
             VolumeContent(model: model, data: data)
@@ -137,92 +138,155 @@ private struct VolumeContent: View {
     @Bindable var model: VolumeScreenModel
     let data: VolumeData
 
-    private var weeks: [VolumeWeek] {
-        data.weeks(for: model.selectedRange)
-    }
-
-    private var summary: VolumeSummary {
-        data.summary(for: model.selectedRange)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.sp4) {
             if data.source == .cache {
-                VolumeCacheBanner(asOf: data.asOf)
+                CacheBanner(asOf: data.asOf, subject: "volume")
             }
 
-            Panel {
-                VStack(alignment: .leading, spacing: 12) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            VolumeMetricPicker(selection: $model.selectedMetric)
-                            Spacer(minLength: 8)
-                            VolumeRangePicker(selection: $model.selectedRange)
-                        }
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            VolumeMetricPicker(selection: $model.selectedMetric)
-                            VolumeRangePicker(selection: $model.selectedRange)
-                        }
-                    }
-
-                    VolumeChart(
-                        weeks: weeks,
-                        metric: model.selectedMetric
-                    )
+            VStack(alignment: .leading, spacing: Spacing.sp3) {
+                HStack(spacing: Spacing.sp3) {
+                    Text("At a glance").heading(.lg)
+                    PeriodPill(text: model.selectedRange.title)
                 }
+                VolumeMetricPicker(
+                    data: data,
+                    range: model.selectedRange,
+                    selection: $model.selectedMetric
+                )
             }
 
-            VolumeSummaryGrid(
-                summary: summary,
-                range: model.selectedRange,
-                selectedMetric: model.selectedMetric,
-                change: data.change(
-                    for: model.selectedMetric,
-                    range: model.selectedRange
+            ChartCard(title: "Weekly volume") {
+                SegmentedPills(
+                    label: "Range",
+                    options: VolumeRange.allCases,
+                    title: \.shortTitle,
+                    selection: $model.selectedRange
                 )
-            )
+                .accessibilityIdentifier("volume-range-picker")
+            } content: {
+                VolumeChart(
+                    weeks: data.weeks(for: model.selectedRange),
+                    metric: model.selectedMetric
+                )
+            }
 
-            VolumePeriodSummaryRow(
-                data: data,
-                metric: model.selectedMetric
-            )
+            VolumePeriodSummaryRow(data: data, metric: model.selectedMetric)
         }
     }
 }
 
+extension VolumeMetric {
+    /// The desktop's colour for this metric, in its tile and in the chart.
+    var color: Color {
+        switch self {
+        case .hours: Palette.s1
+        case .tss: Palette.s2
+        case .distanceKm: Palette.s3
+        case .calories: Palette.s4
+        }
+    }
+}
+
+/// The metric tiles. As on the desktop they are the metric selector as well:
+/// tapping one plots it in the chart below.
 private struct VolumeMetricPicker: View {
+    let data: VolumeData
+    let range: VolumeRange
     @Binding var selection: VolumeMetric
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text("Metric")
-                .font(.caption)
-                .foregroundStyle(Palette.muted)
-            Picker("Metric", selection: $selection) {
-                ForEach(VolumeMetric.allCases) { metric in
-                    Text(metric.title).tag(metric)
+        let weeks = data.weeks(for: range)
+        let summary = data.summary(for: range)
+        TileGrid(minimum: 140) {
+            ForEach(VolumeMetric.allCases) { metric in
+                Button { selection = metric } label: {
+                    VolumeMetricTile(
+                        metric: metric,
+                        total: VolumeFormat.value(summary.value(for: metric), metric: metric),
+                        values: weeks.map(metric.value(from:)),
+                        change: data.change(for: metric, range: range),
+                        isSelected: metric == selection
+                    )
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(metric == selection ? .isSelected : [])
+                .accessibilityHint("Plots this metric in the chart")
             }
-            .pickerStyle(.menu)
-            .tint(Palette.accent)
-            .accessibilityIdentifier("volume-metric-picker")
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Metric")
+        .accessibilityIdentifier("volume-metric-picker")
     }
 }
 
-private struct VolumeRangePicker: View {
-    @Binding var selection: VolumeRange
+private struct VolumeMetricTile: View {
+    let metric: VolumeMetric
+    let total: String
+    let values: [Double]
+    let change: Double?
+    let isSelected: Bool
 
     var body: some View {
-        Picker("Range", selection: $selection) {
-            ForEach(VolumeRange.allCases) { range in
-                Text(range.shortTitle).tag(range)
+        VStack(alignment: .leading, spacing: Spacing.sp2) {
+            StatText(title: metric.title, value: total)
+            Sparkline(values: values, color: metric.color)
+                .frame(height: 30)
+                .accessibilityHidden(true)
+            // Always present, so the tiles stay one height.
+            Text(change.map { ($0 >= 0 ? "▲ " : "▼ ") + VolumeFormat.percent($0) + " vs prev" } ?? " ")
+                .font(.manrope(.xs, .medium))
+                .foregroundStyle(Palette.muted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityLabel(
+                    change.map {
+                        "changed " + VolumeFormat.percent($0) + " from the previous period"
+                    } ?? ""
+                )
+            Capsule()
+                .fill(isSelected ? Palette.accent : .clear)
+                .frame(height: 3)
+        }
+        .padding(Spacing.sp4)
+        .background {
+            PanelSurface(fill: isSelected ? Palette.surface2 : Palette.panel)
+        }
+        .contentShape(.rect(cornerRadius: Radius.xl))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A tile's trend line. Its floor is zero, like the chart's.
+private struct Sparkline: View {
+    let values: [Double]
+    let color: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            let points = points(in: proxy.size)
+            if points.count > 1 {
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: proxy.size.height))
+                    points.forEach { path.addLine(to: $0) }
+                    path.addLine(to: CGPoint(x: proxy.size.width, y: proxy.size.height))
+                    path.closeSubpath()
+                }
+                .fill(color.opacity(0.18))
+                Path { path in path.addLines(points) }
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
             }
         }
-        .pickerStyle(.segmented)
-        .frame(maxWidth: 340)
-        .accessibilityIdentifier("volume-range-picker")
+    }
+
+    private func points(in size: CGSize) -> [CGPoint] {
+        guard let top = values.max(), top > 0, values.count > 1 else { return [] }
+        return values.enumerated().map { index, value in
+            CGPoint(
+                x: size.width * CGFloat(index) / CGFloat(values.count - 1),
+                y: size.height * (1 - CGFloat(max(0, value) / top) * 0.95)
+            )
+        }
     }
 }
 
@@ -254,15 +318,7 @@ private struct VolumeChart: View {
 
     var body: some View {
         if points.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "chart.bar")
-                    .font(.title2)
-                    .foregroundStyle(Palette.muted)
-                Text("No weeks in this range")
-                    .font(.callout)
-                    .foregroundStyle(Palette.muted)
-            }
-            .frame(maxWidth: .infinity, minHeight: 220)
+            EmptyChart(message: "No weeks in this range")
         } else {
             Chart {
                 ForEach(points) { point in
@@ -270,89 +326,32 @@ private struct VolumeChart: View {
                         x: .value("Week", point.weekStart, unit: .weekOfYear),
                         y: .value(metric.title, point.value)
                     )
-                    .foregroundStyle(Palette.hex(0x3987e5).gradient)
-                    .cornerRadius(3)
+                    .foregroundStyle(metric.color.opacity(0.4))
+                    .clipShape(barShape)
                 }
 
                 if let average {
                     RuleMark(y: .value("Weekly average", average))
-                        .foregroundStyle(Palette.accent)
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                        .foregroundStyle(metric.color)
+                        .lineStyle(ChartLine.model)
                         .annotation(position: .top, alignment: .trailing) {
                             Text("avg \(VolumeFormat.value(average, metric: metric))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Palette.accent)
+                                .font(.manrope(.tick, .bold))
+                                .foregroundStyle(Palette.textBright)
                         }
                 }
             }
-            .chartYAxisLabel(metric.unit)
+            .chartYAxisLabel { AxisTitle(metric.unit) }
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 6)) { _ in
-                    AxisGridLine()
-                        .foregroundStyle(Palette.surfaceBorder)
-                    AxisTick()
                     AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                        .font(.manrope(.tick, .semibold))
+                        .foregroundStyle(Palette.muted)
                 }
             }
-            .chartYAxis {
-                AxisMarks(position: .leading) { _ in
-                    AxisGridLine()
-                        .foregroundStyle(Palette.surfaceBorder)
-                    AxisValueLabel()
-                }
-            }
+            .chartYAxis { gridYAxis() }
             .frame(minHeight: 230)
             .accessibilityIdentifier("volume-chart")
-        }
-    }
-}
-
-private struct VolumeSummaryGrid: View {
-    let summary: VolumeSummary
-    let range: VolumeRange
-    let selectedMetric: VolumeMetric
-    let change: Double?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("\(range.title) totals")
-                    .font(.headline)
-                    .foregroundStyle(Palette.textBright)
-                Spacer()
-                if let change {
-                    Label(
-                        VolumeFormat.percent(change),
-                        systemImage: change >= 0
-                            ? "arrow.up.right"
-                            : "arrow.down.right"
-                    )
-                    .font(.caption.bold())
-                    .foregroundStyle(change >= 0 ? Palette.ok : Palette.alert)
-                    .accessibilityLabel(
-                        "\(selectedMetric.title) changed "
-                            + VolumeFormat.percent(change)
-                            + " from the previous period"
-                    )
-                }
-            }
-            .padding(.horizontal, 4)
-
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 124), spacing: 8)],
-                spacing: 8
-            ) {
-                ForEach(VolumeMetric.allCases) { metric in
-                    VolumeSummaryTile(
-                        title: metric.title,
-                        value: VolumeFormat.value(
-                            summary.value(for: metric),
-                            metric: metric
-                        ),
-                        selected: metric == selectedMetric
-                    )
-                }
-            }
         }
     }
 }
@@ -362,117 +361,15 @@ private struct VolumePeriodSummaryRow: View {
     let metric: VolumeMetric
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Period summary · \(metric.title)")
-                .font(.headline)
-                .foregroundStyle(Palette.textBright)
-                .padding(.horizontal, 4)
-
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 124), spacing: 8)],
-                spacing: 8
-            ) {
+        VStack(alignment: .leading, spacing: Spacing.sp3) {
+            Text("Period summary · \(metric.title)").heading(.lg)
+            TileGrid {
                 ForEach(VolumeRange.allCases) { range in
-                    let value = data.summary(for: range).value(for: metric)
-                    Panel {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(range.title)
-                                .font(.caption)
-                                .foregroundStyle(Palette.muted)
-                            Text(VolumeFormat.value(value, metric: metric))
-                                .font(.title3.bold())
-                                .monospacedDigit()
-                                .foregroundStyle(Palette.textBright)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.65)
-                        }
-                        .frame(minHeight: 46, alignment: .leading)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        "\(range.title): \(VolumeFormat.value(value, metric: metric))"
+                    let value = VolumeFormat.value(
+                        data.summary(for: range).value(for: metric), metric: metric
                     )
-                }
-            }
-        }
-    }
-}
-
-private struct VolumeSummaryTile: View {
-    let title: String
-    let value: String
-    let selected: Bool
-
-    var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(selected ? Palette.accent : Palette.muted)
-                Text(value)
-                    .font(.title3.bold())
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.textBright)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-            }
-            .frame(minHeight: 46, alignment: .leading)
-        }
-        .overlay {
-            if selected {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Palette.accent.opacity(0.7), lineWidth: 1)
-            }
-        }
-    }
-}
-
-private struct VolumeCacheBanner: View {
-    let asOf: Date
-
-    var body: some View {
-        Label {
-            Text(
-                "Cached data · last synced "
-                    + asOf.formatted(date: .abbreviated, time: .shortened)
-            )
-        } icon: {
-            Image(systemName: "arrow.clockwise.circle")
-        }
-        .font(.caption)
-        .foregroundStyle(Palette.accent)
-        .padding(.horizontal, 4)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-private struct VolumeStatusPanel: View {
-    let symbol: String
-    let title: String
-    var message: String?
-    var showsProgress = false
-
-    var body: some View {
-        Panel {
-            HStack(spacing: 12) {
-                if showsProgress {
-                    ProgressView()
-                        .tint(Palette.accent)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.title2)
-                        .foregroundStyle(Palette.accent)
-                        .frame(width: 30)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(Palette.textBright)
-                    if let message {
-                        Text(message)
-                            .font(.callout)
-                            .foregroundStyle(Palette.muted)
-                    }
+                    StatTile(title: range.title, value: value)
+                        .accessibilityLabel("\(range.title): \(value)")
                 }
             }
         }
