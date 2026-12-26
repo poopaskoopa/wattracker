@@ -73,6 +73,8 @@ READ_APP_NAME = "wattracker-read"  # main.bicep: var readName
 # neutral 404 while serving and the kill switch's 503 while the public API is
 # disabled.  Not /api/v1/admin/version: that route never reads cloud state.
 PROBE_PATH = "/api/v1/context"
+# Cloudflare refuses urllib's default "Python-urllib/3.x" (error 1010).
+USER_AGENT = "wattracker-budget-drill"
 NOT_FOUND_DETAIL = "not found"  # api.py: _NOT_FOUND_BODY
 # A replica may serve a cached kill state for KILL_SWITCH_TTL_SECONDS; the
 # margin covers a scale-from-zero cold start (~20s measured) and slack.
@@ -182,7 +184,10 @@ def _http_request(
         raise MigrationError("internal error: unsupported HTTP method")
     opener = urllib.request.build_opener(_NoRedirect())
     request = urllib.request.Request(
-        url, data=b"" if method == "POST" else None, method=method, headers=dict(headers)
+        url,
+        data=b"" if method == "POST" else None,
+        method=method,
+        headers={"User-Agent": USER_AGENT, **headers},
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -1157,12 +1162,33 @@ class Migrator:
         return key
 
     def read_app_host(self) -> str:
+        """The host the drill probes: the one the read app answers from here.
+
+        With allow rules on the ingress (docs/cloudflare-front-door.md) the
+        generated hostname answers 403 to this workstation, so the probe goes
+        through the bound custom domain instead.
+        """
+
         app = self.az_json(self.cmd_read_app_show(), allow_missing=True)
         if not isinstance(app, dict):
             raise MigrationError(f"container app {READ_APP_NAME} does not exist")
         properties = app.get("properties") if isinstance(app.get("properties"), dict) else app
-        fqdn = (((properties or {}).get("configuration") or {}).get("ingress") or {}).get("fqdn")
-        fqdn = str(fqdn or "").lower()
+        ingress = ((properties or {}).get("configuration") or {}).get("ingress") or {}
+        if any(
+            isinstance(rule, dict) and str(rule.get("action", "")).lower() == "allow"
+            for rule in ingress.get("ipSecurityRestrictions") or []
+        ):
+            for domain in ingress.get("customDomains") or []:
+                if not isinstance(domain, dict) or domain.get("bindingType") != "SniEnabled":
+                    continue
+                host = str(domain.get("name") or "").lower()
+                if _HOST_RE.fullmatch(host):
+                    return host
+            raise MigrationError(
+                f"{READ_APP_NAME} only accepts listed addresses and has no bound custom "
+                "domain, so the drill cannot observe it"
+            )
+        fqdn = str(ingress.get("fqdn") or "").lower()
         if not _HOST_RE.fullmatch(fqdn):
             raise MigrationError(f"{READ_APP_NAME} has no valid ingress FQDN")
         return fqdn
@@ -1411,8 +1437,11 @@ class Migrator:
             say("  " + shlex.join(self.cmd_package()))
             say(f"  (cd {STAGED_DIR} && " + shlex.join(self.cmd_publish()) + ")")
         say("\n[step 4: drill -- briefly disables the public API]")
-        probe = f"https://<{READ_APP_NAME} ingress fqdn>{PROBE_PATH}"
-        say("  " + shlex.join(self.cmd_read_app_show()) + "   # ingress fqdn")
+        probe = f"https://<{READ_APP_NAME} host>{PROBE_PATH}"
+        say(
+            "  " + shlex.join(self.cmd_read_app_show())
+            + "   # ingress fqdn, or the bound custom domain when ingress has allow rules"
+        )
         say(f"  GET {probe}  (anonymous; baseline must be 404 'not found', never 503)")
         say("  " + shlex.join(self.cmd_keys_list()) + "   # functionKeys.default, kept in memory")
         say(f"  POST https://{host}/budget/disable-public-api  headers: x-functions-key: {mask}")
