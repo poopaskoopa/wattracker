@@ -1705,8 +1705,9 @@ def test_ride_ws_prepare_streams_and_auto_starts_on_power(client, monkeypatch):
     assert len(db.list_activities(uid)) == 1
 
 
+@pytest.mark.parametrize("stopped", ["ready", "while connecting"])
 def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
-    client, monkeypatch
+    client, monkeypatch, stopped
 ):
     from starlette.datastructures import QueryParams
     from wattracker import server as servermod
@@ -1734,7 +1735,11 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
     trainer = AwaitedTrainer()
     ble_client = AwaitedClient()
 
+    connecting = asyncio.Event()
+
     async def fake_connect(timeout=6.0, selected=None):
+        connecting.set()
+        await asyncio.sleep(0.05)
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([0]),
@@ -1771,11 +1776,15 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
         async def receive_json(self):
             self.receive_count += 1
             if self.receive_count == 1:
+                await connecting.wait()
+                while stopped == "ready" and len(self.messages) < 3:
+                    await asyncio.sleep(0)
                 return {"action": "stop"}
             await asyncio.Future()
 
         async def close(self, code=None):
-            events.append("close")
+            if "close" not in events:
+                events.append("close")
 
     endpoint = next(
         route.endpoint
@@ -1786,11 +1795,15 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
     asyncio.run(endpoint(websocket))
 
     assert websocket.messages[0]["status"] == "workout"
-    assert websocket.messages[1]["status"] == "connected"
     # A stop before pedaling still releases ERG (target 0 + stop) and cleans the
     # hardware in order before the server closes; no activity is saved.
     assert events[-3:] == ["stop", "disconnect", "close"]
-    assert ("target", 0) in events
+    if stopped == "ready":
+        assert websocket.messages[1]["status"] == "connected"
+        assert ("target", 0) in events
+    else:  # the trainer was never given a target, and is given none now
+        assert [m["status"] for m in websocket.messages[1:]] == ["not_started"]
+        assert events == ["stop", "disconnect", "close"]
     assert db.list_activities(uid) == []
 
 

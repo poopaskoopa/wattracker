@@ -1643,17 +1643,29 @@ class _PageClosed(Exception):
     """The ride page went away before its ride had started."""
 
 
+class _RideStopped(Exception):
+    """The rider pressed stop before the ride had started."""
+
+
+# How much of what a ride page sends is kept until the ride reads it. A page
+# sends one message a key press; only a broken one gets near this.
+_MAX_RIDE_ACTIONS = 100
+
+
 class _RidePage:
     """What the ride page sends, listened to from before the ride starts.
 
-    A ride can wait a long time for its connector, and a page closed meanwhile
-    is only noticed by someone reading its socket. Whatever it sends while it
-    waits is kept in ``actions`` for the ride loop.
+    A ride can wait a long time for its connector, and a page that was closed
+    or stopped meanwhile is only noticed by someone reading its socket. What it
+    sends is kept in ``actions`` for the ride loop, in order. Past
+    ``_MAX_RIDE_ACTIONS`` it is dropped, except a stop or the socket's end.
     """
 
     def __init__(self, websocket: WebSocket) -> None:
         self._websocket = websocket
-        self._closed = asyncio.Event()
+        self._over = asyncio.Event()  # closed or stopped
+        self._closed = False
+        self._stopped = False
         self._reader: Optional[asyncio.Task] = None
         self.actions: asyncio.Queue = asyncio.Queue()
 
@@ -1664,30 +1676,42 @@ class _RidePage:
     async def _read(self) -> None:
         try:
             while True:
-                await self.actions.put(await self._websocket.receive_json())
+                self._keep(await self._websocket.receive_json())
         except BaseException as exc:
-            await self.actions.put(exc)
-            self._closed.set()
+            self.actions.put_nowait(exc)
+            self._closed = True
+            self._over.set()
+
+    def _keep(self, message) -> None:
+        if isinstance(message, dict) and message.get("action") == "stop":
+            if not self._stopped:
+                self._stopped = True
+                self._over.set()
+                self.actions.put_nowait(message)
+        elif self.actions.qsize() < _MAX_RIDE_ACTIONS:
+            self.actions.put_nowait(message)
 
     def check(self) -> None:
-        if self._closed.is_set():
+        """Raise if the ride is not to start after all."""
+        if self._closed:
             raise _PageClosed
+        if self._stopped:
+            raise _RideStopped
 
-    async def unless_closed(self, work):
-        """``await work``, or drop it and raise once the page has closed."""
+    async def unless_over(self, work):
+        """``await work``, or drop it and raise once ``check`` would."""
         task = asyncio.ensure_future(work)
-        closed = asyncio.ensure_future(self._closed.wait())
+        over = asyncio.ensure_future(self._over.wait())
         try:
             await asyncio.wait(
-                {task, closed}, return_when=asyncio.FIRST_COMPLETED
+                {task, over}, return_when=asyncio.FIRST_COMPLETED
             )
-            if task.done():
-                return task.result()
-            raise _PageClosed
+            self.check()
+            return task.result()
         finally:
-            for pending in (task, closed):
+            for pending in (task, over):
                 pending.cancel()
-            await asyncio.gather(task, closed, return_exceptions=True)
+            await asyncio.gather(task, over, return_exceptions=True)
 
     async def stop_listening(self) -> None:
         reader, self._reader = self._reader, None
@@ -6056,6 +6080,8 @@ def create_app() -> FastAPI:
                     # reconnect ask for exactly the seconds it missed.
                     index=message.get("n"),
                 )
+            else:
+                transfergate.connector_sampled(session.user_id)
             return
         _log.debug("ignoring unknown connector event %s", event)
 
@@ -6228,14 +6254,21 @@ def create_app() -> FastAPI:
                     selected[role].append(address)
         return selected
 
-    async def _stop_ble_trainer(conn: Optional[dict]) -> None:
-        """Best-effort stop for a prepared trainer without a RideController."""
+    async def _stop_ble_trainer(
+        conn: Optional[dict], driven: bool = True
+    ) -> None:
+        """Best-effort stop for a prepared trainer without a RideController.
+
+        One that was not ``driven`` has had no target, and gets none now.
+        """
         trainer = (conn or {}).get("trainer")
         if trainer is None:
             return
         try:
             async_set_target = getattr(trainer, "async_set_target_power", None)
-            if callable(async_set_target):
+            if not driven:
+                pass
+            elif callable(async_set_target):
                 await async_set_target(0)
             else:
                 trainer.set_target_power(0)
@@ -6381,12 +6414,13 @@ def create_app() -> FastAPI:
 
     async def _release_connector(
         conn: "remote_ble.RemoteConnection", hold: transfergate.RideHold,
-        deferred: bool,
+        deferred: bool, driven: bool,
     ) -> None:
         """Have the connector let go of the trainer and stop recording."""
-        await _stop_ble_trainer(conn)
+        if driven:
+            await _stop_ble_trainer(conn)
         live = conn.live_session
-        hold.still_recording = True
+        hold.still_recording, hold.deferred = True, deferred
         if live is not None:
             live.ble_sink = None
             await live.call("ble.release", {"discard_buffer": not deferred})
@@ -6450,6 +6484,16 @@ def create_app() -> FastAPI:
         })
         return True
 
+    async def _say_ride_not_started(websocket: WebSocket) -> None:
+        try:
+            await websocket.send_json({
+                "status": "not_started",
+                "message": "Stopped before the ride began. Nothing was saved.",
+            })
+            await websocket.close()
+        except Exception:
+            pass  # the page did not wait for the answer
+
     @app.websocket("/ride/ws")
     async def ride_ws(websocket: WebSocket):
         hold = transfergate.RideHold()
@@ -6458,6 +6502,8 @@ def create_app() -> FastAPI:
             await _serve_ride(websocket, hold, page)
         except _PageClosed:
             _log.info("the ride page closed before its ride started")
+        except _RideStopped:
+            await _say_ride_not_started(websocket)
         finally:
             await page.stop_listening()
             # Every way a ride can end comes through here, after it is saved.
@@ -6525,7 +6571,7 @@ def create_app() -> FastAPI:
         # connector's socket would delay the answer as well as cost samples.
         if (
             not sim and backend_mode() == "server"
-            and not await page.unless_closed(hold.acquire(
+            and not await page.unless_over(hold.acquire(
                 uid,
                 on_wait=lambda: websocket.send_json({
                     "status": "waiting",
@@ -6543,7 +6589,7 @@ def create_app() -> FastAPI:
             return
         available, reason = (
             (False, "") if sim
-            else await page.unless_closed(_ble_available(uid))
+            else await page.unless_over(_ble_available(uid))
         )
 
         # Without a simulation request and without hardware, report the
@@ -6578,15 +6624,19 @@ def create_app() -> FastAPI:
             # buffer. Keeps the cleanup below from telling it to discard the
             # only copy.
             deferred = False
+            # True once the trainer may have been given a target.
+            driven = False
+            stopped_early = False
             try:
                 try:
                     # One ride at a time, and seen through once begun: the
                     # connector cannot be told to stop connecting. If the page
-                    # closes meanwhile, the cleanup below lets go again.
-                    async with hold.radio(page.unless_closed):
+                    # is closed or stopped meanwhile, the cleanup below lets
+                    # go again.
+                    async with hold.radio(page.unless_over):
                         page.check()
-                        with hold.connecting():
-                            ble_session = _ble_session(uid)
+                        ble_session = _ble_session(uid)
+                        with hold.connecting() as connect_ended:
                             if ble_session is not None:
                                 conn = await remote_ble.connect_sensors(
                                     ble_session,
@@ -6607,6 +6657,7 @@ def create_app() -> FastAPI:
                                     # ride that outlives the socket has to find
                                     # the new one.
                                     resolve_session=lambda: connectorhub.get(uid),
+                                    on_late=connect_ended,
                                 )
                             elif selected is None:
                                 conn = await bledevices.connect_sensors()
@@ -6615,12 +6666,9 @@ def create_app() -> FastAPI:
                                     selected=selected
                                 )
                     page.check()
-                except _PageClosed:
+                except (_PageClosed, _RideStopped):
                     raise
                 except Exception as e:  # no adapter, scan failure, ...
-                    if isinstance(e, rpc.ConnectorTimeout):
-                        # It may yet connect, and record with nobody driving.
-                        hold.still_recording = True
                     await websocket.send_json({"status": "error", "error": str(e)})
                     return
                 if not _connection_has_power(conn) and not conn["trainer"]:
@@ -6653,6 +6701,8 @@ def create_app() -> FastAPI:
                      "prepared": False,
                      "workout": workout_payload}
                 )
+
+                page.check()  # nothing has begun, and no await follows
 
                 async def _handle_action(message) -> Optional[str]:
                     nonlocal controller, erg_failures
@@ -6812,6 +6862,7 @@ def create_app() -> FastAPI:
                     manage_trainer_commands=False,
                 )
                 controller.current_target = controller.target_watts(0)
+                driven = True
                 initial_erg_error = None
                 erg_failures = 0
                 if initial_erg_enabled:
@@ -7068,6 +7119,7 @@ def create_app() -> FastAPI:
                     await websocket.send_json(final_state)
             except BaseException as exc:
                 abnormal_cleanup = True
+                stopped_early = isinstance(exc, _RideStopped)
                 # Client closed the socket or BLE failed mid-ride: stop cleanly
                 # once a ride actually started. An idle controller must not
                 # create a zero-duration activity.
@@ -7095,7 +7147,7 @@ def create_app() -> FastAPI:
                 await page.stop_listening()
                 if not isinstance(conn, remote_ble.RemoteConnection):
                     try:
-                        await _stop_ble_trainer(conn)
+                        await _stop_ble_trainer(conn, driven)
                     except BaseException:
                         pass
                 for client in (conn or {}).get("clients", []):
@@ -7122,9 +7174,13 @@ def create_app() -> FastAPI:
                     try:
                         async with hold.radio():
                             if hold.has_radio:
-                                await _release_connector(conn, hold, deferred)
+                                await _release_connector(
+                                    conn, hold, deferred, driven
+                                )
                     except BaseException:
                         pass
+                if stopped_early:
+                    await _say_ride_not_started(websocket)
                 try:
                     await websocket.close()
                 except BaseException:

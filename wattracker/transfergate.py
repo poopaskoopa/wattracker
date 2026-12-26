@@ -15,13 +15,20 @@ are gone for good. A postponed transfer costs nothing, so the ride wins:
   starts before it has redialled waits for it too.
 * ``RideHold.radio`` lets one ride at a time connect or let go of the radio.
   The connector has one, and connecting takes it from whoever had it, so a ride
-  may only let go while it is still the last one that connected.
+  may only let go while it is still the last one that connected. Nor does it
+  connect while an earlier connect is unanswered: that one may still succeed.
 
 The state is kept per user, not on ``ConnectorSession``, because a reconnect in
-the middle of a ride brings a new session. When this server gives a ride up
-while the connector is away, the connector goes on recording, so the user stays
-blocked (``unconfirmed``) until one of: the connector redials and says it is
-idle, it uploads the ride, or ``UNCONFIRMED_MAX_S`` after it is back.
+the middle of a ride brings a new session. A ride can be over here and still be
+recorded there: the connector was away as it ended, did not answer, or answered
+``ble.connect`` too late. The user then stays blocked (``unconfirmed``) until
+the connector is known to be idle. No amount of time says that. Only it does:
+
+* it answers ``ble.release``, with no ``ble.connect`` still unanswered. This
+  module asks as soon as that can work, or after ``UNCONFIRMED_MAX_S`` if the
+  connector is about to end and upload the ride by itself;
+* it redials and says it is idle; or
+* it uploads the ride, which it does once it has stopped recording it.
 """
 from __future__ import annotations
 
@@ -35,7 +42,7 @@ from typing import (
 )
 
 from . import connectorhub
-from .rpc import WS_REDIAL
+from .rpc import WS_REDIAL, ConnectorTimeout, RpcError
 
 log = logging.getLogger(__name__)
 
@@ -48,8 +55,9 @@ REDIAL_WAIT_S = 30.0
 # How long a starting ride waits for another to finish connecting the radio or
 # letting go of it.
 RADIO_WAIT_S = 30.0
-# The longest a returned connector goes on recording a ride no server claims:
-# its CLAIM_TIMEOUT_S (90s) and the time to release the radio and upload.
+# How long a connector may take to end a ride no server claims, before it is
+# told to: its own CLAIM_TIMEOUT_S (90s) and the time to upload the ride. Also
+# the time between two requests, if it does not answer one.
 UNCONFIRMED_MAX_S = 120.0
 
 
@@ -61,13 +69,17 @@ class _State:
     def __init__(self) -> None:
         self.holds: set = set()         # rides this server is running
         self.unconfirmed = False        # the connector may still be recording
-        self.expiry: Optional[asyncio.TimerHandle] = None
+        self.discard = False            # ... of which the server has it all
+        self.patient = False            # ... and which it will end by itself
+        self.connects: set = set()      # sent, and not yet answered
+        self.asking: Optional[asyncio.TimerHandle] = None
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.transfers: set = set()     # sent, and not yet answered
         self.owed = False               # a scan was refused
         # Set while a connector that ``acquire`` cut off has yet to redial:
         # the time by which it should have.
         self.redial_by: Optional[float] = None
-        self.radio = asyncio.Lock()     # held to connect or let go of it
+        self.radio: Optional[object] = None  # whose turn it is to use it
         self.rider: Optional["RideHold"] = None  # who last connected it
         self.waiters: List[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
@@ -106,7 +118,7 @@ class _Transfer:
     def __init__(self, user_id: int) -> None:
         self._user_id = user_id
 
-    def settle(self) -> None:
+    def settle(self, _answer: Optional[dict] = None) -> None:
         """The connector is no longer sending this one. Safe to repeat."""
         with _lock:
             state = _state(self._user_id)
@@ -150,6 +162,8 @@ class RideHold:
         # it let go, True if it could not be asked, None if it was never told
         # to record.
         self.still_recording: Optional[bool] = None
+        # Whether the ride is the connector's to upload, not saved here.
+        self.deferred = False
 
     async def acquire(
         self, user_id: int,
@@ -164,6 +178,7 @@ class RideHold:
         with _lock:
             state = _state(user_id)
             state.holds.add(self)
+            state.loop = asyncio.get_running_loop()
             busy = bool(state.transfers) or _redial_due(state)
         if not busy:
             return True
@@ -215,40 +230,37 @@ class RideHold:
             yield  # this machine's own radio, which needs no gate
             return
         with _lock:
-            turn = _state(self._user_id).radio
-        if wait is None:
-            await turn.acquire()
-        else:
-            try:
-                await wait(asyncio.wait_for(turn.acquire(), RADIO_WAIT_S))
-            except asyncio.TimeoutError:
-                raise RuntimeError(
-                    "Another ride is still using the sensors. Try again in a "
-                    "moment."
-                ) from None
-        try:
+            state = _state(self._user_id)
+        async with _turn(state, wait):
             yield
-        finally:
-            turn.release()
 
     @contextmanager
-    def connecting(self) -> Iterator[None]:
+    def connecting(self) -> Iterator[Callable[[Optional[dict]], None]]:
         """Become the ride that has the radio, unless connecting it fails.
 
-        Call inside ``radio``.
+        Call inside ``radio``. Gives what to pass as the ``on_late`` of the
+        call. Unless that call is answered, the connector may be recording.
         """
         if self._user_id is None:
-            yield
+            yield lambda answer: None
             return
+        connect = _Connect(self._user_id)
         with _lock:
             state = _state(self._user_id)
+            state.connects.add(connect)
             before, state.rider = state.rider, self
         try:
-            yield
-        except BaseException:
+            yield connect.settle
+        except BaseException as exc:
             with _lock:
                 state.rider = before if before in state.holds else None
+                if not isinstance(exc, ConnectorTimeout):
+                    state.connects.discard(connect)
+                if not isinstance(exc, RpcError):
+                    _doubt(state)
             raise
+        with _lock:
+            state.connects.discard(connect)
 
     @property
     def has_radio(self) -> bool:
@@ -268,11 +280,63 @@ class RideHold:
             state.holds.discard(self)
             if state.rider is self:
                 state.rider = None
-            if self.still_recording is not None:
-                _set_unconfirmed(state, self.still_recording)
-        if self.still_recording and connectorhub.is_attached(user_id):
-            _start_expiry(user_id)
+            if self.still_recording:
+                _doubt(state, discard=not self.deferred, patient=self.deferred)
+            elif self.still_recording is False:
+                _idle(state)
+        _ask(user_id)
         _resume_if_due(user_id)
+
+
+class _Connect:
+    """One ``ble.connect``, until the connector is done with it."""
+
+    def __init__(self, user_id: int) -> None:
+        self._user_id = user_id
+
+    def settle(self, answer: Optional[dict]) -> None:
+        """The call had timed out, and is now over. Any thread."""
+        with _lock:
+            state = _state(self._user_id)
+            state.connects.discard(self)
+            if answer is not None and "result" in answer:
+                # A recording of a ride that never began here. An error leaves
+                # an earlier ride's buffer alone, and that may be wanted.
+                state.discard = True
+            _wake(state)
+        if answer is not None:
+            _ask(self._user_id)
+
+
+@asynccontextmanager
+async def _turn(state: _State, wait=None) -> AsyncIterator[None]:
+    """Have the radio to oneself. See ``RideHold.radio`` for ``wait``."""
+    turn, over = object(), False
+
+    def take() -> bool:
+        with _lock:
+            if over:
+                return True  # cancelled: nobody is left to give it back
+            if state.radio is None and not (wait and state.connects):
+                state.radio = turn
+            return state.radio is turn
+
+    # Taken inside the ``try``, so that no way of being cancelled keeps it.
+    try:
+        if wait is None:
+            await _wait_for(state, take, None)
+        elif not await wait(_wait_for(state, take, RADIO_WAIT_S)):
+            raise RuntimeError(
+                "Another ride is still using the sensors. Try again in a "
+                "moment."
+            )
+        yield
+    finally:
+        with _lock:
+            over = True
+            if state.radio is turn:
+                state.radio = None
+                _wake(state)
 
 
 def _redial_due(state: _State) -> bool:
@@ -283,18 +347,19 @@ def _redial_due(state: _State) -> bool:
 
 
 async def _wait_for(
-    state: _State, ready: Callable[[], bool], timeout: float
+    state: _State, ready: Callable[[], bool], timeout: Optional[float]
 ) -> bool:
     event = asyncio.Event()
     waiter = (asyncio.get_running_loop(), event)
-    deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
     with _lock:
         state.waiters.append(waiter)
     try:
         while not ready():
             try:
                 await asyncio.wait_for(
-                    event.wait(), max(0.0, deadline - time.monotonic())
+                    event.wait(), None if deadline is None
+                    else max(0.0, deadline - time.monotonic())
                 )
             except asyncio.TimeoutError:
                 return ready()
@@ -312,10 +377,13 @@ def connector_said(user_id: int, recording: Optional[bool]) -> None:
     ``recording`` is what it says of itself, or None from a connector too old
     to say, which leaves what this server already believed.
     """
-    if recording is None:
-        return
     with _lock:
-        _set_unconfirmed(_state(user_id), recording)
+        state = _state(user_id)
+        if recording is False:
+            _idle(state)
+        elif recording or state.unconfirmed:
+            # Perhaps another machine, so what it has is not ours to discard.
+            _doubt(state, discard=False, patient=True)
 
 
 def connector_ready(user_id: int) -> None:
@@ -323,40 +391,117 @@ def connector_ready(user_id: int) -> None:
     with _lock:
         state = _state(user_id)
         state.redial_by = None
+        state.loop = asyncio.get_running_loop()
         _wake(state)
-        unconfirmed = state.unconfirmed
-    if unconfirmed:
-        _start_expiry(user_id)
+    _ask(user_id)
     _resume_if_due(user_id)
+
+
+def connector_sampled(user_id: int) -> None:
+    """A sample came in that no ride here is listening for."""
+    with _lock:
+        state = _state(user_id)
+        if state.recording:
+            return
+        _doubt(state, patient=True)
+    log.info("user %s's connector is recording a ride unknown here", user_id)
+    _ask(user_id)
 
 
 def connector_finished(user_id: int) -> None:
-    """The connector is no longer recording a ride this server gave up."""
+    """The connector has stopped recording and uploaded what it had."""
     with _lock:
-        _set_unconfirmed(_state(user_id), False)
+        _idle(_state(user_id))
     _resume_if_due(user_id)
 
 
-def _set_unconfirmed(state: _State, value: bool) -> None:
-    """Call with ``_lock`` held."""
-    state.unconfirmed = value
-    if state.expiry is not None:
-        state.expiry.cancel()
-        state.expiry = None
+# --------------------------------------------------- making sure it is idle
+_asks: set = set()  # the loop keeps no hold on its tasks
 
 
-def _start_expiry(user_id: int) -> None:
-    """Believe an unconfirmed recording for so long. Event loop only."""
-    loop = asyncio.get_running_loop()
+def _doubt(
+    state: _State, discard: bool = False, patient: bool = False
+) -> None:
+    """The connector may be recording. Call with ``_lock`` held."""
+    state.unconfirmed = True
+    state.discard, state.patient = discard, patient
+
+
+def _idle(state: _State) -> None:
+    """It says it is not. Call with ``_lock`` held.
+
+    That does not hold while a connect may yet succeed.
+    """
+    if state.connects:
+        return
+    state.unconfirmed = False
+    if state.asking is not None:
+        state.asking.cancel()
+        state.asking = None
+
+
+def _ask(user_id: int, again: bool = False) -> None:
+    """Have the connector confirm that it is idle, if that is in doubt.
+
+    At once, unless it is likely to end the ride by itself or was asked just
+    now. Any thread.
+    """
     with _lock:
         state = _state(user_id)
-        if not state.unconfirmed:
+        if not state.unconfirmed or state.loop is None:
             return
-        if state.expiry is not None:
-            state.expiry.cancel()
-        state.expiry = loop.call_later(
-            UNCONFIRMED_MAX_S, connector_finished, user_id
-        )
+        loop = state.loop
+        delay = UNCONFIRMED_MAX_S if again or state.patient else 0.0
+
+    def later() -> None:
+        with _lock:
+            if state.asking is not None:
+                state.asking.cancel()
+            state.asking = loop.call_later(delay, now)
+
+    def now() -> None:
+        task = loop.create_task(_confirm_idle(user_id))
+        _asks.add(task)
+        task.add_done_callback(_asks.discard)
+
+    try:
+        loop.call_soon_threadsafe(later)
+    except RuntimeError:
+        pass  # the server is shutting down
+
+
+async def _confirm_idle(user_id: int) -> None:
+    """Stop whatever an ended ride left the connector recording.
+
+    Returns without an answer if there is none to be had yet. Whatever ends
+    that asks again: the late answer to a connect, the end of the ride that has
+    the radio now, or the connector's return.
+    """
+    with _lock:
+        state = _state(user_id)
+    async with _turn(state):
+        session = connectorhub.get(user_id)
+        with _lock:
+            if (
+                session is None or not state.unconfirmed or state.connects
+                or state.rider is not None
+            ):
+                return
+            discard = state.discard
+        try:
+            await session.call("ble.release", {"discard_buffer": discard})
+        except Exception as exc:
+            log.warning(
+                "user %s's connector may still be recording, and did not let "
+                "go of the trainer: %s", user_id, exc,
+            )
+            _ask(user_id, again=True)
+            return
+        with _lock:
+            if connectorhub.get(user_id) is not session:
+                return
+            _idle(state)
+    _resume_if_due(user_id)
 
 
 def _resume_if_due(user_id: int) -> None:

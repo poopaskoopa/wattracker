@@ -172,7 +172,7 @@ class _LoopbackSession:
         self.closed = False
         self.calls = []
 
-    async def call(self, method, params=None, *, timeout=None):
+    async def call(self, method, params=None, *, timeout=None, on_late=None):
         if self.closed:
             raise ConnectorUnavailable("connector disconnected")
         params = params or {}
@@ -358,7 +358,7 @@ def test_the_proxy_trainer_asks_for_a_rearm_only_when_it_means_it(tmp_path):
     class _Session:
         closed = False
 
-        async def call(self, method, params=None, *, timeout=None):
+        async def call(self, method, params=None, *, timeout=None, on_late=None):
             sent.append((method, params))
             return {"available": True, "enabled": True, "error": None}
 
@@ -1338,7 +1338,7 @@ def test_connector_unavailable_during_erg_does_not_latch_erg_off(
     original_call = rig.session.call
     session = rig.session
 
-    async def failing_call(method, params=None, *, timeout=None):
+    async def failing_call(method, params=None, *, timeout=None, on_late=None):
         nonlocal fail_erg_calls, failure_injected
         if method == "ble.set_erg":
             fail_erg_calls += 1

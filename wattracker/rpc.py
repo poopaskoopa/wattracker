@@ -137,7 +137,7 @@ class RpcPeer:
         self._ids = itertools.count(1)
         self._pending: Dict[int, asyncio.Future] = {}
         # Calls that timed out, whose answer may still be on its way.
-        self._late: Dict[int, Callable[[], None]] = {}
+        self._late: Dict[int, Callable[[Optional[dict]], None]] = {}
         self._send_lock = asyncio.Lock()
         self._closed = False
 
@@ -153,13 +153,14 @@ class RpcPeer:
     async def call(
         self, method: str, params: Optional[dict] = None,
         *, timeout: Optional[float] = None,
-        on_late: Optional[Callable[[], None]] = None,
+        on_late: Optional[Callable[[Optional[dict]], None]] = None,
     ) -> Any:
         """Ask the far end to do something and wait for its answer.
 
         Giving up on a call does not stop the far end sending the answer. If
-        this one times out, ``on_late`` is called once that is over: the answer
-        arrived after all, or the connection closed.
+        this one times out, ``on_late`` is called once that is over: with the
+        answer that arrived after all, or with None if the connection closed.
+        An answer that just missed the deadline is passed as an empty one.
         """
         if self._closed:
             raise ConnectorUnavailable("connector connection is closed")
@@ -175,8 +176,10 @@ class RpcPeer:
             )
         except asyncio.TimeoutError as exc:
             if on_late is not None:
-                if self._closed or request_id not in self._pending:
-                    on_late()  # answered or closed just as the time ran out
+                if self._closed:
+                    on_late(None)
+                elif request_id not in self._pending:
+                    on_late({})
                 else:
                     self._late[request_id] = on_late
             raise ConnectorTimeout(
@@ -206,7 +209,7 @@ class RpcPeer:
             # correct: the caller has long since been told it failed.
             on_late = self._late.pop(request_id, None)
             if on_late is not None:
-                on_late()
+                on_late(message)
             return True
         if "error" in message:
             future.set_exception(RpcError(str(message.get("error"))))
@@ -261,4 +264,4 @@ class RpcPeer:
         self._pending.clear()
         late, self._late = self._late, {}
         for on_late in late.values():
-            on_late()
+            on_late(None)

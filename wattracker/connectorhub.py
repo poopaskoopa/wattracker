@@ -59,12 +59,14 @@ class ConnectorSession:
     # ------------------------------------------------------------- calling
     async def call(
         self, method: str, params: Optional[dict] = None,
-        *, timeout: Optional[float] = None,
+        *, timeout: Optional[float] = None, on_late=None,
     ) -> Any:
         """Call the connector from the event loop."""
         if self.closed:
             raise ConnectorUnavailable("connector disconnected")
-        return await self.peer.call(method, params, timeout=timeout)
+        return await self.peer.call(
+            method, params, timeout=timeout, on_late=on_late
+        )
 
     def call_sync(
         self, method: str, params: Optional[dict] = None,

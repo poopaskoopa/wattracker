@@ -319,7 +319,7 @@ class _AnsweringSession:
         self.ble_sink = None
         self.calls = []
 
-    async def call(self, method, params=None, *, timeout=None):
+    async def call(self, method, params=None, *, timeout=None, on_late=None):
         self.calls.append((method, params or {}))
         return {"devices": self.devices, "errors": self.errors}
 

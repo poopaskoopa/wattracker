@@ -51,6 +51,12 @@ class BleState:
         # Whether a server is currently driving this ride. False from the
         # moment the socket drops until one asks for the samples it missed.
         self.claimed = False
+        # One request at a time may use the adapter or let go of it. Whatever
+        # arrives while a connect is under way also outdates it, by moving
+        # ``attempt`` on: that connect then lets go of what it connected
+        # instead of starting a ride nobody is waiting for.
+        self.radio = asyncio.Lock()
+        self.attempt = 0
 
     @property
     def riding(self) -> bool:
@@ -74,7 +80,8 @@ class BleState:
         buffer. Returns True if the radio was released.
         """
         self.claimed = False
-        if self.riding:
+        # With the radio in use the ride is already being ended or replaced.
+        if self.riding and not self.radio.locked():
             log.warning(
                 "lost the server mid-ride; holding the trainer and recording "
                 "locally (%d samples so far)", self.buffer.count,
@@ -93,7 +100,7 @@ class BleState:
         (start, duration), and a controller's duration excludes the seconds
         the rider was paused, so the same ride would land as a second row.
         """
-        await self.teardown()
+        await self._teardown()
         self.buffer.discard()
 
     async def teardown(self) -> None:
@@ -103,6 +110,11 @@ class BleState:
         the connections. A sampler still polling a half-disconnected device
         logs a great deal of noise for no purpose.
         """
+        self.attempt += 1
+        await self._teardown()
+
+    async def _teardown(self) -> None:
+        """``teardown`` for a request that has outdated earlier ones itself."""
         if self.sampler is not None:
             self.sampler.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -112,8 +124,11 @@ class BleState:
         self.ride = None
         self.claimed = False
         conn, self.conn = self.conn, None
-        if conn is None:
-            return
+        if conn is not None:
+            await self._let_go(conn)
+
+    @staticmethod
+    async def _let_go(conn: dict) -> None:
         trainer = conn.get("trainer")
         if trainer is not None:
             # A fallback chain, not a sequence: the first name this trainer
@@ -168,8 +183,10 @@ def build_ble_handlers(
     async def ble_scan(timeout: float = 5.0, attempts: int = 2) -> List[dict]:
         # A scan needs the radio to itself; anything still connected from a
         # previous ride will starve or corrupt it.
-        await state.teardown()
-        return await bledevices.scan(timeout=timeout, attempts=attempts)
+        state.attempt += 1
+        async with state.radio:
+            await state._teardown()
+            return await bledevices.scan(timeout=timeout, attempts=attempts)
 
     async def ble_connect(
         timeout: float = 6.0,
@@ -185,22 +202,36 @@ def build_ble_handlers(
         time, name, FTP, plan workout - so that if the link dies mid-ride this
         end can still describe what it recorded. Asking for it afterwards
         would mean asking exactly when there is nobody to ask.
+
+        A release, another connect or the loss of the socket while this one is
+        under way outdates it: see ``BleState.attempt``.
         """
-        await state.teardown()
-        conn = (
-            await bledevices.connect_sensors(timeout=timeout)
-            if selected is None
-            else await bledevices.connect_sensors(timeout=timeout, selected=selected)
-        )
-        state.conn = conn
-        if started_at:
-            state.buffer.start(started_at, name, ftp, workout_id)
-            state.ride = {
-                "started_at": started_at, "name": name, "ftp": float(ftp),
-                "workout_id": workout_id,
-            }
-            state.claimed = True
-        state.sampler = asyncio.create_task(_sample_loop())
+        state.attempt += 1
+        attempt = state.attempt
+        async with state.radio:
+            if attempt == state.attempt:
+                await state._teardown()
+            if attempt != state.attempt:
+                raise RuntimeError("the connection was cancelled")
+            conn = (
+                await bledevices.connect_sensors(timeout=timeout)
+                if selected is None
+                else await bledevices.connect_sensors(
+                    timeout=timeout, selected=selected
+                )
+            )
+            if attempt != state.attempt:
+                await state._let_go(conn)
+                raise RuntimeError("the connection was cancelled")
+            state.conn = conn
+            if started_at:
+                state.buffer.start(started_at, name, ftp, workout_id)
+                state.ride = {
+                    "started_at": started_at, "name": name, "ftp": float(ftp),
+                    "workout_id": workout_id,
+                }
+                state.claimed = True
+            state.sampler = asyncio.create_task(_sample_loop())
         return {"devices": _describe(conn), "errors": conn.get("errors", [])}
 
     async def ble_catchup(since: int = 0) -> dict:
@@ -289,11 +320,16 @@ def build_ble_handlers(
         ``discard_buffer=False`` is how it says otherwise: a ride it gave up on
         while we were unreachable is *ours* to upload, and discarding it here
         because the link happened to come back first would lose it outright.
+
+        Answered only once a connect already under way has let go too, so the
+        answer means nothing is being recorded and nothing is about to be.
         """
-        if discard_buffer:
-            await state.end_ride()
-        else:
-            await state.teardown()
+        state.attempt += 1
+        async with state.radio:
+            if discard_buffer:
+                await state.end_ride()
+            else:
+                await state._teardown()
         return {"released": True}
 
     async def _sample_loop() -> None:

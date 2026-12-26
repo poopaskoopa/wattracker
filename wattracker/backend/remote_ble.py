@@ -340,6 +340,7 @@ async def connect_sensors(
     selected: Optional[dict] = None,
     ride: Optional[dict] = None,
     resolve_session=None,
+    on_late=None,
 ) -> RemoteConnection:
     """Connect the connector's sensors and start it recording.
 
@@ -352,12 +353,15 @@ async def connect_sensors(
     later. The default keeps the one we connected through, which is right for
     a single call; a caller that has to survive a reconnect (the ride handler)
     passes a lookup by user instead.
+
+    Giving up on this call does not stop the connector: it may still connect,
+    and record. ``on_late`` hears how that ended, as in ``RpcPeer.call``.
     """
     resolve = resolve_session or (lambda: session)
     result = await session.call(
         "ble.connect",
         {"timeout": timeout, "selected": selected, **(ride or {})},
-        timeout=_CONNECT_TIMEOUT_S,
+        timeout=_CONNECT_TIMEOUT_S, on_late=on_late,
     ) or {}
     devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
     for d in devices:

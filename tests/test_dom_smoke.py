@@ -1562,6 +1562,60 @@ _SIM_STOP_WORDING = (
 )
 
 
+_CONNECTED = {"status": "connected", "devices": {}, "erg_available": False,
+              "erg_enabled": False, "warnings": []}
+
+
+def _tell_ride_page(page, frame):
+    page.evaluate(
+        "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+        frame)
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_stopping_a_ride_before_it_begins_does_not_look_like_a_saved_one(
+    page, live_server, console_errors, monkeypatch, answered
+):
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#connectBtn")
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert "nothing to save" in page.locator("#endRideDialogText").inner_text()
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+    status = page.locator("#connectionStatus")
+    assert status.inner_text() == "Stopping before the ride begins..."
+    said = "Stopped before the ride began. Nothing was saved."
+    if answered:
+        _tell_ride_page(page, {"status": "not_started", "message": said})
+        assert status.inner_text() == said
+        page.evaluate("window.__rideSockets.at(-1).close()")
+    else:
+        # A connect under way can outlast the page's patience.
+        page.wait_for_function(
+            "() => window.__rideSockets.at(-1).readyState === 3", timeout=15_000)
+    assert status.inner_text() == said
+    assert page.locator("#rStatus").inner_text() == "idle"
+    assert page.locator("#stopBtn").is_disabled()
+    assert page.locator("#connectBtn").is_enabled()
+    assert page.locator("#connectBtn").get_attribute("aria-busy") == "false"
+    assert page.locator("#rideDoneDialog[open]").count() == 0
+
+    # And the next ride's stop is a real one again.
+    page.click("#connectBtn")
+    _tell_ride_page(page, _CONNECTED)
+    page.click("#stopBtn")
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+    assert status.inner_text() == "Finishing the ride and saving..."
+    _assert_clean(console_errors, "/ride stopped before it began")
+
+
 @pytest.mark.parametrize("native_dialog", [True, False])
 def test_ride_stop_wording_says_whether_the_ride_is_saved(
     page, live_server, console_errors, monkeypatch, native_dialog
@@ -1590,6 +1644,8 @@ def test_ride_stop_wording_says_whether_the_ride_is_saved(
         page.wait_for_selector("#stopBtn:not([disabled])")
         assert page.evaluate(
             "window.__rideSockets.at(-1).url.includes('sim=1')") is simulated
+        if not simulated:
+            _tell_ride_page(page, _CONNECTED)
         page.click("#stopBtn")
         if native_dialog:
             page.wait_for_selector("#endRideDialog[open]")

@@ -300,6 +300,7 @@
 (function () {
     var ws = null;
     var queuedOpen = null;
+    var startCancelled = false;  // stop was pressed before the ride began
     var reconnectCloseNotice = null;
     var scanned = false;
     var deviceNames = {};
@@ -1662,6 +1663,7 @@
         var socket = new WebSocket(proto + "//" + location.host + "/ride/ws" + (q.length ? "?" + q.join("&") : ""));
         resetRideFinish();
         var preserveDisconnectMessage = false;
+        startCancelled = false;
         ws = socket;
         rideSimulated = sim;
         // An "end the ride?" still open was asked about the previous socket.
@@ -1692,6 +1694,14 @@
                 setLive(document.getElementById("connectionStatus"), error, "failure");
                 preserveDisconnectMessage = true;
                 playCue("failure");
+                setRideState("idle");
+                if (!sim) setConnectBusy(false);
+                return;
+            }
+            if (st.status === "not_started") {
+                document.getElementById("rStatus").textContent = "idle";
+                setLive(document.getElementById("connectionStatus"), st.message, null);
+                preserveDisconnectMessage = true;
                 setRideState("idle");
                 if (!sim) setConnectBusy(false);
                 return;
@@ -1767,6 +1777,7 @@
                 return;
             }
             if (st.status === "connected") {
+                startCancelled = false;
                 setupWorkout(st.workout);
                 var names = st.devices || {};
                 var parts = [];
@@ -1830,6 +1841,12 @@
                 setLive(document.getElementById("connectionStatus"),
                     reconnectCloseNotice, "failure");
                 reconnectCloseNotice = null;
+            } else if (startCancelled && !preserveDisconnectMessage) {
+                // Closed by stopRide, tired of waiting for the answer. The
+                // server still lets go by itself, and starts no ride.
+                document.getElementById("rStatus").textContent = "idle";
+                setLive(document.getElementById("connectionStatus"),
+                    "Stopped before the ride began. Nothing was saved.", null);
             } else if (!preserveDisconnectMessage) {
                 setLive(document.getElementById("connectionStatus"), "Disconnected.", null);
             }
@@ -2425,7 +2442,13 @@
     // its error path; an explicit stop finalizes deterministically and reports
     // back. Fall back to closing if the socket is already gone, or if the
     // server does not come back within a few seconds.
+    // Whether a real ride has been asked for and has not begun. While a
+    // reconnect is queued, the socket is still the previous ride's.
+    function rideNotBegun() {
+        return rideState === "connecting" && !rideSimulated && !queuedOpen;
+    }
     function stopRide() {
+        startCancelled = rideNotBegun();
         var cancelledReconnect = cancelPendingReconnect();
         if (!ws) {
             setRideState("idle");
@@ -2454,6 +2477,7 @@
         setLive(document.getElementById("connectionStatus"),
             (cancelledReconnect ? "Pending reconnect cancelled. " : "")
                 + (rideSimulated ? "Ending the simulation..."
+                    : startCancelled ? "Stopping before the ride begins..."
                     : "Finishing the ride and saving..."),
             "working");
         window.setTimeout(function () {
@@ -2470,6 +2494,7 @@
         var title = rideSimulated ? "End the simulation now?" : "End the ride now?";
         var text = rideSimulated
             ? "The simulation ends here. Nothing is saved."
+            : rideNotBegun() ? "The ride has not begun, so there is nothing to save."
             : "The rest of the workout is discarded and the ride is saved.";
         if (!endRideDialog || typeof endRideDialog.showModal !== "function") {
             // No <dialog> support. A browser dialog can be suppressed, which is
