@@ -89,7 +89,7 @@ struct SegmentedPills<Value: Hashable>: View {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selection
                 Button {
-                    selection = option
+                    choose(option)
                 } label: {
                     Text(title(option))
                         .font(.manrope(.sm, .semibold))
@@ -111,6 +111,13 @@ struct SegmentedPills<Value: Hashable>: View {
             Capsule().fill(Palette.surfaceInset).padding(.vertical, 5)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selection)
+    }
+
+    /// Like a system picker, says nothing when the choice has not changed: a
+    /// binding's setter may reload a whole backend.
+    func choose(_ option: Value) {
+        guard option != selection else { return }
+        selection = option
     }
 }
 
@@ -200,6 +207,8 @@ struct Badge: View {
     let text: String
     /// Small enough to sit beside a calendar day's number.
     var isCompact = false
+    /// For free text, such as a race's name, that must be readable in full.
+    var wraps = false
     var fill: Color = Palette.accent
     var ink: Color = Palette.onAccent
 
@@ -207,10 +216,12 @@ struct Badge: View {
         Text(text)
             .font(.manrope(isCompact ? .tick : .xs, .bold))
             .foregroundStyle(ink)
-            .lineLimit(1)
+            .lineLimit(wraps ? nil : 1)
+            .multilineTextAlignment(.leading)
             .padding(.horizontal, isCompact ? 5 : Spacing.sp2)
             .padding(.vertical, isCompact ? 0 : 2)
-            .background(fill, in: .capsule)
+            // A pill on one line; over several, a capsule would cut the corners.
+            .background(fill, in: .rect(cornerRadius: Radius.md))
     }
 }
 

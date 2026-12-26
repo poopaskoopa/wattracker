@@ -456,14 +456,23 @@ private struct CalendarDayCell: View {
                 WorkoutChip(workout: $0.element, isDimmed: !isInMonth)
             }
             if entry.workoutCount > Self.maxWorkouts {
-                Text("+\(entry.workoutCount - Self.maxWorkouts) more")
-                    .font(.manrope(.tick, .semibold))
-                    .foregroundStyle(Palette.muted)
+                overflow
             }
             if entry.activityCount > 0 {
                 DayChip(style: .ride, text: ridesText, isDimmed: !isInMonth)
             }
         }
+    }
+
+    /// The workouts left out. A missed one among them must not go unseen, so
+    /// the line then carries the missed chip's mark and colour.
+    private var overflow: some View {
+        let hidden = entry.workouts.dropFirst(Self.maxWorkouts)
+        let isAlert = CalendarJSON.missedCount(Array(hidden)) > 0
+        let more = Text("+\(hidden.count) more")
+        return (isAlert ? Text(Image(systemName: "xmark")).fontWeight(.bold) + Text(" ") + more : more)
+            .font(.manrope(.tick, .semibold))
+            .foregroundStyle(isAlert ? Palette.alert : Palette.muted)
     }
 
     private var ridesText: String {
@@ -648,11 +657,12 @@ private struct CalendarDayDetail: View {
                             .heading(.xl, .extrabold)
                         WrappingRow {
                             if day.ooto {
-                                Badge(text: "Out of office", fill: Palette.alert)
+                                Badge(text: "Out of office", wraps: true, fill: Palette.alert)
                             }
                             if let race = day.race, CalendarJSON.isPresent(race) {
                                 Badge(
                                     text: "Race: " + CalendarJSON.raceTitle(race),
+                                    wraps: true,
                                     fill: CalendarJSON.racePriority(race) == "A"
                                         ? Palette.accent : Palette.ok
                                 )
@@ -660,6 +670,7 @@ private struct CalendarDayDetail: View {
                             if let phase = day.phase, !phase.isEmpty {
                                 Badge(
                                     text: "Training phase: " + phase,
+                                    wraps: true,
                                     fill: Palette.surface2, ink: Palette.text
                                 )
                             }
@@ -807,21 +818,10 @@ private struct CalendarWorkoutProfileChart: View {
     let profile: [CalendarWorkoutProfileBlock]
     let ftp: Double?
 
-    /// Which stretch of the outline each step belongs to. One line runs through
-    /// consecutive steps, risers included, and stops at a free block.
-    private var lineNumbers: [CalendarWorkoutProfileBlock.ID: Int] {
-        var numbers: [CalendarWorkoutProfileBlock.ID: Int] = [:]
-        var line = 0
-        for step in profile {
-            if step.free { line += 1 } else { numbers[step.id] = line }
-        }
-        return numbers
-    }
-
     var body: some View {
         let hasFTP = ftp?.isFinite == true && (ftp ?? 0) > 0
         let timeMax = profile.map(\.end).max() ?? 0
-        let lines = lineNumbers
+        let lines = CalendarWorkoutFormatting.outlineNumbers(profile)
         Chart {
             ForEach(profile) { step in
                 if step.free {

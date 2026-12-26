@@ -618,7 +618,7 @@ private struct LoadChart: View {
             // 250-TSS day sets the top of the axis.
             ForEach(bars, id: \.date) { bar in
                 BarMark(
-                    x: .value("Date", bar.date, unit: .day),
+                    x: .value("Date", bar.date, unit: .day, calendar: DateTicks.calendar),
                     y: .value("Load", bar.tss)
                 )
                 .foregroundStyle(LoadSeriesPoint.Metric.tss.color)
@@ -652,12 +652,20 @@ private struct LoadChart: View {
         .chartYAxisLabel { AxisTitle("Load") }
         .chartYAxis { gridYAxis() }
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+            // By the days drawn, not the window asked for: a new rider's year
+            // may hold a fortnight.
+            let dates = bars.map(\.date) + series.map(\.date)
+            let ticks = DateTicks.ticks(for: dates)
+            AxisMarks(values: ticks.map(\.date)) { value in
                 AxisValueLabel(
-                    format: window == .sixWeeks
-                        ? .dateTime.day().month(.abbreviated)
-                        : .dateTime.month(.abbreviated)
-                )
+                    anchor: value.index == ticks.count - 1
+                        && DateTicks.endsAxis(ticks.last?.date, dates: dates)
+                        ? .topTrailing : .topLeading
+                ) {
+                    if ticks.indices.contains(value.index) {
+                        Text(ticks[value.index].label).fixedSize()
+                    }
+                }
                 .font(.manrope(.tick, .semibold))
                 .foregroundStyle(Palette.muted)
             }

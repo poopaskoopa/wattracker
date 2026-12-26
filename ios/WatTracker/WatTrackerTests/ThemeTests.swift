@@ -78,4 +78,66 @@ final class ThemeTests: XCTestCase {
         context?.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixels.reduce(0) { $0 + Double($1) } / 255 / (image.scale * image.scale)
     }
+
+    // MARK: - Date axis
+
+    /// Labels for one load point a day over `span` days, ending 26 Dec 2026.
+    private func labels(spanning span: Int) -> [String] {
+        let last = DashboardData.date("2026-12-26")!
+        let dates = (0...span).map { last.addingTimeInterval(Double(-$0) * 86_400) }
+        return DateTicks.ticks(for: dates, locale: Locale(identifier: "en_US")).map(\.label)
+    }
+
+    func testDateTicksFollowTheDaysDrawn() {
+        XCTAssertEqual(labels(spanning: 0), ["Dec 26"])
+        XCTAssertEqual(labels(spanning: 1), ["Dec 25", "Dec 26"])
+        XCTAssertEqual(
+            labels(spanning: 12),
+            ["Dec 14", "Dec 16", "Dec 18", "Dec 20", "Dec 22", "Dec 24", "Dec 26"]
+        )
+        XCTAssertEqual(
+            labels(spanning: 42),
+            ["Nov 14", "Nov 21", "Nov 28", "Dec 5", "Dec 12", "Dec 19", "Dec 26"]
+        )
+        XCTAssertEqual(labels(spanning: 75), ["Nov 2026", "Dec"])
+        XCTAssertEqual(
+            labels(spanning: 183), ["Jul 2026", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        )
+        XCTAssertEqual(
+            labels(spanning: 365), ["Jan 2026", "Mar", "May", "Jul", "Sep", "Nov"]
+        )
+    }
+
+    func testNoSpanRepeatsADateLabelOrOverfillsTheAxis() {
+        for span in 0...365 {
+            let labels = labels(spanning: span)
+            XCTAssertEqual(Set(labels).count, labels.count, "\(span) days: \(labels)")
+            XCTAssertTrue((1...7).contains(labels.count), "\(span) days: \(labels)")
+        }
+        XCTAssertTrue(DateTicks.ticks(for: []).isEmpty)
+    }
+
+    func testOnlyALabelThatWouldRunOffTheChartEndsAtItsTick() {
+        let last = DashboardData.date("2026-12-26")!
+        func endsAxis(spanning span: Int) -> Bool {
+            DateTicks.endsAxis(last, dates: [last.addingTimeInterval(Double(-span) * 86_400), last])
+        }
+        XCTAssertFalse(endsAxis(spanning: 0))
+        XCTAssertFalse(endsAxis(spanning: 12))
+        XCTAssertTrue(endsAxis(spanning: 42))
+    }
+
+    // MARK: - Segments
+
+    @MainActor func testChoosingTheSelectedSegmentAgainDoesNothing() {
+        var writes: [Int] = []
+        let pills = SegmentedPills(
+            label: "Test", options: [1, 2], title: String.init,
+            selection: Binding(get: { 1 }, set: { writes.append($0) })
+        )
+        pills.choose(1)
+        XCTAssertEqual(writes, [])
+        pills.choose(2)
+        XCTAssertEqual(writes, [2])
+    }
 }

@@ -7,6 +7,8 @@ struct ActivitiesScreen: View {
     @Environment(SessionGate.self) private var gate
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var model = ActivitiesModel()
+    /// The pushed ride, where the list and the detail do not share the screen.
+    @State private var path: [String] = []
 
     var body: some View {
         Group {
@@ -19,7 +21,7 @@ struct ActivitiesScreen: View {
                         .id(model.selectedID)
                 }
             } else {
-                NavigationStack {
+                NavigationStack(path: $path) {
                     activityList(selectionEnabled: false)
                         .navigationDestination(for: String.self) { id in
                             if let ride = rides.first(where: { $0.id == id }),
@@ -126,12 +128,13 @@ struct ActivitiesScreen: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         } else {
-            // The link sits behind the card, which draws its own chevron: a
-            // list puts a link's disclosure mark outside the row's content.
-            ActivityRow(ride: ride, showsChevron: true)
-                .background {
-                    NavigationLink(value: ride.id) { EmptyView() }.opacity(0)
-                }
+            // A button and not a `NavigationLink`: a list draws a link's
+            // disclosure mark outside the row's content, and here the card
+            // carries its own. Assigning, so a double tap pushes one ride.
+            Button { path = [ride.id] } label: {
+                ActivityRow(ride: ride, showsChevron: true)
+            }
+            .buttonStyle(.plain)
         }
     }
 

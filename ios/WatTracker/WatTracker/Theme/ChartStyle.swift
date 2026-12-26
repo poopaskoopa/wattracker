@@ -126,3 +126,64 @@ struct EmptyChart: View {
             .frame(maxWidth: .infinity, minHeight: 150, alignment: .center)
     }
 }
+
+/// The labels of an axis of days, chosen as the desktop's `monthYearTicks` and
+/// `dateAxisTicks` choose them: by how many days are drawn. A short stretch
+/// names days. A longer one names the first of each month, with the year on
+/// the first label and whenever it changes. No label is given twice.
+enum DateTicks {
+    /// Load points are dated by day and parsed as midnight UTC, so they are
+    /// counted and named in UTC: in the rider's zone they would be a day out.
+    static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    /// `SHORT_WINDOW_DAYS` in chart-theme.js.
+    private static let shortSpanDays = 70
+    private static let maxTicks = 7
+
+    /// Whether a tick is so near the end of the axis that its label, which
+    /// starts at the tick, would run off the chart and must end there instead.
+    static func endsAxis(_ tick: Date?, dates: [Date]) -> Bool {
+        guard let tick, let first = dates.min(), let last = dates.max() else { return false }
+        // The last day's bar is drawn after its midnight.
+        let end = last.addingTimeInterval(86_400)
+        return end.timeIntervalSince(tick) < 0.07 * end.timeIntervalSince(first)
+    }
+
+    static func ticks(
+        for dates: [Date], locale: Locale = .current
+    ) -> [(date: Date, label: String)] {
+        guard let first = dates.min().map(calendar.startOfDay(for:)),
+              let last = dates.max(),
+              let span = calendar.dateComponents([.day], from: first, to: last).day
+        else { return [] }
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: .gmt)
+            .month(.abbreviated)
+
+        if span <= shortSpanDays {
+            let step = [1, 2, 7].first { span / $0 < maxTicks } ?? 14
+            return stride(from: 0, through: span, by: step).compactMap { offset in
+                calendar.date(byAdding: .day, value: offset, to: first)
+                    .map { ($0, $0.formatted(style.day())) }
+            }
+        }
+
+        var months: [Date] = []
+        var month = calendar.dateInterval(of: .month, for: first)?.start
+        while let start = month, start <= last {
+            if start >= first { months.append(start) }
+            month = calendar.date(byAdding: .month, value: 1, to: start)
+        }
+        let step = (months.count + maxTicks - 1) / maxTicks
+        var labelledYear: Int?
+        return stride(from: 0, to: months.count, by: max(step, 1)).map { index in
+            let date = months[index]
+            let year = calendar.component(.year, from: date)
+            defer { labelledYear = year }
+            return (date, date.formatted(year == labelledYear ? style : style.year()))
+        }
+    }
+}
