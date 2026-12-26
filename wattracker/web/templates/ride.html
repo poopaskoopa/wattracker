@@ -227,7 +227,7 @@
 <dialog id="endRideDialog" class="ride-confirm" aria-labelledby="endRideDialogTitle">
     <form method="dialog">
         <h3 id="endRideDialogTitle">End the ride now?</h3>
-        <p>The rest of the workout is discarded and the ride is saved.</p>
+        <p id="endRideDialogText">The rest of the workout is discarded and the ride is saved.</p>
         <div class="toolbar ride-confirm-actions">
             <button type="submit" value="cancel" id="endRideCancelBtn"
                     class="button-secondary">Keep riding</button>
@@ -306,6 +306,8 @@
     var scannedDevices = {};
     var rideState = "idle";
     var endRideDialog = document.getElementById("endRideDialog");
+    // Whether the open socket is a simulation, which is never saved.
+    var rideSimulated = false;
     var rampTestDialog = document.getElementById("rampTestDialog");
     var rampTestActivityId = null;
     var rideDoneDialog = document.getElementById("rideDoneDialog");
@@ -1661,6 +1663,10 @@
         resetRideFinish();
         var preserveDisconnectMessage = false;
         ws = socket;
+        rideSimulated = sim;
+        // An "end the ride?" still open was asked about the previous socket.
+        // Its answer must not end this ride, nor its wording describe it.
+        if (endRideDialog && endRideDialog.open) endRideDialog.close("cancel");
         document.getElementById("rStatus").textContent = "connecting";
         setLive(document.getElementById("connectionStatus"),
             sim ? "Starting simulation..." : "Connecting sensors...", "working");
@@ -2442,9 +2448,9 @@
             return;
         }
         setLive(document.getElementById("connectionStatus"),
-            cancelledReconnect
-                ? "Pending reconnect cancelled. Finishing the ride and saving..."
-                : "Finishing the ride and saving...",
+            (cancelledReconnect ? "Pending reconnect cancelled. " : "")
+                + (rideSimulated ? "Ending the simulation..."
+                    : "Finishing the ride and saving..."),
             "working");
         window.setTimeout(function () {
             if (ws === socket && socket.readyState === WebSocket.OPEN) {
@@ -2457,18 +2463,23 @@
         // The full-screen chart is a fixed overlay that would sit over the
         // dialog, so come back to the page before asking.
         exitChartFullscreen();
+        var title = rideSimulated ? "End the simulation now?" : "End the ride now?";
+        var text = rideSimulated
+            ? "The simulation ends here. Nothing is saved."
+            : "The rest of the workout is discarded and the ride is saved.";
         if (!endRideDialog || typeof endRideDialog.showModal !== "function") {
             // No <dialog> support. A browser dialog can be suppressed, which is
             // the bug this replaced - but a dead Stop button strands a rider on
             // a trainer, so it is still the better of the two failures.
             if (typeof window.confirm !== "function"
-                    || window.confirm("End the ride now? The rest of the "
-                        + "workout is discarded and the ride is saved.")) {
+                    || window.confirm(title + " " + text)) {
                 stopRide();
             }
             return;
         }
         if (endRideDialog.open) return;
+        document.getElementById("endRideDialogTitle").textContent = title;
+        document.getElementById("endRideDialogText").textContent = text;
         // Esc leaves returnValue untouched in some browsers, so clear the
         // previous answer rather than letting it stand in for this one.
         endRideDialog.returnValue = "";
@@ -2658,7 +2669,7 @@
         exitChartFullscreen();
         var parts = [];
         if (st.name) parts.push(st.name);
-        parts.push(fmt(st.elapsed) + " ridden");
+        parts.push(fmt(st.elapsed) + (st.simulated ? " simulated" : " ridden"));
         document.getElementById("rideDoneSummary").textContent =
             parts.join(" \u00b7 ") + (st.activity_id != null ? " \u00b7 saved" : "");
         var rate = document.getElementById("rideDoneRate");
@@ -2676,7 +2687,7 @@
         }
         if (st.simulated) {
             rate.hidden = true;
-            setLive(status, "Simulated rides are not rated, so FTP is left alone.", null);
+            setLive(status, "Simulated ride: nothing was saved.", null);
             document.getElementById("rideDoneSkipBtn").textContent = "Done";
         } else if (st.activity_id == null) {
             rate.hidden = true;

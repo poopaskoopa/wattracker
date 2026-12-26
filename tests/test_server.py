@@ -133,6 +133,24 @@ def test_generate_submit(client):
     assert "Est. TSS" in r.text or "Error" in r.text
 
 
+@pytest.mark.parametrize("method, url, data", [
+    ("GET", "/", None),
+    ("GET", "/api/state", None),
+    ("GET", "/api/curve", None),
+    ("POST", "/generate", {"duration_min": 60}),
+])
+def test_recent_rides_with_history_start_date_do_not_500(client, method, url, data):
+    _register(client)
+    uid = db.get_user_by_username("tester")["id"]
+    now = db.utc_now()
+    for days in (30, 10):
+        _seed_activity(uid, (now - dt.timedelta(days=days)).isoformat())
+    db.save_user_settings(uid, {
+        "history_start_date": (now - dt.timedelta(days=20)).date().isoformat(),
+    })
+    assert client.request(method, url, data=data).status_code == 200
+
+
 def test_generate_invalid_duration_shows_error(client):
     _register(client)
     r = client.post("/generate", data={"duration_min": 10})

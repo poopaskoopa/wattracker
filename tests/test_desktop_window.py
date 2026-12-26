@@ -103,6 +103,21 @@ def _run_active_ride_shutdown(trigger):
             port = probe.getsockname()[1]
         os.environ["WATTRACKER_PORT"] = str(port)
 
+        # A simulation is never saved, so the ride being shut down has to be a
+        # real one: fake the radio under the ordinary Connect path.
+        from wattracker.ble import devices as bledevices
+
+        async def fake_connect(*args, **kwargs):
+            return {
+                "trainer": bledevices.SimulatedTrainer(),
+                "power_source": bledevices.SimulatedPowerSource([180]),
+                "cadence_source": None, "hr_source": None,
+                "clients": [], "names": {"power": "FakePM"},
+            }
+
+        bledevices.bluetooth_available = lambda: (True, "ok")
+        bledevices.connect_sensors = fake_connect
+
         class RideWindow(desktop._Window):
             def _open(self, origin):
                 super()._open(origin)
@@ -133,7 +148,7 @@ def _run_active_ride_shutdown(trigger):
                 if self.ride_page_open and path == "/ride":
                     self.view.loadFinished.disconnect(self._drive_ride)
                     self.view.page().runJavaScript(
-                        "document.getElementById('simBtn').click()"
+                        "document.getElementById('connectBtn').click()"
                     )
                     self.ride_timer = QTimer(self)
                     self.ride_timer.timeout.connect(self._wait_for_running_ride)
@@ -142,8 +157,10 @@ def _run_active_ride_shutdown(trigger):
             def _wait_for_running_ride(self):
                 self.view.page().runJavaScript('''
                     (() => {
-                        const status = document.getElementById('rStatus').textContent;
-                        return status === 'running' || status.startsWith('cooldown');
+                        // Past the start gate: only then is there a ride to save.
+                        const text = (id) => document.getElementById(id).textContent;
+                        return text('rStatus') === 'running'
+                            && text('rElapsed') !== '0:00';
                     })()
                 ''', self._ride_started)
 
@@ -183,8 +200,9 @@ def _run_active_ride_shutdown(trigger):
         from wattracker import db
         from PySide6.QtCore import QSettings
         activities = db.list_activities(1)
-        assert activities, "the in-progress simulated ride was not saved"
-        assert activities[0]["duration_s"] > 0
+        assert activities, "the in-progress ride was not saved"
+        # Longer than nothing, shorter than the 45-minute workout it cut off.
+        assert 0 < activities[0]["duration_s"] < 45 * 60
         settings = QSettings(
             os.path.join(os.path.realpath(os.environ["WATTRACKER_DATA_DIR"]), "desktop.ini"),
             QSettings.Format.IniFormat,
