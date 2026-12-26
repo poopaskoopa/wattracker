@@ -80,6 +80,16 @@
 		1A0000000000000000000233 /* ActivitiesScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000094 /* ActivitiesScreen.swift */; };
 		1A0000000000000000000231 /* CalendarScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000095 /* CalendarScreen.swift */; };
 		1A0000000000000000000232 /* VolumeScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000096 /* VolumeScreen.swift */; };
+		1A0000000000000000000250 /* Typography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000240 /* Typography.swift */; };
+		1A0000000000000000000260 /* Typography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000240 /* Typography.swift */; };
+		1A0000000000000000000251 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000241 /* Components.swift */; };
+		1A0000000000000000000261 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000241 /* Components.swift */; };
+		1A0000000000000000000252 /* ChartStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000242 /* ChartStyle.swift */; };
+		1A0000000000000000000262 /* ChartStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000242 /* ChartStyle.swift */; };
+		1A0000000000000000000253 /* Manrope.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000243 /* Manrope.ttf */; };
+		1A0000000000000000000254 /* Manrope-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000244 /* Manrope-OFL.txt */; };
+		1A0000000000000000000263 /* Manrope.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000243 /* Manrope.ttf */; };
+		1A0000000000000000000265 /* ThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000245 /* ThemeTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -139,6 +149,12 @@
 		1A0000000000000000000210 /* LocalBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBackend.swift; sourceTree = "<group>"; };
 		1A0000000000000000000213 /* LocalBackendTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBackendTests.swift; sourceTree = "<group>"; };
 		1A0000000000000000000220 /* BehaviourVectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BehaviourVectorTests.swift; sourceTree = "<group>"; };
+		1A0000000000000000000240 /* Typography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Typography.swift; sourceTree = "<group>"; };
+		1A0000000000000000000241 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		1A0000000000000000000242 /* ChartStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartStyle.swift; sourceTree = "<group>"; };
+		1A0000000000000000000243 /* Manrope.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = Fonts/Manrope.ttf; sourceTree = "<group>"; };
+		1A0000000000000000000244 /* Manrope-OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Fonts/Manrope-OFL.txt"; sourceTree = "<group>"; };
+		1A0000000000000000000245 /* ThemeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -226,6 +242,7 @@
 				1A00000000000000000001B6 /* SessionGateTests.swift */,
 				1A00000000000000000001B7 /* PairingTests.swift */,
 				1A00000000000000000001B9 /* ActivitiesModelTests.swift */,
+				1A0000000000000000000245 /* ThemeTests.swift */,
 				1A00000000000000000001BA /* RideDisplayTests.swift */,
 				1A0000000000000000000203 /* MobileScreenDataTests.swift */,
 				1A0000000000000000000213 /* LocalBackendTests.swift */,
@@ -289,6 +306,11 @@
 			children = (
 				1A0000000000000000000098 /* Palette.swift */,
 				1A0000000000000000000099 /* Panel.swift */,
+				1A0000000000000000000240 /* Typography.swift */,
+				1A0000000000000000000241 /* Components.swift */,
+				1A0000000000000000000242 /* ChartStyle.swift */,
+				1A0000000000000000000243 /* Manrope.ttf */,
+				1A0000000000000000000244 /* Manrope-OFL.txt */,
 			);
 			path = Theme;
 			sourceTree = "<group>";
@@ -373,6 +395,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				1A00000000000000000000B0 /* Assets.xcassets in Resources */,
+				1A0000000000000000000253 /* Manrope.ttf in Resources */,
+				1A0000000000000000000254 /* Manrope-OFL.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -385,6 +409,7 @@
 				1A0000000000000000000223 /* calendar_grid_v1.json in Resources */,
 				1A0000000000000000000225 /* pairing_code_v1.json in Resources */,
 				1A0000000000000000000227 /* removal_decision_v1.json in Resources */,
+				1A0000000000000000000263 /* Manrope.ttf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -420,6 +445,9 @@
 				1A0000000000000000000197 /* SettingsScreen.swift in Sources */,
 				1A0000000000000000000198 /* Palette.swift in Sources */,
 				1A0000000000000000000199 /* Panel.swift in Sources */,
+				1A0000000000000000000250 /* Typography.swift in Sources */,
+				1A0000000000000000000251 /* Components.swift in Sources */,
+				1A0000000000000000000252 /* ChartStyle.swift in Sources */,
 				1A00000000000000000001C0 /* SessionGate.swift in Sources */,
 				1A00000000000000000001C1 /* AppGate.swift in Sources */,
 				1A00000000000000000001C2 /* PairingScreen.swift in Sources */,
@@ -460,12 +488,16 @@
 				1A00000000000000000001CD /* QRCodeScanner.swift in Sources */,
 				1A00000000000000000001CE /* Palette.swift in Sources */,
 				1A00000000000000000001CF /* Panel.swift in Sources */,
+				1A0000000000000000000260 /* Typography.swift in Sources */,
+				1A0000000000000000000261 /* Components.swift in Sources */,
+				1A0000000000000000000262 /* ChartStyle.swift in Sources */,
 				1A00000000000000000001D1 /* ActivitiesModel.swift in Sources */,
 				1A0000000000000000000230 /* DashboardScreen.swift in Sources */,
 				1A0000000000000000000233 /* ActivitiesScreen.swift in Sources */,
 				1A0000000000000000000231 /* CalendarScreen.swift in Sources */,
 				1A0000000000000000000232 /* VolumeScreen.swift in Sources */,
 				1A00000000000000000001D2 /* ActivitiesModelTests.swift in Sources */,
+				1A0000000000000000000265 /* ThemeTests.swift in Sources */,
 				1A00000000000000000001D3 /* RideDisplayTests.swift in Sources */,
 				1A0000000000000000000212 /* LocalBackendTests.swift in Sources */,
 				1A0000000000000000000221 /* BehaviourVectorTests.swift in Sources */,

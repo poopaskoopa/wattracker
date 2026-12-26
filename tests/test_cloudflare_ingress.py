@@ -380,7 +380,7 @@ def test_repairing_removes_the_old_pairing_with_labels_the_apps_really_use():
     strings = (ROOT / "android/app/src/main/res/values/strings.xml").read_text()
     for labels, text, source, quote in (
         (("Remove this device", "Remove", "Pair"), iphone, ios, 'Button("{}"'),
-        (("Read data from", "Data source"), iphone, ios, 'Picker("{}"'),
+        (("Read data from", "Data source"), iphone, ios, 'label: "{}"'),
         (("Cloud", "This desktop"), iphone, ios, 'return "{}"'),
         (("Cloud", "Backend Source", "Remove this device", "Pair Cloud Device", "Pair Device"),
          android, strings, ">{}</string>"),

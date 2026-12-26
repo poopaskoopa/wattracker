@@ -37,40 +37,36 @@ struct CalendarScreen: View {
         switch model.state {
         case .starting:
             if !model.wake.isShowing {
-                CalendarStatusPanel(
+                StatusPanel(
                     symbol: "calendar",
                     title: "Syncing calendar…",
-                    message: nil,
-                    progress: true
+                    showsProgress: true
                 )
             }
         case .unpaired:
-            CalendarStatusPanel(
+            StatusPanel(
                 symbol: "link.badge.plus",
                 title: "Pair your desktop",
-                message: "Pair this device to see your training calendar.",
-                progress: false
+                message: "Pair this device to see your training calendar."
             )
         case .removed:
-            CalendarStatusPanel(
+            StatusPanel(
                 symbol: "lock.slash",
                 title: "Device removed",
-                message: "Pair this device again from the desktop to continue.",
-                progress: false
+                message: "Pair this device again from the desktop to continue."
             )
         case .noData:
-            CalendarStatusPanel(
+            StatusPanel(
                 symbol: "calendar.badge.exclamationmark",
                 title: "No calendar data yet",
-                message: "Your paired desktop has not published calendar data yet.",
-                progress: false
+                message: "Your paired desktop has not published calendar data yet."
             )
         case let .error(message):
-            CalendarStatusPanel(
+            StatusPanel(
                 symbol: "exclamationmark.triangle",
                 title: "Calendar unavailable",
                 message: message,
-                progress: false
+                level: .alert
             )
         case let .ready(calendar):
             CalendarContent(
@@ -292,87 +288,90 @@ private struct CalendarContent: View {
     private let weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.sp4) {
             if calendar.source == .cache {
-                CalendarCacheBanner(asOf: calendar.asOf)
+                CacheBanner(asOf: calendar.asOf, subject: "calendar")
             }
 
-            Panel {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await model.moveMonth(by: -1, session: gate.activeSession) }
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .frame(width: 34, height: 30)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Palette.accent)
-                        .accessibilityLabel("Previous month")
+            HStack(spacing: Spacing.sp2) {
+                Button {
+                    Task { await model.moveMonth(by: -1, session: gate.activeSession) }
+                } label: {
+                    Image(systemName: "arrow.left")
+                }
+                .buttonStyle(.pill)
+                .accessibilityLabel("Previous month")
 
-                        Text(model.month.title)
-                            .font(.headline)
-                            .foregroundStyle(Palette.textBright)
-                            .frame(maxWidth: .infinity)
+                Text(model.month.title)
+                    .heading(.lg)
+                    .frame(maxWidth: .infinity)
 
-                        Button {
-                            Task { await model.moveMonth(by: 1, session: gate.activeSession) }
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .frame(width: 34, height: 30)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Palette.accent)
-                        .accessibilityLabel("Next month")
-                    }
+                Button {
+                    Task { await model.moveMonth(by: 1, session: gate.activeSession) }
+                } label: {
+                    Image(systemName: "arrow.right")
+                }
+                .buttonStyle(.pill)
+                .accessibilityLabel("Next month")
+            }
 
-                    LazyVGrid(
-                        columns: Array(
-                            repeating: GridItem(.flexible(minimum: 24), spacing: 4),
-                            count: 7
-                        ),
-                        spacing: 6
-                    ) {
-                        ForEach(weekdays, id: \.self) { weekday in
-                            Text(weekday)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Palette.muted)
-                                .frame(maxWidth: .infinity)
-                                .accessibilityHidden(true)
-                        }
+            monthGrid
 
-                        // One ForEach keyed by ISO date: every cell's identity
-                        // is unique. Separate blank and day ForEaches keyed by
-                        // Int collided (blank 1 vs day 1) and SwiftUI reused
-                        // or dropped cells, shifting the month's weekdays.
-                        ForEach(model.month.gridDates(), id: \.isoDate) { gridDay in
-                            let entry = calendar.entry(for: gridDay.isoDate)
-                                ?? CalendarDayEntry(
-                                    dateISO: gridDay.isoDate,
-                                    ooto: false,
-                                    phase: nil,
-                                    race: nil,
-                                    workouts: [],
-                                    activities: [],
-                                    currentFTP: calendar.currentFTP
-                                )
-                            CalendarDayCell(
-                                day: gridDay.day,
-                                isInMonth: gridDay.isInMonth,
-                                entry: entry
-                            ) {
-                                selectDay(entry)
-                            }
+            Text("Tap a day for planned workouts and completed rides.")
+                .font(.manrope(.sm))
+                .foregroundStyle(Palette.muted)
+        }
+    }
+
+    /// A table, like the desktop's: a `Grid` rather than a `LazyVGrid`, so
+    /// every cell of a week is as tall as the week's fullest day.
+    private var monthGrid: some View {
+        let days = model.month.gridDates()
+        let weekStarts = Array(stride(from: 0, to: days.count, by: 7))
+        return Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(weekdays, id: \.self) { weekday in
+                    Text(weekday)
+                        .fieldLabel()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, Spacing.sp2)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            // Every cell is keyed by its ISO date, so its identity is unique.
+            // Separate blank and day ForEaches keyed by Int collided (blank 1
+            // vs day 1) and SwiftUI reused or dropped cells, shifting the
+            // month's weekdays.
+            ForEach(weekStarts, id: \.self) { start in
+                GridRow {
+                    ForEach(days[start..<min(start + 7, days.count)], id: \.isoDate) { gridDay in
+                        let entry = calendar.entry(for: gridDay.isoDate)
+                            ?? CalendarDayEntry(
+                                dateISO: gridDay.isoDate,
+                                ooto: false,
+                                phase: nil,
+                                race: nil,
+                                workouts: [],
+                                activities: [],
+                                currentFTP: calendar.currentFTP
+                            )
+                        CalendarDayCell(
+                            day: gridDay.day,
+                            isInMonth: gridDay.isInMonth,
+                            entry: entry
+                        ) {
+                            selectDay(entry)
                         }
                     }
                 }
             }
-
-            Text("Tap a day for planned workouts and completed rides.")
-                .font(.caption)
-                .foregroundStyle(Palette.muted)
-                .padding(.horizontal, 4)
         }
+        // Seven columns cannot grow with the text, so past this size a workout's
+        // name would be cut to a syllable. The day itself opens at full size.
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
     }
 }
 
@@ -382,107 +381,118 @@ private struct CalendarDayCell: View {
     let entry: CalendarDayEntry
     let select: () -> Void
 
+    /// More than this and the cell says how many it left out.
+    private static let maxWorkouts = 2
+
     var body: some View {
         Button(action: select) {
             ViewThatFits(in: .horizontal) {
-                detailedContent
+                // The chips wrap, so what has to fit is a useful width and not
+                // the length of a workout's name on one line.
+                detailedContent.frame(minWidth: 68, idealWidth: 68, maxWidth: .infinity)
                 compactContent
             }
-            .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
-            .padding(7)
-            .background(background, in: .rect(cornerRadius: 8))
+            .padding(Spacing.sp1)
+            .frame(maxWidth: .infinity, minHeight: 76, maxHeight: .infinity, alignment: .topLeading)
+            .background { DayTint(tint: tint, isHatched: entry.ooto) }
             .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(
-                        entry.hasContent
-                            ? Palette.accent.opacity(isInMonth ? 0.55 : 0.3)
-                            : Palette.surfaceBorder,
-                        lineWidth: 1
-                    )
+                // Neighbours share one hairline instead of drawing two.
+                Rectangle()
+                    .stroke(Palette.surfaceBorder, lineWidth: 1)
             }
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private var race: JSONValue? {
+        CalendarJSON.isPresent(entry.race) ? entry.race : nil
+    }
+
+    private var tint: Color? {
+        if entry.ooto { return Palette.alert }
+        return race == nil ? nil : Palette.ok
+    }
+
+    private var dayNumber: some View {
+        Text(String(day))
+            .font(.manrope(.sm, isInMonth ? .bold : .medium))
+            .foregroundStyle(isInMonth ? Palette.text : Palette.muted)
+    }
+
     private var detailedContent: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(String(day))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(isInMonth ? Palette.textBright : Palette.muted)
-                Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 3) {
+                dayNumber
                 if entry.ooto {
-                    Image(systemName: "airplane")
-                        .font(.caption2)
-                        .foregroundStyle(Palette.accent)
-                        .accessibilityLabel("Out of office")
+                    Badge(text: "OOTO", isCompact: true, fill: Palette.alert)
                 }
-                if CalendarJSON.isPresent(entry.race) {
-                    Image(systemName: "flag.checkered")
-                        .font(.caption2)
-                        .foregroundStyle(Palette.alert)
-                        .accessibilityLabel("Race")
+                if let race {
+                    let priority = CalendarJSON.racePriority(race)
+                    Badge(
+                        text: priority ?? "Race",
+                        isCompact: true,
+                        fill: priority == "A" ? Palette.accent : Palette.ok
+                    )
                 }
+                Spacer(minLength: 0)
             }
 
             if let phase = entry.phase, !phase.isEmpty {
                 Text(phase)
-                    .font(.caption2)
-                    .foregroundStyle(Palette.accent)
+                    .font(.manrope(.tick, .semibold))
+                    .foregroundStyle(Palette.muted)
                     .lineLimit(1)
+                    .padding(.horizontal, Spacing.sp1)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Radius.sm)
+                            .strokeBorder(Palette.surfaceBorder, lineWidth: 1)
+                    }
             }
 
-            HStack(spacing: 6) {
-                if entry.workoutCount > 0 {
-                    Label(
-                        String(entry.workoutCount),
-                        systemImage: "figure.indoor.cycle"
-                    )
-                    .accessibilityLabel("\(entry.workoutCount) planned workouts")
-                }
-                if entry.activityCount > 0 {
-                    Label(
-                        String(entry.activityCount),
-                        systemImage: "checkmark.circle"
-                    )
-                    .accessibilityLabel("\(entry.activityCount) completed rides")
-                }
-                if CalendarJSON.missedCount(entry.workouts) > 0 {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(Palette.alert)
-                        .accessibilityLabel(
-                            "\(CalendarJSON.missedCount(entry.workouts)) missed workouts"
-                        )
-                }
+            ForEach(Array(entry.workouts.prefix(Self.maxWorkouts).enumerated()), id: \.offset) {
+                WorkoutChip(workout: $0.element, isDimmed: !isInMonth)
             }
-            .font(.caption2)
-            .foregroundStyle(Palette.muted)
-            .lineLimit(1)
+            if entry.workoutCount > Self.maxWorkouts {
+                overflow
+            }
+            if entry.activityCount > 0 {
+                DayChip(style: .ride, text: ridesText, isDimmed: !isInMonth)
+            }
         }
     }
 
+    /// The workouts left out. A missed one among them must not go unseen, so
+    /// the line then carries the missed chip's mark and colour.
+    private var overflow: some View {
+        let hidden = entry.workouts.dropFirst(Self.maxWorkouts)
+        let isAlert = CalendarJSON.missedCount(Array(hidden)) > 0
+        let more = Text("+\(hidden.count) more")
+        return (isAlert ? Text(Image(systemName: "xmark")).fontWeight(.bold) + Text(" ") + more : more)
+            .font(.manrope(.tick, .semibold))
+            .foregroundStyle(isAlert ? Palette.alert : Palette.muted)
+    }
+
+    private var ridesText: String {
+        guard entry.activityCount == 1, let ride = entry.activities.first else {
+            return "\(entry.activityCount) rides"
+        }
+        return CalendarJSON.duration(ride).map { "Ride · \($0)" } ?? "Ride"
+    }
+
     private var compactContent: some View {
-        VStack(spacing: 4) {
-            Text(String(day))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isInMonth ? Palette.textBright : Palette.muted)
+        VStack(spacing: Spacing.sp1) {
+            dayNumber
             if entry.hasContent {
                 Circle()
-                    .fill(entry.ooto ? Palette.accent : Palette.ok)
-                    .frame(width: 5, height: 5)
+                    .fill(tint ?? (entry.activityCount > 0 ? Palette.ok : Palette.accent))
+                    .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
             }
         }
         .frame(maxWidth: .infinity)
-    }
-
-    /// Adjacent-month cells recede to the inset surface so the month's own
-    /// days lead; an out-of-office day keeps its tint, only dimmer.
-    private var background: Color {
-        if entry.ooto { return Palette.surface2.opacity(isInMonth ? 1 : 0.5) }
-        return isInMonth ? Palette.panel : Palette.surfaceInset
     }
 
     private var accessibilityLabel: String {
@@ -493,10 +503,144 @@ private struct CalendarDayCell: View {
         if entry.workoutCount > 0 {
             parts.append("\(entry.workoutCount) planned workouts")
         }
+        let missed = CalendarJSON.missedCount(entry.workouts)
+        if missed > 0 { parts.append("\(missed) missed") }
         if entry.activityCount > 0 {
             parts.append("\(entry.activityCount) completed rides")
         }
         return parts.joined(separator: ", ")
+    }
+}
+
+/// The wash and top bar of a race or out-of-office day. An out-of-office day
+/// is hatched as well, so the two are not told apart by hue alone.
+private struct DayTint: View {
+    let tint: Color?
+    let isHatched: Bool
+
+    var body: some View {
+        if let tint {
+            tint.opacity(0.14)
+                .overlay {
+                    if isHatched {
+                        Canvas { context, size in
+                            var stripes = Path()
+                            for x in stride(from: -size.height, to: size.width, by: 12) {
+                                stripes.move(to: CGPoint(x: x, y: size.height))
+                                stripes.addLine(to: CGPoint(x: x + size.height, y: 0))
+                            }
+                            context.stroke(stripes, with: .color(tint.opacity(0.14)), lineWidth: 4)
+                        }
+                    }
+                }
+                .overlay(alignment: .top) { tint.frame(height: 3) }
+                .clipped()
+        }
+    }
+}
+
+/// How a calendar chip looks: its colour, how strong the wash is, the mark
+/// before its name, and whether its bar is dashed or its text struck through.
+private struct DayChipStyle {
+    let color: Color
+    let wash: Double
+    var mark: String?
+    var markColor: Color?
+    var isDashed = false
+    var isStruck = false
+
+    static let ride = DayChipStyle(color: Palette.ok, wash: 0.12)
+
+    /// Status first, then the workout's type, in the desktop's order.
+    static func workout(_ workout: JSONValue) -> DayChipStyle {
+        switch CalendarJSON.workoutStatus(workout) {
+        case "Completed":
+            return DayChipStyle(color: Palette.ok, wash: 0.28, mark: "checkmark")
+        case "Missed":
+            return DayChipStyle(color: Palette.alert, wash: 0.10, mark: "xmark", isDashed: true)
+        case "Skipped":
+            return DayChipStyle(color: Palette.alert, wash: 0.10, mark: "nosign", isStruck: true)
+        case "Adapted":
+            let base = typed(workout)
+            return DayChipStyle(
+                color: base.color, wash: base.wash,
+                mark: "arrow.clockwise", markColor: Palette.accent, isDashed: true
+            )
+        default:
+            return typed(workout)
+        }
+    }
+
+    private static func typed(_ workout: JSONValue) -> DayChipStyle {
+        switch CalendarJSON.string(workout, keys: ["type"]) {
+        case "vo2max", "threshold": DayChipStyle(color: Palette.alert, wash: 0.18)
+        case "endurance", "recovery": DayChipStyle(color: Palette.ok, wash: 0.15)
+        default: DayChipStyle(color: Palette.accent, wash: 0.15)
+        }
+    }
+}
+
+private struct WorkoutChip: View {
+    let workout: JSONValue
+    let isDimmed: Bool
+
+    var body: some View {
+        DayChip(
+            style: .workout(workout),
+            text: CalendarJSON.title(workout, fallback: "Workout"),
+            maxLines: 3,
+            isDimmed: isDimmed
+        )
+    }
+}
+
+private struct DayChip: View {
+    let style: DayChipStyle
+    let text: String
+    var maxLines = 1
+    let isDimmed: Bool
+
+    var body: some View {
+        label
+            .font(.manrope(.tick, .medium))
+            .foregroundStyle(Palette.text)
+            // A mark can take a line of its own in a narrow cell.
+            .lineLimit(maxLines)
+            .minimumScaleFactor(0.85)
+            .multilineTextAlignment(.leading)
+            .padding(.leading, 7)
+            .padding(.trailing, 3)
+            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(style.color.opacity(style.wash))
+            .overlay(alignment: .leading) {
+                LeadingBar()
+                    .stroke(style.color, style: StrokeStyle(
+                        lineWidth: 3, dash: style.isDashed ? [4, 2] : []
+                    ))
+                    .frame(width: 3)
+            }
+            .clipShape(.rect(cornerRadius: Radius.sm))
+            // Adjacent months recede, but stay readable: they can be tapped.
+            .opacity(isDimmed ? 0.65 : 1)
+    }
+
+    private var label: Text {
+        let name = Text(text).strikethrough(style.isStruck, color: Palette.alert)
+        guard let mark = style.mark else { return name }
+        return Text(Image(systemName: mark))
+            .foregroundStyle(style.markColor ?? style.color)
+            .fontWeight(.bold)
+            + Text(" ") + name
+    }
+}
+
+private struct LeadingBar: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        }
     }
 }
 
@@ -507,21 +651,28 @@ private struct CalendarDayDetail: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Panel {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(CalendarJSON.displayDate(day.dateISO))
-                                .font(.headline)
-                                .foregroundStyle(Palette.textBright)
+                VStack(alignment: .leading, spacing: Spacing.sp4) {
+                    VStack(alignment: .leading, spacing: Spacing.sp2) {
+                        Text(CalendarJSON.displayDate(day.dateISO))
+                            .heading(.xl, .extrabold)
+                        WrappingRow {
                             if day.ooto {
-                                Label("Out of office", systemImage: "airplane")
-                                    .foregroundStyle(Palette.accent)
-                            }
-                            if let phase = day.phase, !phase.isEmpty {
-                                detailRow("Training phase", phase)
+                                Badge(text: "Out of office", wraps: true, fill: Palette.alert)
                             }
                             if let race = day.race, CalendarJSON.isPresent(race) {
-                                detailRow("Race", CalendarJSON.raceTitle(race))
+                                Badge(
+                                    text: "Race: " + CalendarJSON.raceTitle(race),
+                                    wraps: true,
+                                    fill: CalendarJSON.racePriority(race) == "A"
+                                        ? Palette.accent : Palette.ok
+                                )
+                            }
+                            if let phase = day.phase, !phase.isEmpty {
+                                Badge(
+                                    text: "Training phase: " + phase,
+                                    wraps: true,
+                                    fill: Palette.surface2, ink: Palette.text
+                                )
                             }
                         }
                     }
@@ -535,10 +686,8 @@ private struct CalendarDayDetail: View {
 
                     if !day.activities.isEmpty {
                         Panel {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Completed rides")
-                                    .font(.headline)
-                                    .foregroundStyle(Palette.textBright)
+                            VStack(alignment: .leading, spacing: Spacing.sp2) {
+                                Text("Completed rides").heading(.lg)
                                 ForEach(
                                     Array(day.activities.enumerated()),
                                     id: \.offset
@@ -555,14 +704,13 @@ private struct CalendarDayDetail: View {
                     }
 
                     if day.workouts.isEmpty && day.activities.isEmpty {
-                        Panel {
-                            Text("Nothing planned or recorded on this day.")
-                                .font(.callout)
-                                .foregroundStyle(Palette.muted)
-                        }
+                        StatusPanel(
+                            symbol: "calendar",
+                            title: "Nothing planned or recorded on this day."
+                        )
                     }
                 }
-                .padding(16)
+                .padding(Spacing.sp4)
             }
             .background(Palette.bg)
             .navigationTitle("Calendar day")
@@ -580,18 +728,6 @@ private struct CalendarDayDetail: View {
         }
         .preferredColorScheme(.dark)
     }
-
-    private func detailRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .foregroundStyle(Palette.muted)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(Palette.text)
-                .multilineTextAlignment(.trailing)
-        }
-        .font(.callout)
-    }
 }
 
 private struct CalendarWorkoutPanel: View {
@@ -600,22 +736,20 @@ private struct CalendarWorkoutPanel: View {
 
     var body: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Planned workouts")
-                    .font(.headline)
-                    .foregroundStyle(Palette.textBright)
+            VStack(alignment: .leading, spacing: Spacing.sp3) {
                 ForEach(Array(workouts.enumerated()), id: \.offset) { index, workout in
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: Spacing.sp2) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(CalendarJSON.title(workout, fallback: "Workout"))
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(Palette.text)
-                            Spacer(minLength: 6)
-                            Text(CalendarJSON.workoutStatus(workout))
-                                .font(.caption)
-                                .foregroundStyle(CalendarJSON.statusColor(workout))
+                                .heading(.lg)
+                            Spacer(minLength: Spacing.sp2)
+                            let status = CalendarJSON.statusColor(workout)
+                            Badge(
+                                text: CalendarJSON.workoutStatus(workout),
+                                fill: status.opacity(0.14), ink: status
+                            )
                         }
-                        HStack(spacing: 10) {
+                        HStack(spacing: Spacing.sp3) {
                             if let type = CalendarJSON.string(workout, keys: ["type"]), !type.isEmpty {
                                 Text(type)
                             }
@@ -626,7 +760,7 @@ private struct CalendarWorkoutPanel: View {
                                 Text("TSS \(CalendarJSON.numberString(tss))")
                             }
                         }
-                        .font(.caption)
+                        .font(.manrope(.sm, .medium))
                         .foregroundStyle(Palette.muted)
                         let profile = CalendarJSON.profile(workout)
                         if !profile.isEmpty {
@@ -634,13 +768,16 @@ private struct CalendarWorkoutPanel: View {
                                 Text(
                                     "at FTP \(Int(ftp.rounded(.toNearestOrEven))) W"
                                 )
-                                .font(.caption.weight(.semibold))
+                                .font(.manrope(.sm, .semibold))
                                 .foregroundStyle(Palette.accent)
                                 .accessibilityIdentifier("calendar-workout-ftp")
                             }
                             CalendarWorkoutProfileChart(profile: profile, ftp: ftp)
-                                .frame(minHeight: 190)
-                            VStack(alignment: .leading, spacing: 5) {
+                                .padding(Spacing.sp3)
+                                .background(
+                                    Palette.surfaceInset, in: .rect(cornerRadius: Radius.lg)
+                                )
+                            VStack(alignment: .leading, spacing: 6) {
                                 ForEach(
                                     Array(
                                         CalendarWorkoutFormatting.stepDescriptions(
@@ -650,7 +787,7 @@ private struct CalendarWorkoutPanel: View {
                                     id: \.offset
                                 ) { _, description in
                                     Text(description)
-                                        .font(.callout.monospacedDigit())
+                                        .font(.manrope(.base, .medium))
                                         .foregroundStyle(Palette.text)
                                 }
                                 ForEach(
@@ -661,7 +798,7 @@ private struct CalendarWorkoutPanel: View {
                                     id: \.offset
                                 ) { _, text in
                                     Text(text)
-                                        .font(.caption)
+                                        .font(.manrope(.sm))
                                         .foregroundStyle(Palette.muted)
                                 }
                             }
@@ -684,8 +821,18 @@ private struct CalendarWorkoutProfileChart: View {
     var body: some View {
         let hasFTP = ftp?.isFinite == true && (ftp ?? 0) > 0
         let timeMax = profile.map(\.end).max() ?? 0
+        let timeEnd = max(timeMax, 1)
+        let lines = CalendarWorkoutFormatting.outlineNumbers(profile)
         Chart {
             ForEach(profile) { step in
+                if step.free {
+                    // No target to ride to, so a band and no line.
+                    RectangleMark(
+                        xStart: .value("Time", step.start),
+                        xEnd: .value("Time", step.end)
+                    )
+                    .foregroundStyle(Palette.accent.opacity(0.30))
+                }
                 if !step.free,
                    let start = CalendarWorkoutFormatting.chartTarget(
                        step.targetStart, ftp: ftp
@@ -713,41 +860,37 @@ private struct CalendarWorkoutProfileChart: View {
                     LineMark(
                         x: .value("Time", step.start),
                         y: .value("Power", start),
-                        series: .value("Step", step.id)
+                        series: .value("Line", lines[step.id] ?? 0)
                     )
                     .foregroundStyle(Palette.accent)
+                    .lineStyle(ChartLine.secondary)
                     LineMark(
                         x: .value("Time", step.end),
                         y: .value("Power", end),
-                        series: .value("Step", step.id)
+                        series: .value("Line", lines[step.id] ?? 0)
                     )
                     .foregroundStyle(Palette.accent)
+                    .lineStyle(ChartLine.secondary)
                 }
             }
             if hasFTP, let ftp {
                 RuleMark(y: .value("FTP", ftp))
                     .foregroundStyle(Palette.muted)
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    .lineStyle(ChartLine.reference)
                     .annotation(position: .top, alignment: .trailing) {
-                        Text("FTP")
-                            .font(.caption2)
-                            .foregroundStyle(Palette.muted)
+                        AxisTitle("FTP")
                     }
             }
         }
-        .chartXAxis {
-            AxisMarks(values: CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax)) { value in
-                AxisGridLine()
-                AxisTick()
-                AxisValueLabel {
-                    if let seconds = value.as(Double.self) {
-                        Text(CalendarWorkoutFormatting.chartTime(seconds))
-                    }
-                }
-            }
-        }
-        .chartXAxisLabel("Time (mm:ss)")
-        .chartYAxisLabel(hasFTP ? "Power (W)" : "Target (% FTP)")
+        .chartXScale(domain: 0...timeEnd)
+        .fittedXAxis(
+            CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax),
+            upTo: timeEnd,
+            text: CalendarWorkoutFormatting.chartTime
+        )
+        .chartXAxisLabel(alignment: .center) { AxisTitle("Time (mm:ss)") }
+        .chartYAxis { gridYAxis() }
+        .chartYAxisLabel { AxisTitle(hasFTP ? "Power (W)" : "Target (% FTP)") }
         .frame(minHeight: 190)
         .accessibilityIdentifier("calendar-workout-profile-chart")
     }
@@ -757,14 +900,15 @@ private struct CalendarActivityRow: View {
     let activity: JSONValue
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Spacing.sp3) {
             Image(systemName: "figure.outdoor.cycle")
+                .font(.manrope(.md, .semibold))
                 .foregroundStyle(Palette.ok)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(CalendarJSON.title(activity, fallback: "Recorded ride"))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.text)
+                    .font(.manrope(.base, .semibold))
+                    .foregroundStyle(Palette.textBright)
                 HStack(spacing: 8) {
                     if let start = CalendarJSON.string(activity, keys: ["start_time"]) {
                         Text(CalendarJSON.displayDateTime(start))
@@ -776,16 +920,18 @@ private struct CalendarActivityRow: View {
                         Text(CalendarJSON.distanceString(distance))
                     }
                 }
-                .font(.caption)
+                .font(.manrope(.sm))
                 .foregroundStyle(Palette.muted)
             }
             Spacer(minLength: 4)
             Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
+                .font(.manrope(.sm, .bold))
                 .foregroundStyle(Palette.muted)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, 5)
+        .padding(Spacing.sp3)
+        .frame(minHeight: Spacing.touchTarget)
+        .background(Palette.surfaceInset, in: .rect(cornerRadius: Radius.md))
         .contentShape(Rectangle())
     }
 }
@@ -842,41 +988,21 @@ private struct CalendarActivityDetail: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Panel {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(CalendarJSON.title(activity, fallback: "Recorded ride"))
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Palette.textBright)
-                        if let start = CalendarJSON.string(activity, keys: ["start_time"]) {
-                            Text(CalendarJSON.displayDateTime(start))
-                                .font(.callout)
-                                .foregroundStyle(Palette.muted)
-                        }
+            VStack(alignment: .leading, spacing: Spacing.sp4) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(CalendarJSON.title(activity, fallback: "Recorded ride"))
+                        .heading(.xl, .extrabold)
+                    if let start = CalendarJSON.string(activity, keys: ["start_time"]) {
+                        Text(CalendarJSON.displayDateTime(start))
+                            .font(.manrope(.base))
+                            .foregroundStyle(Palette.muted)
                     }
                 }
-                if wake.isShowing {
-                    Label("Waking up the cloud…", systemImage: "cloud")
-                        .font(.caption).foregroundStyle(Palette.muted)
-                }
+                if wake.isShowing { WakingLabel() }
                 if !metrics.isEmpty {
-                    Panel {
-                        VStack(spacing: 0) {
-                            ForEach(metrics) { metric in
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(metric.label)
-                                        .foregroundStyle(Palette.muted)
-                                    Spacer(minLength: 12)
-                                    Text(metric.value)
-                                        .foregroundStyle(Palette.textBright)
-                                        .monospacedDigit()
-                                }
-                                .font(.callout)
-                                .padding(.vertical, 7)
-                                if metric.id != metrics.last?.id {
-                                    Divider().overlay(Palette.surfaceBorder)
-                                }
-                            }
+                    TileGrid(minimum: 150) {
+                        ForEach(metrics) { metric in
+                            StatTile(title: metric.label, value: metric.value)
                         }
                     }
                 }
@@ -885,35 +1011,15 @@ private struct CalendarActivityDetail: View {
                         StreamCharts(streams: streams,
                                      durationSeconds: CalendarJSON.number(activity, keys: ["duration_s"]))
                     } else if isLoading {
-                        Panel {
-                            HStack(spacing: 10) {
-                                ProgressView().tint(Palette.accent)
-                                Text("Loading recorded streams…")
-                                    .foregroundStyle(Palette.muted)
-                            }
-                        }
+                        StreamStatusPanel(message: "Loading recorded streams…", showsProgress: true)
                     } else if let streamsError {
-                        Panel {
-                            Label(
-                                streamsError,
-                                systemImage: "waveform.path.ecg.rectangle"
-                            )
-                            .font(.callout)
-                            .foregroundStyle(Palette.muted)
-                        }
+                        StreamStatusPanel(message: streamsError)
                     } else if streams != nil {
-                        Panel {
-                            Label(
-                                "No recorded streams for this activity.",
-                                systemImage: "waveform.path.ecg.rectangle"
-                            )
-                            .font(.callout)
-                            .foregroundStyle(Palette.muted)
-                        }
+                        StreamStatusPanel(message: "No recorded streams for this activity.")
                     }
                 }
             }
-            .padding(16)
+            .padding(Spacing.sp4)
         }
         .background(Palette.bg)
         .navigationTitle("Ride detail")
@@ -954,62 +1060,6 @@ private struct CalendarMetric: Identifiable {
     let id = UUID()
     let label: String
     let value: String
-}
-
-private struct CalendarStatusPanel: View {
-    let symbol: String
-    let title: String
-    let message: String?
-    let progress: Bool
-
-    var body: some View {
-        Panel {
-            HStack(alignment: .top, spacing: 12) {
-                if progress {
-                    ProgressView()
-                        .tint(Palette.accent)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.title2)
-                        .foregroundStyle(Palette.accent)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(Palette.textBright)
-                    if let message {
-                        Text(message)
-                            .font(.callout)
-                            .foregroundStyle(Palette.muted)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct CalendarCacheBanner: View {
-    let asOf: Date
-
-    var body: some View {
-        Label {
-            Text(
-                "Cached data · last synced "
-                    + asOf.formatted(date: .abbreviated, time: .shortened)
-            )
-        } icon: {
-            Image(systemName: "arrow.clockwise.circle")
-        }
-        .font(.caption)
-        .foregroundStyle(Palette.accent)
-        .padding(.horizontal, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "Showing cached calendar data. Last synced "
-                + asOf.formatted(date: .abbreviated, time: .shortened)
-        )
-    }
 }
 
 private enum CalendarJSON {
@@ -1107,6 +1157,10 @@ private enum CalendarJSON {
 
     static func raceTitle(_ race: JSONValue) -> String {
         title(race, fallback: "Race")
+    }
+
+    static func racePriority(_ race: JSONValue) -> String? {
+        string(race, keys: ["priority"])?.uppercased()
     }
 
     static func displayDate(_ value: String) -> String {

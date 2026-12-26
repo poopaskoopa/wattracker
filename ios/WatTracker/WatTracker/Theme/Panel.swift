@@ -1,29 +1,63 @@
 import Observation
 import SwiftUI
 
-/// The panel: a bordered container on the app background.
+/// The panel: a borderless raised container on the app background.
 ///
-/// This exists so the five screen stubs cannot drift into five slightly
-/// different ideas of what a container looks like before the real screens
-/// (#161 onward) are written. It is the SwiftUI equivalent of the web app's
-/// `.panel` rule, and it is the only place the corner radius and hairline are
-/// specified.
+/// The SwiftUI equivalent of the web app's `.card` rule, and the only place
+/// its radius, padding and shadow are specified. The edge comes from the fill,
+/// a soft shadow and a one-point highlight along the top, not from a border.
 struct Panel<Content: View>: View {
+    private let tint: Color?
     private let content: Content
 
-    init(@ViewBuilder content: () -> Content) {
+    /// `tint` turns the panel into a status banner: a wash of the colour and a
+    /// bar down the leading edge.
+    init(tint: Color? = nil, @ViewBuilder content: () -> Content) {
+        self.tint = tint
         self.content = content()
     }
 
     var body: some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .background(Palette.panel, in: .rect(cornerRadius: 12))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Palette.surfaceBorder, lineWidth: 1)
+            .padding(Spacing.sp4)
+            .background {
+                PanelSurface(tint: tint)
             }
+    }
+}
+
+/// The fill, highlight and shadow behind a `Panel`.
+struct PanelSurface: View {
+    var tint: Color?
+    var fill: Color = Palette.panel
+
+    private let shape = RoundedRectangle(cornerRadius: Radius.xl)
+
+    var body: some View {
+        shape
+            .fill(fill)
+            .overlay {
+                if let tint {
+                    shape
+                        .fill(tint.opacity(0.12))
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(tint).frame(width: 4)
+                        }
+                        .clipShape(shape)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Palette.topHighlight, .clear],
+                        startPoint: .top, endPoint: .center
+                    ),
+                    lineWidth: 1
+                )
+            }
+            // CSS gives the blur's full width, SwiftUI its radius.
+            .shadow(color: Palette.shadow, radius: 12, y: 8)
     }
 }
 
@@ -49,53 +83,28 @@ struct ScreenScaffold<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Spacing.sp4) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Palette.textBright)
+                        .heading(.xl, .extrabold)
                     HStack(alignment: .firstTextBaseline) {
                         Text(subtitle)
-                            .font(.subheadline)
+                            .font(.manrope(.base))
                             .foregroundStyle(Palette.muted)
                         Spacer(minLength: 8)
                         if gate.phase == .paired {
                             Label(gate.backend.title, systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption.weight(.medium))
+                                .font(.manrope(.xs, .semibold))
                                 .foregroundStyle(Palette.muted)
                         }
                     }
                 }
                 content
             }
-            .padding(16)
+            .padding(Spacing.sp4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Palette.bg)
-    }
-}
-
-/// A short line of placeholder text inside a panel.
-///
-/// Every screen in this shell is a stub. They say what they will hold and
-/// which issue fills them in, and they show no fake numbers and no fake
-/// charts: a placeholder that looks like data is a screenshot waiting to be
-/// mistaken for a working feature.
-struct StubPanel: View {
-    let note: String
-    let issue: String
-
-    var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(note)
-                    .font(.callout)
-                    .foregroundStyle(Palette.text)
-                Text(issue)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(Palette.muted)
-            }
-        }
     }
 }
 
@@ -147,25 +156,15 @@ struct CloudWakingPanel: View {
     let showingCache: Bool
 
     var body: some View {
-        Panel {
-            HStack(alignment: .top, spacing: 12) {
-                ProgressView()
-                    .tint(Palette.accent)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Waking up the cloud…")
-                        .font(.headline)
-                        .foregroundStyle(Palette.textBright)
-                    Text(
-                        showingCache
-                            ? "It sleeps when idle and can take up to a minute. "
-                                + "Showing your last sync meanwhile."
-                            : "It sleeps when idle and can take up to a minute."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(Palette.muted)
-                }
-            }
-        }
+        StatusPanel(
+            symbol: "cloud",
+            title: "Waking up the cloud…",
+            message: showingCache
+                ? "It sleeps when idle and can take up to a minute. "
+                    + "Showing your last sync meanwhile."
+                : "It sleeps when idle and can take up to a minute.",
+            showsProgress: true
+        )
         .accessibilityElement(children: .combine)
     }
 }
