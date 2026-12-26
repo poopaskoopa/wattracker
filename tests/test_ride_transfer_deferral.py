@@ -1425,9 +1425,11 @@ def test_a_ride_that_ends_badly_still_releases_the_scan(
                     return await release(**params)
 
                 connector._handlers["ble.release"] = broken_release
-            with riding(client):
+            with riding(client) as ws:
                 assert rider.scan()["deferred"] is True
-            if tries:
+                if end == "release failed":
+                    stop(ws)
+            if end == "release failed":
                 _until(lambda: len(tries) >= 3, "it asked again")
                 assert transfergate.is_recording(rider.uid)
                 assert rider.reads == 0
