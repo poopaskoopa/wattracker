@@ -83,6 +83,7 @@ class Rider:
         self.calls = []
         self.before_read = lambda name: None
         self.threads = []
+        self.over = threading.Event()
 
     def add_file(self, day):
         (self.home / "Activities" / f"ride{day}.fit").write_text(f"{day:02d}")
@@ -145,6 +146,7 @@ def stop(ws):
 def rider(client, home_dir):
     rider = Rider(client, home_dir)
     yield rider
+    rider.over.set()
     for thread in rider.threads:
         thread.join(WAIT)
 
@@ -466,18 +468,10 @@ def test_closing_the_page_gives_up_the_wait_for_a_transfer(
     monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 5.0)
     monkeypatch.setattr(transfergate, "REDIAL_WAIT_S", 0.1)
     with hung_read(rider) as (connector, finish):
-        asked = []
-        real = connector._handlers["ble.connect"]
-
-        async def connect(**params):
-            asked.append(params)
-            return await real(**params)
-
-        connector._handlers["ble.connect"] = connect
+        asked = _watch_connects(connector)
+        close = _open_page(client, rider)
         began = time.monotonic()
-        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
-            _receive_until(ws, _is_waiting, "the wait")
-        # Leaving the block waits for the server's side of it to end.
+        close(left=0)
         assert time.monotonic() - began < 3.0
         assert not transfergate.is_recording(rider.uid)
         assert connectorhub.is_attached(rider.uid), "cut off for nobody"
@@ -485,6 +479,38 @@ def test_closing_the_page_gives_up_the_wait_for_a_transfer(
         _until(rider.imported, "the undisturbed import")
         rider.scanned()
         assert asked == []
+
+
+def test_a_page_closed_before_its_turn_never_touches_the_radio(client, rider):
+    connecting, connected = threading.Event(), threading.Event()
+    with rider.connector() as connector:
+        def hold_first(names):
+            if not names:
+                connecting.set()
+                assert connected.wait(WAIT)
+
+        asked = _watch_connects(connector, hold_first)
+        close_first = _open_page(client, rider)
+        assert connecting.wait(WAIT)
+        close_second = _open_page(client, rider)
+        time.sleep(0.2)
+        close_second(left=1)
+        connected.set()
+        close_first(left=0)
+        assert len(asked) == 1
+
+
+def _watch_connects(connector, before=lambda names: None):
+    """The rides the connector was asked to connect, as they get there."""
+    real, names = connector._handlers["ble.connect"], []
+
+    async def connect(**params):
+        await asyncio.to_thread(before, names)
+        names.append(params["started_at"])
+        return await real(**params)
+
+    connector._handlers["ble.connect"] = connect
+    return names
 
 
 def test_what_the_page_sends_while_it_waits_is_kept(client, rider):
@@ -499,65 +525,92 @@ def test_what_the_page_sends_while_it_waits_is_kept(client, rider):
             stop(ws)
 
 
-def _open_and_leave(client, rider, leave):
-    """A ride page, in a thread, that is closed once ``leave`` is set."""
+def _rides(rider):
+    return len(transfergate._states[rider.uid].holds)
+
+
+def _open_page(client, rider):
+    """A ride page in a thread, and what closes it as a browser would.
+
+    ``close`` returns once the server has only ``left`` rides. Until then the
+    test client must not leave its block: that cancels the server's side, which
+    no browser can do, and would hide what the server does by itself.
+    """
+    sockets, before = [], _rides(rider) if transfergate._states else 0
+
     def run():
-        with client.websocket_connect("/ride/ws?type=endurance&minutes=30"):
-            leave.wait(WAIT)
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            sockets.append(ws)
+            rider.over.wait()
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     rider.threads.append(thread)
-    return thread
+    _until(lambda: sockets and _rides(rider) == before + 1, "the page's ride")
+
+    def close(left=None):
+        sockets[0].close()
+        if left is not None:
+            _until(lambda: _rides(rider) == left, "the closed page's ride end")
+
+    return close
 
 
 def test_a_page_closed_while_connecting_does_not_end_the_next_ride(client, rider):
     attached = rider.connector()
-    connecting, connected, leave = (
-        threading.Event(), threading.Event(), threading.Event())
+    connecting, connected = threading.Event(), threading.Event()
     with attached as connector:
-        real = connector._handlers["ble.connect"]
-        names = []
-
-        async def connect(**params):
+        def hold_first(names):
             if not names:
                 connecting.set()
-                await asyncio.to_thread(connected.wait, WAIT)
-            names.append(params["started_at"])
-            return await real(**params)
+                assert connected.wait(WAIT)
 
-        connector._handlers["ble.connect"] = connect
-        first = _open_and_leave(client, rider, leave)
+        names = _watch_connects(connector, hold_first)
+        close = _open_page(client, rider)
         assert connecting.wait(WAIT)
-        leave.set()
+        close()
         with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
             time.sleep(0.2)  # both are now after the one radio
             connected.set()
             _receive_until(ws, lambda m: m["status"] == "connected", "the ride")
-            first.join(WAIT)
-            assert not first.is_alive()
+            _until(lambda: _rides(rider) == 1, "the closed page's ride end")
             state = attached._ble_state
             assert state.riding and state.ride["started_at"] == names[1]
             count = state.buffer.count
             _until(lambda: state.buffer.count > count, "another sample")
-            assert transfergate.is_recording(rider.uid)
             stop(ws)
         assert len(names) == 2 and not state.riding
         assert not transfergate.is_recording(rider.uid)
 
 
+def test_a_page_closed_while_connecting_lets_go_again(client, rider):
+    attached = rider.connector()
+    connecting, connected = threading.Event(), threading.Event()
+    with attached as connector:
+        def held(names):
+            connecting.set()
+            assert connected.wait(WAIT)
+
+        asked = _watch_connects(connector, held)
+        close = _open_page(client, rider)
+        assert connecting.wait(WAIT)
+        close()
+        connected.set()
+        _until(lambda: _rides(rider) == 0, "the closed page's ride end")
+        assert len(asked) == 1 and not attached._ble_state.riding
+        assert not transfergate.is_recording(rider.uid)
+
+
 def test_a_ride_another_has_taken_over_does_not_end_it(client, rider):
     """The page reloaded with its old ride not yet over."""
-    attached, leave = rider.connector(), threading.Event()
+    attached = rider.connector()
     with attached:
-        first = _open_and_leave(client, rider, leave)
-        _until(lambda: attached._ble_state.riding, "the first ride")
-        old = attached._ble_state.ride
+        close = _open_page(client, rider)
+        state = attached._ble_state
+        _until(lambda: state.riding, "the first ride")
+        old = state.ride
         with riding(client) as ws:
-            leave.set()
-            first.join(WAIT)
-            assert not first.is_alive()
-            state = attached._ble_state
+            close(left=1)
             assert state.riding and state.ride != old
             assert state.buffer.recording
             assert connectorhub.get(rider.uid).ble_sink is not None
@@ -606,6 +659,7 @@ def test_every_ride_waits_for_a_connector_that_was_cut_off(
     client, rider, monkeypatch
 ):
     monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 0.1)
+    monkeypatch.setattr(transfergate, "REDIAL_WAIT_S", 5.0)
     with hung_read(rider):
         first, second = [], []
         _start_ride_during_a_read(client, rider, first)
