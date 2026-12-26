@@ -4,6 +4,11 @@ A local, cross-platform cycling training app for `.fit` analysis, rider
 profiling, adaptive workout planning, Zwift export, race/calendar tracking,
 and optional BLE/ERG riding.
 
+> **Setting up, or recovering from a lost computer, phone or cloud?** Follow
+> [Disaster recovery and new-user setup](docs/disaster-recovery.md). It covers
+> which desktop build to install, restoring data, redeploying the cloud,
+> pairing phones, and who is allowed to use the cloud (invitation only).
+
 ## How it is put together
 
 wattracker is one application with three roles. On a single machine all three
