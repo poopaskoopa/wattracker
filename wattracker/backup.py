@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 from typing import Callable, Dict, List, Optional
@@ -77,9 +78,10 @@ def create_backup(reason: str, src_path: Optional[str] = None) -> str:
     run afterward to enforce the per-reason retention caps.
     """
     _check_reason(reason)
-    src = sqlite3.connect(src_path or db_path())
+    src_path = src_path or db_path()
+    src = sqlite3.connect(src_path)
     try:
-        dest = snapshot(src, reason)
+        dest = snapshot(src, src_path, reason)
     finally:
         src.close()
     prune()
@@ -96,11 +98,13 @@ def _check_reason(reason: str) -> None:
 
 def snapshot(
     src: sqlite3.Connection,
+    src_path: str,
     reason: str,
     progress: Optional[Callable[[int, int, int], object]] = None,
 ) -> str:
     """Copy ``src`` into a new backup file and return its path. Does not prune.
 
+    ``src_path`` is the file that ``src`` has open; the cleanup must not delete it.
     The copy is written under a temporary name that ``list_backups`` ignores and
     renamed once complete, so an interrupted copy is never offered for restore.
     ``progress`` is passed on to ``sqlite3.Connection.backup``.
@@ -108,7 +112,7 @@ def snapshot(
     _check_reason(reason)
     when = utc_now()
     folder = backups_dir()
-    remove_stale_temp(folder, _TEMP_PREFIX)
+    remove_stale_temp(folder, _TEMP_PREFIX, src_path)
     fd, temp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".tmp", dir=folder)
     os.close(fd)
     try:
@@ -141,21 +145,49 @@ def snapshot(
     return dest
 
 
-def remove_stale_temp(folder: str, prefix: str) -> None:
+def remove_stale_temp(folder: str, prefix: str, *databases: str) -> None:
     """Delete temp files that a killed run left in ``folder``.
 
-    Only ones untouched for an hour: a younger one may belong to a backup or
-    restore that is still running.
+    Only regular files named as ``mkstemp`` does with ``prefix`` and ".tmp", and
+    the journals SQLite keeps beside them. Only ones untouched for an hour: a
+    younger one may belong to a backup or restore that is still running.
+
+    A database can have such a name too. The app's own, those in ``databases``
+    and the files SQLite keeps beside them are never deleted.
     """
+    temp_name = re.compile(re.escape(prefix) + r"[a-z0-9_]{8}\.tmp(-journal)?")
+    keep = [
+        base + suffix
+        for database in (db_path(), *databases)
+        for base in (os.fspath(database), os.path.realpath(database))
+        for suffix in ("", "-wal", "-shm", "-journal")
+    ]
     for name in os.listdir(folder):
-        if not name.startswith(prefix):
+        if not temp_name.fullmatch(name):
             continue
         path = os.path.join(folder, name)
         try:
-            if time.time() - os.path.getmtime(path) > 3600:
+            found = os.lstat(path)
+            if (
+                stat.S_ISREG(found.st_mode)
+                and time.time() - found.st_mtime > 3600
+                and not any(_is_at(found, k) for k in keep)
+            ):
                 os.remove(path)
         except OSError:
             pass
+
+
+def _is_at(found: os.stat_result, path: str) -> bool:
+    """Whether ``path`` leads to the file ``found``. ``OSError`` if unknown.
+
+    Asks the filesystem, since one file can go by paths that differ in case or
+    lead through a symlink.
+    """
+    try:
+        return os.path.samestat(found, os.stat(path))
+    except FileNotFoundError:
+        return False
 
 
 def list_backups() -> List[dict]:
@@ -189,11 +221,12 @@ def list_backups() -> List[dict]:
     return out
 
 
-def prune(protect: Optional[str] = None) -> List[str]:
+def prune(*protect: Optional[str]) -> List[str]:
     """Enforce per-reason retention caps, deleting the oldest excess backups.
 
-    ``protect`` is a ``list_backups`` path this pass must not delete, whatever
-    its age. It is only spared, not exempted: a later prune may still remove it.
+    ``protect`` are ``list_backups`` paths this pass must not delete, whatever
+    their age. They are only spared, not exempted: a later prune may still remove
+    them. None is ignored.
     Returns the list of deleted paths.
     """
     by_reason: Dict[str, List[dict]] = {}
@@ -203,7 +236,7 @@ def prune(protect: Optional[str] = None) -> List[str]:
     for reason, items in by_reason.items():
         keep = RETENTION.get(reason, 0)
         for b in items[keep:]:
-            if b["path"] == protect:
+            if b["path"] in protect:
                 continue
             try:
                 os.remove(b["path"])

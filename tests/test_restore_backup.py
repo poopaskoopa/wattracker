@@ -202,6 +202,36 @@ def test_restore_spares_chosen_backup_beyond_retention(reason):
     assert chosen in backup.prune()
 
 
+def test_restore_spares_its_own_snapshot_beyond_retention(monkeypatch, capsys):
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("pre-restore")
+    for i in range(backup.RETENTION["pre-restore"]):
+        _old_backup("pre-restore", hours=i + 1)
+    db.create_user("added_later", "hash")
+    with open(chosen, "rb") as f:
+        chosen_bytes = f.read()
+    before = {b["path"] for b in backup.list_backups()}
+    monkeypatch.setattr(
+        backup, "utc_now", lambda: dt.datetime(2019, 12, 31, 23, 59, 59)
+    )
+
+    assert _restore(chosen) == 0
+
+    assert _usernames(db_path()) == {"original"}
+    with open(chosen, "rb") as f:
+        assert f.read() == chosen_bytes
+    (pre,) = {b["path"] for b in backup.list_backups()} - before
+    name = os.path.basename(pre)
+    assert name == "wattracker-20191231-235959-pre-restore.db"
+    assert f"Saved current database to {name} first.\n" in capsys.readouterr().out
+    _assert_sound(pre)
+    assert _usernames(pre) == {"original", "added_later"}
+    # The protection is for this restore only.
+    assert set(backup.prune()) == {chosen, pre}
+    assert len(backup.list_backups()) == backup.RETENTION["pre-restore"]
+
+
 def test_restore_leaves_no_sidecars_beside_backup_or_live():
     db.init_db()
     db.create_user("original", "hash")
@@ -1024,6 +1054,72 @@ def test_restore_over_a_live_db_that_is_not_in_wal_mode():
     assert _usernames(db_path()) == {"original"}
 
 
+# ------------------------------------------------ the live DB under other names
+def _name_live_db(monkeypatch, name):
+    path = os.path.join(os.path.dirname(db_path()), name)
+    monkeypatch.setenv("WATTRACKER_DB", path)
+
+
+def _age(path):
+    os.utime(path, (time.time() - 3700,) * 2)
+
+
+@pytest.mark.parametrize(
+    "name", [".wattracker-restore-previous.db", ".wattracker-restore-abcdefgh.tmp"]
+)
+def test_live_db_is_kept_whatever_its_name(name, monkeypatch, capsys):
+    _name_live_db(monkeypatch, name)
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    db.create_user("added_later", "hash")
+    _age(db_path())
+    with open(db_path(), "rb") as f:
+        live_before = f.read()
+    backups_before = _contents(backup.backups_dir())
+
+    def fail(*args):
+        raise OSError("simulated")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_backup, "_stage", fail)
+        touched = _watch_removals(patch)
+        assert _restore(chosen) == 1
+
+    assert "is not usable: simulated" in capsys.readouterr().err
+    assert touched == []
+    with open(db_path(), "rb") as f:
+        assert f.read() == live_before
+    assert _usernames(db_path()) == {"original", "added_later"}
+    assert _contents(backup.backups_dir()) == backups_before
+    # Without the failure it is an ordinary restore.
+    _age(db_path())
+    assert _restore(chosen) == 0
+    assert _usernames(db_path()) == {"original"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
+@pytest.mark.parametrize("kind", ["restore", "backup"])
+def test_db_found_at_the_start_is_kept_when_its_link_changes(kind, monkeypatch):
+    """The restore goes on with the DB it found at the start."""
+    db.init_db()
+    db.create_user("original", "hash")
+    chosen = _old_backup("daily")
+    index = _index_of(chosen)
+    real = os.path.join(backup.backups_dir(), f".wattracker-{kind}-abcdefgh.tmp")
+    os.rename(db_path(), real)
+    os.symlink(real, db_path())
+    _age(real)
+
+    def move_link():
+        os.remove(db_path())
+        os.symlink(real + ".other", db_path())
+
+    _during(monkeypatch, backup, "remove_stale_temp", "before", move_link)
+    assert restore_backup.restore(index, server_check=_server_down) == 0
+    assert _usernames(real) == {"original"}
+
+
 # ------------------------------------------------------------- no live DB at all
 def _remove_live_db():
     db.init_db()
@@ -1232,6 +1328,31 @@ def test_orphan_sidecar_stops_the_restore_and_is_kept(
     os.rename(side, tmp_path / "kept" / os.path.basename(side))
     assert _restore(chosen) == 0
     assert _usernames(db_path()) == {"original"}
+
+
+@pytest.mark.parametrize("suffix", SIDECARS)
+@pytest.mark.parametrize(
+    "name",
+    ["test.db", ".wattracker-restore-previous.db", ".wattracker-restore-abcdefgh.tmp"],
+)
+def test_orphan_sidecar_is_kept_whatever_the_db_name(
+    name, suffix, monkeypatch, capsys
+):
+    _name_live_db(monkeypatch, name)
+    chosen = _remove_live_db()
+    _overfill_retention(chosen)
+    side = db_path() + suffix
+    with open(side, "wb") as f:
+        f.write(b"orphan")
+    _age(side)
+    data_before = _contents(os.path.dirname(db_path()))
+    backups_before = _contents(backup.backups_dir())
+    touched = _watch_removals(monkeypatch)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr() == ("", _sidecars_found(os.path.basename(side)))
+    assert touched == []
+    assert _contents(os.path.dirname(db_path())) == data_before
+    assert _contents(backup.backups_dir()) == backups_before
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")

@@ -47,7 +47,7 @@ then replaced.
 3. Take a ``pre-restore`` backup of the *current* DB, so a mistaken restore is
    itself reversible. If the restore then fails with the live DB unchanged, that
    backup is deleted again. Old ones are pruned only after a success, and never
-   the chosen one.
+   the chosen one or this new one.
 4. Write the checked copy over the live DB through the locked connection, with
    SQLite's backup API, in a single step.
 5. Fold the ``-wal`` into the live DB and check the result.
@@ -456,7 +456,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
     written = False
     step = f"backup {chosen['name']} is not usable"
     try:
-        backup.remove_stale_temp(os.path.dirname(live), _TEMP_PREFIX)
+        backup.remove_stale_temp(os.path.dirname(live), _TEMP_PREFIX, live)
         # Same directory as the live DB: _install cannot cross filesystems.
         fd, staged = tempfile.mkstemp(
             prefix=_TEMP_PREFIX, suffix=".tmp", dir=os.path.dirname(live)
@@ -474,7 +474,9 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
                 # Leaves the -wal empty, so anything in it after a failure can
                 # only come from the failed write (see the handler below).
                 _fold_wal(conn)
-                pre = backup.snapshot(conn, "pre-restore", progress=_never_wait)
+                pre = backup.snapshot(
+                    conn, live, "pre-restore", progress=_never_wait
+                )
                 print(f"Saved current database to {os.path.basename(pre)} first.")
                 step = "could not replace the current database"
                 _check_page_size(new, conn)
@@ -536,7 +538,7 @@ def restore(index: int, server_check: Optional[ServerCheck] = None) -> int:
             except OSError:
                 pass
 
-    backup.prune(protect=chosen["path"])
+    backup.prune(chosen["path"], pre)
     print(f"Restored {chosen['name']} -> {os.path.basename(live)}.")
     print(
         "On next server start the schema will be migrated forward if the backup "
