@@ -698,15 +698,20 @@ def test_a_ride_that_failed_to_connect_does_not_take_the_radio():
 
 def test_a_ride_does_not_queue_for_the_radio_forever(monkeypatch):
     monkeypatch.setattr(transfergate, "RADIO_WAIT_S", 0.02)
+    hung_up = []
+    monkeypatch.setattr(connectorhub, "get", lambda uid: SimpleNamespace(
+        close=lambda *a, **k: hung_up.append(uid)))
 
     async def scenario():
         first, second = transfergate.RideHold(), transfergate.RideHold()
         await first.acquire(1)
         await second.acquire(1)
         async with first.radio():
-            with pytest.raises(RuntimeError, match="Try again"):
-                async with second.radio(lambda turn: turn):
-                    pass
+            with first.connecting():
+                with pytest.raises(RuntimeError, match="Try again"):
+                    async with second.radio(lambda turn: turn):
+                        pass
+        assert hung_up == [], "it cut off a ride that was connecting"
 
     asyncio.run(scenario())
 
