@@ -24,7 +24,7 @@ def test_calendar_chart_uses_area_fill_and_percent_axis_without_ftp():
     assert "AreaMark(" in chart
     assert ".foregroundStyle(Palette.accent.opacity(opacity))" in chart
     assert ".foregroundStyle(Palette.accent)" in chart
-    assert '.chartYAxisLabel(hasFTP ? "Power (W)" : "Target (% FTP)")' in chart
+    assert '.chartYAxisLabel { AxisTitle(hasFTP ? "Power (W)" : "Target (% FTP)") }' in chart
 
 
 def test_calendar_chart_formats_time_axis_labels_without_changing_seconds_data():
@@ -35,7 +35,7 @@ def test_calendar_chart_formats_time_axis_labels_without_changing_seconds_data()
     assert ".chartXAxis {" in chart
     assert "AxisValueLabel {" in chart
     assert "Text(CalendarWorkoutFormatting.chartTime(seconds))" in chart
-    assert '.chartXAxisLabel("Time (mm:ss)")' in chart
+    assert '.chartXAxisLabel(alignment: .center) { AxisTitle("Time (mm:ss)") }' in chart
     assert 'x: .value("Time", step.start)' in chart
     assert 'x: .value("Time", step.end)' in chart
 
