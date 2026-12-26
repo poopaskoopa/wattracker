@@ -1651,6 +1651,9 @@ class _RideStopped(Exception):
 # sends one message a key press; only a broken one gets near this.
 _MAX_RIDE_ACTIONS = 100
 
+# How long a connector's trainer may take to accept its last target and a stop.
+_TRAINER_STOP_WAIT_S = 10.0
+
 
 class _RidePage:
     """What the ride page sends, listened to from before the ride starts.
@@ -6418,12 +6421,21 @@ def create_app() -> FastAPI:
     ) -> None:
         """Have the connector let go of the trainer and stop recording."""
         if driven:
-            await _stop_ble_trainer(conn)
+            # The release stops the trainer too, so this may not hold it up.
+            try:
+                await asyncio.wait_for(
+                    _stop_ble_trainer(conn), _TRAINER_STOP_WAIT_S
+                )
+            except asyncio.TimeoutError:
+                _log.warning("the trainer did not answer a stop")
         live = conn.live_session
         hold.still_recording, hold.deferred = True, deferred
         if live is not None:
             live.ble_sink = None
-            await live.call("ble.release", {"discard_buffer": not deferred})
+            await live.call(
+                "ble.release", {"discard_buffer": not deferred},
+                timeout=transfergate.RELEASE_WAIT_S,
+            )
             hold.still_recording = False
 
     async def _defer_ride_to_connector(
@@ -6669,7 +6681,11 @@ def create_app() -> FastAPI:
                 except (_PageClosed, _RideStopped):
                     raise
                 except Exception as e:  # no adapter, scan failure, ...
-                    await websocket.send_json({"status": "error", "error": str(e)})
+                    error = (
+                        transfergate.RADIO_SILENT
+                        if isinstance(e, rpc.ConnectorTimeout) else str(e)
+                    )
+                    await websocket.send_json({"status": "error", "error": error})
                     return
                 if not _connection_has_power(conn) and not conn["trainer"]:
                     details = " ".join(

@@ -14,6 +14,7 @@ import asyncio
 import heapq
 import json
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -379,7 +380,7 @@ def test_a_hung_transfer_is_cut_off_for_the_ride(
         finish.set()
 
 
-@pytest.mark.parametrize("ending", ["answer", "close", "just in time"])
+@pytest.mark.parametrize("ending", ["answer", "close", "just too late"])
 def test_a_call_that_timed_out_reports_when_it_is_really_over(
     monkeypatch, ending
 ):
@@ -393,20 +394,55 @@ def test_a_call_that_timed_out_reports_when_it_is_really_over(
         peer, over = rpc.RpcPeer(Silent()), []
 
         async def late_by_a_moment(future, timeout):
+            future.cancel()
             peer.resolve({"id": 1, "result": {}})
             raise asyncio.TimeoutError
 
-        if ending == "just in time":
+        if ending == "just too late":
             monkeypatch.setattr(rpc.asyncio, "wait_for", late_by_a_moment)
         with pytest.raises(rpc.ConnectorTimeout):
             await peer.call("activities.read", timeout=0.01,
-                            on_late=lambda answer: over.append(1))
-        assert over == ([1] if ending == "just in time" else [])
+                            on_late=over.append)
+        answer = {"id": 1, "result": {}}
+        assert over == ([answer] if ending == "just too late" else [])
         if ending == "answer":
-            peer.resolve({"id": 1, "result": {}})
+            peer.resolve(answer)
         peer.abandon()
-        peer.resolve({"id": 1, "result": {}})
-        assert over == [1]
+        peer.resolve(answer)
+        assert over == [None if ending == "close" else answer]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ending", ["answer", "same moment", "close"])
+def test_a_call_that_did_not_time_out_has_nothing_to_report_later(
+    monkeypatch, ending
+):
+    async def scenario():
+        class Socket:
+            async def send_text(self, text):
+                if ending == "close":
+                    peer.abandon()
+                elif ending == "answer":
+                    peer.resolve({"id": 1, "result": 7})
+
+        async def as_it_comes(future, timeout):
+            peer.resolve({"id": 1, "result": 7})
+            raise asyncio.TimeoutError
+
+        peer, over = rpc.RpcPeer(Socket()), []
+        if ending == "same moment":
+            monkeypatch.setattr(rpc.asyncio, "wait_for", as_it_comes)
+        call = peer.call("ble.connect", timeout=1.0, on_late=over.append)
+        if ending == "close":
+            with pytest.raises(rpc.ConnectorUnavailable) as raised:
+                await call
+            assert not isinstance(raised.value, rpc.ConnectorTimeout)
+        else:
+            assert await call == 7
+        peer.resolve({"id": 1, "result": 7})
+        peer.abandon()
+        assert over == [] and not peer._late
 
     asyncio.run(scenario())
 
@@ -875,7 +911,7 @@ def test_a_ride_that_has_the_radio_is_not_asked_to_let_go(monkeypatch):
     asked = []
 
     class Session:
-        async def call(self, method, params):
+        async def call(self, method, params, timeout):
             asked.append(params["discard_buffer"])
 
     session = Session()
@@ -943,6 +979,124 @@ def test_no_ride_connects_while_an_earlier_connect_is_unanswered():
         await asyncio.wait_for(task, 1.0)
 
     asyncio.run(scenario())
+
+
+# -------------------------------------------- a Bluetooth call that never ends
+async def _never():
+    await asyncio.Future()
+
+
+class _FirstTimeStuck(FakeRadio):
+    """Its first call to ``what`` never returns."""
+
+    def __init__(self, what):
+        super().__init__()
+        self.stuck = what
+        self.clients = 0
+
+    async def _maybe(self, what):
+        if self.stuck == what:
+            self.stuck = None
+            await _never()
+
+    async def connect_sensors(self, timeout=6.0, selected=None):
+        await self._maybe("connect")
+        return {**await super().connect_sensors(), "clients": [self]}
+
+    async def async_disable_erg(self):
+        await self._maybe("stop")
+        await super().async_disable_erg()
+
+    async def disconnect(self):
+        await self._maybe("disconnect")
+        self.clients += 1
+
+
+def _quick_limits(monkeypatch):
+    monkeypatch.setattr(blemod, "RADIO_LIMIT_S", 0.3)
+    monkeypatch.setattr(blemod, "CANCEL_LIMIT_S", 0.1)
+    monkeypatch.setattr(blemod, "LET_GO_LIMIT_S", 0.2)
+
+
+@pytest.mark.parametrize("stuck", ["connect", "stop", "disconnect"])
+def test_a_stuck_bluetooth_call_costs_one_ride_at_most(
+    client, rider, monkeypatch, stuck
+):
+    _quick_limits(monkeypatch)
+    rider.add_file(1)
+    attached = rider.connector()
+    attached._radio = _FirstTimeStuck(stuck)
+    with attached:
+        began = time.monotonic()
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            started = _receive_until(
+                ws, lambda m: m["status"] in ("connected", "error"), "an answer")
+            if stuck == "connect":
+                assert "restart the connector" in started["error"]
+                assert "nother ride" not in started["error"]
+                _drain_until_close(ws)
+            else:
+                assert started["status"] == "connected"
+                stop(ws)
+        state = attached._ble_state
+        assert not state.riding and state.sampler is None
+        with riding(client) as ws:
+            assert state.riding and state.buffer.recording
+            assert rider.scan()["deferred"] is True
+            stop(ws)
+        assert time.monotonic() - began < 8.0
+        assert attached._radio.stuck is None and not state.riding
+        _until(rider.imported, "the deferred import")
+        rider.scanned()
+
+
+def test_a_connector_that_never_answers_a_connect_is_named_as_the_cause(
+    client, rider, monkeypatch
+):
+    """An older one: it has no limit of its own."""
+    monkeypatch.setattr(remote_ble, "_CONNECT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(transfergate, "RADIO_WAIT_S", 0.05)
+    with rider.connector() as connector:
+        async def never(**params):
+            await _never()
+
+        connector._handlers["ble.connect"] = never
+        for _ in range(2):
+            with client.websocket_connect(
+                "/ride/ws?type=endurance&minutes=30"
+            ) as ws:
+                error, = [m["error"] for m in _drain_until_close(ws)
+                          if m["status"] == "error"]
+            assert error == transfergate.RADIO_SILENT
+
+
+def test_a_trainer_that_ignores_its_last_target_does_not_hold_the_radio(
+    client, rider, monkeypatch
+):
+    monkeypatch.setattr(servermod, "_TRAINER_STOP_WAIT_S", 0.05)
+    attached = rider.connector()
+    with attached as connector:
+        with riding(client) as ws:
+            async def never(**params):
+                await _never()
+
+            connector._handlers["ble.set_erg"] = never
+            began = time.monotonic()
+            stop(ws)
+            assert time.monotonic() - began < 5.0
+        assert not attached._ble_state.riding
+
+
+def test_the_limits_leave_the_next_ride_time_to_start():
+    """Each end waits longer than the other may take to answer."""
+    one_let_go = 2 * blemod.LET_GO_LIMIT_S
+    assert (blemod.RADIO_LIMIT_S + blemod.CANCEL_LIMIT_S
+            < remote_ble._CONNECT_TIMEOUT_S)
+    # A connect being called off, then one release queued behind another.
+    assert (blemod.CANCEL_LIMIT_S + 2 * one_let_go
+            < transfergate.RELEASE_WAIT_S)
+    assert (remote_ble._CONNECT_TIMEOUT_S + servermod._TRAINER_STOP_WAIT_S
+            + transfergate.RELEASE_WAIT_S < transfergate.RADIO_WAIT_S)
 
 
 # ------------------------------------------------- stop before the ride starts
@@ -1387,6 +1541,45 @@ def test_an_abandoned_ride_nobody_reports_on_is_ended_not_forgotten(
     assert rider.reads == 1
 
 
+def test_a_failed_release_never_discards_a_ride_left_to_the_connector(
+    client, rider, monkeypatch
+):
+    """The connector is back just as the ride is given up, so there is a link
+    to ask over, and what it has is the only copy."""
+    monkeypatch.setattr(transfergate, "UNCONFIRMED_MAX_S", 0.05)
+    asked, lets_go = [], threading.Event()
+    again = rider.connector()
+    send = servermod.WebSocket.send_json
+
+    async def ble_release(**params):
+        asked.append(params)
+        if not lets_go.is_set():
+            raise RuntimeError("no")
+        return {}
+
+    async def send_json(self, data, *args, **kwargs):
+        await send(self, data, *args, **kwargs)
+        if data.get("status") == "connector_lost":
+            connector = await asyncio.to_thread(again.__enter__)
+            connector._handlers["ble.release"] = ble_release
+
+    monkeypatch.setattr(servermod.WebSocket, "send_json", send_json)
+    monkeypatch.setattr(servermod, "CONNECTOR_OFFLINE_TIMEOUT_S", 0.05)
+    try:
+        with rider.connector(), riding(client) as ws:
+            connectorhub.get(rider.uid).ble_sink.index = 5
+            connectorhub.get(rider.uid).close()
+            _receive_until(ws, lambda m: m.get("status") == "connector_lost",
+                           "the server give up")
+            _drain_until_close(ws)
+        _until(lambda: len(asked) >= 3, "it asked again")
+        assert transfergate.is_recording(rider.uid)
+        assert asked == [{"discard_buffer": False}] * len(asked)
+    finally:
+        lets_go.set()
+        again.__exit__(None, None, None)
+
+
 def test_a_restarted_server_learns_of_the_ride_from_the_connector(client, rider):
     """The state here is memory, and the connector rides through a restart."""
     rider.add_file(1)
@@ -1740,24 +1933,42 @@ def test_being_asked_to_redial_is_not_a_failure(tmp_path, monkeypatch):
 
 # ------------------------------------------- one connect at a time, over there
 class _SlowRadio(FakeRadio):
-    """Connects when told to, and counts what is connected."""
+    """Connects when told to, and knows what is connected.
+
+    A ``stubborn`` one does not notice being cancelled.
+    """
 
     def __init__(self):
         super().__init__()
-        self.under_way, self.most, self.let_go = 0, 0, 0
-        self.connects = 0
+        self.connects, self.connected, self.stops = 0, [], 0
         self.may_connect = asyncio.Event()
+        self.stubborn = False
+        self.disconnecting = None
 
     async def connect_sensors(self, timeout=6.0, selected=None):
-        self.under_way += 1
         self.connects += 1
-        self.most = max(self.most, self.under_way)
-        await self.may_connect.wait()
-        self.under_way -= 1
-        return {**await super().connect_sensors(), "clients": [self]}
+        number, stubborn = self.connects, self.stubborn
+        while not self.may_connect.is_set():
+            try:
+                await self.may_connect.wait()
+            except asyncio.CancelledError:
+                if not stubborn:
+                    raise
+        self.connected.append(number)
 
-    async def disconnect(self):
-        self.let_go += 1
+        async def disconnect():
+            if self.disconnecting is not None:
+                await self.disconnecting()
+            self.connected.remove(number)
+
+        return {**await super().connect_sensors(),
+                "clients": [SimpleNamespace(disconnect=disconnect)]}
+
+    async def scan(self, timeout=5.0, attempts=2):
+        return ["a device"]
+
+    async def async_disable_erg(self):
+        self.stops += 1
 
 
 def _at_the_connector(tmp_path, monkeypatch, scenario):
@@ -1781,50 +1992,163 @@ def _at_the_connector(tmp_path, monkeypatch, scenario):
         try:
             await scenario(radio, state, start, settle)
         finally:
+            radio.disconnecting = None
+            radio.may_connect.set()
             await state.teardown()
 
     asyncio.run(asyncio.wait_for(main(), WAIT))
 
 
+_SECOND = {**_RIDE, "name": "Second"}
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
 @pytest.mark.parametrize("ending", ["release", "link lost", "scan"])
 def test_a_connect_nobody_wants_any_more_starts_no_ride(
-    tmp_path, monkeypatch, ending
+    tmp_path, monkeypatch, ending, stubborn
 ):
+    _quick_limits(monkeypatch)
+
     async def scenario(radio, state, start, settle):
+        radio.stubborn = stubborn
         connect = start("ble.connect", **_RIDE)
         await settle()
         if ending == "link lost":
-            await state.detach()
+            await asyncio.wait_for(state.detach(), 1.0)
         else:
-            asked = start("ble." + ending)
-            await settle()
-            assert not asked.done(), "it answered with a connect under way"
-        radio.may_connect.set()
+            asked = await asyncio.wait_for(start("ble." + ending), 1.0)
+            assert asked == (
+                {"released": True} if ending == "release" else ["a device"])
         with pytest.raises(RuntimeError, match="cancelled"):
-            await connect
-        if ending != "link lost":
-            await asked
+            await asyncio.wait_for(connect, 1.0)
+        radio.may_connect.set()  # too late, if it has not stopped trying
+        await asyncio.sleep(0.05)
         assert not state.riding and state.sampler is None
-        assert radio.let_go == 1 and radio.targets == []
+        assert radio.connected == [] and radio.targets == []
+        assert radio.stops == int(stubborn)
 
     _at_the_connector(tmp_path, monkeypatch, scenario)
 
 
 def test_a_newer_connect_outlives_an_older_one(tmp_path, monkeypatch):
+    _quick_limits(monkeypatch)
+
     async def scenario(radio, state, start, settle):
+        radio.stubborn = True
         first = start("ble.connect", **_RIDE)
         await settle()
         release = start("ble.release")
-        await settle()
-        second = start("ble.connect", **{**_RIDE, "name": "Second"})
-        await settle()
-        radio.may_connect.set()
+        second = start("ble.connect", **_SECOND)
         with pytest.raises(RuntimeError, match="cancelled"):
             await first
         await release
+        await settle()
+        radio.may_connect.set()  # both of them, the older one first
         await second
+        await asyncio.sleep(0.05)
         assert state.ride["name"] == "Second" and state.buffer.recording
-        assert (radio.most, radio.let_go) == (1, 1)
+        # Letting go of the older one could stop the trainer under this ride.
+        assert (radio.connected, radio.stops) == ([1, 2], 0)
+        await start("ble.release")
+        assert radio.connected == [] and not state.riding
+
+    _at_the_connector(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_a_connect_that_never_returns_is_given_up_on(
+    tmp_path, monkeypatch, stubborn
+):
+    """Nothing newer comes to call it off, and an earlier ride still waits to
+    be uploaded."""
+    _quick_limits(monkeypatch)
+
+    async def scenario(radio, state, start, settle):
+        state.buffer.start("2026-08-01T10:00:00", "Earlier", 200.0, None)
+        state.buffer.append(power=100)
+        state.buffer.finish()
+        radio.stubborn = stubborn
+        with pytest.raises(RuntimeError, match="restart the connector"):
+            await asyncio.wait_for(start("ble.connect", **_RIDE), 2.0)
+        assert not state.riding and not state.radio.locked()
+        assert state.buffer.load()["name"] == "Earlier"
+        assert await start("ble.scan") == ["a device"]
+        radio.may_connect.set()
+        await asyncio.sleep(0.05)
+        assert radio.connected == [] and not state.riding
+        assert state.buffer.load()["name"] == "Earlier"
+        await start("ble.connect", **_SECOND)
+        assert state.ride["name"] == "Second"
+
+    _at_the_connector(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_device_that_never_disconnects_does_not_hold_up_the_rest(
+    tmp_path, monkeypatch, keep
+):
+    _quick_limits(monkeypatch)
+
+    async def scenario(radio, state, start, settle):
+        radio.may_connect.set()
+        await start("ble.connect", **_RIDE)
+        await settle()
+        sampler, count = state.sampler, state.buffer.count
+        assert count
+        radio.disconnecting = _never
+        answer = await asyncio.wait_for(
+            start("ble.release", discard_buffer=not keep), 2.0)
+        assert answer == {"released": True} and sampler.done()
+        assert (state.buffer.load() is not None) is keep
+        radio.disconnecting = None
+        await start("ble.connect", **_SECOND)
+        assert state.ride["name"] == "Second"
+
+        radio.disconnecting = _never
+        await asyncio.wait_for(state.teardown(), 2.0)
+        assert not state.riding and state.buffer.load()["name"] == "Second"
+
+    _at_the_connector(tmp_path, monkeypatch, scenario)
+
+
+def test_a_sensor_that_never_starts_to_report_is_given_up_on(
+    tmp_path, monkeypatch
+):
+    """The real devices module, over a Bluetooth stack that hangs."""
+    from wattracker.ble import devices as real
+
+    _quick_limits(monkeypatch)
+    disconnected, hangs = [], [True, False]
+
+    class Client:
+        services = None
+
+        def __init__(self, address):
+            self.hangs = hangs.pop(0)
+
+        async def connect(self):
+            pass
+
+        async def start_notify(self, uuid, handler):
+            if self.hangs:
+                await _never()
+
+        async def disconnect(self):
+            disconnected.append(self.hangs)
+
+    monkeypatch.setitem(
+        sys.modules, "bleak", SimpleNamespace(BleakClient=Client))
+    monkeypatch.setattr(real, "bleak_available", lambda: (True, "ok"))
+
+    async def scenario(radio, state, start, settle):
+        monkeypatch.setattr(blemod, "bledevices", real)
+        params = {"selected": {"hr": ["AA"]}}
+        with pytest.raises(RuntimeError, match="restart the connector"):
+            await asyncio.wait_for(start("ble.connect", **_RIDE, **params), 2.0)
+        assert disconnected == [True]
+        made = await start("ble.connect", **_SECOND, **params)
+        assert [d["roles"] for d in made["devices"]] == [["hr"]]
+        assert state.riding
 
     _at_the_connector(tmp_path, monkeypatch, scenario)
 
@@ -1840,7 +2164,7 @@ def test_a_connect_still_queued_as_the_link_goes_starts_no_ride(
         async def disconnect():
             await letting_go.wait()
 
-        radio.disconnect = disconnect
+        radio.disconnecting = disconnect
         second = start("ble.connect", **{**_RIDE, "name": "Second"})
         await asyncio.sleep(0)
         assert await state.detach() is True, "it kept a ride being replaced"

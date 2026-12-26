@@ -136,7 +136,7 @@ class RpcPeer:
         self._timeout = timeout
         self._ids = itertools.count(1)
         self._pending: Dict[int, asyncio.Future] = {}
-        # Calls that timed out, whose answer may still be on its way.
+        # What to tell calls whose answer comes after they have timed out.
         self._late: Dict[int, Callable[[Optional[dict]], None]] = {}
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -160,13 +160,15 @@ class RpcPeer:
         Giving up on a call does not stop the far end sending the answer. If
         this one times out, ``on_late`` is called once that is over: with the
         answer that arrived after all, or with None if the connection closed.
-        An answer that just missed the deadline is passed as an empty one.
         """
         if self._closed:
             raise ConnectorUnavailable("connector connection is closed")
         request_id = next(self._ids)
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        if on_late is not None:
+            self._late[request_id] = on_late
+        timed_out = False
         try:
             await self._send(
                 {"id": request_id, "method": method, "params": params or {}}
@@ -175,18 +177,16 @@ class RpcPeer:
                 future, timeout if timeout is not None else self._timeout
             )
         except asyncio.TimeoutError as exc:
-            if on_late is not None:
-                if self._closed:
-                    on_late(None)
-                elif request_id not in self._pending:
-                    on_late({})
-                else:
-                    self._late[request_id] = on_late
+            if future.done() and not future.cancelled():
+                return future.result()  # it came in the same moment
+            timed_out = True
             raise ConnectorTimeout(
                 f"connector did not answer {method} within the timeout"
             ) from exc
         finally:
             self._pending.pop(request_id, None)
+            if not timed_out:
+                self._late.pop(request_id, None)
 
     async def send_event(self, event: str, **fields) -> None:
         """Fire-and-forget notification; no reply is expected or waited for."""
@@ -258,9 +258,10 @@ class RpcPeer:
         full timeout after a disconnect it could have been told about at once.
         """
         self._closed = True
-        for future in list(self._pending.values()):
+        for request_id, future in list(self._pending.items()):
             if not future.done():
                 future.set_exception(ConnectorUnavailable(reason))
+                self._late.pop(request_id, None)  # it did not time out
         self._pending.clear()
         late, self._late = self._late, {}
         for on_late in late.values():

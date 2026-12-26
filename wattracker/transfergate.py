@@ -52,9 +52,18 @@ TRANSFER_GRACE_S = 10.0
 # How long it then waits for the connector to redial. The connector's own close
 # timeout on a clogged socket is 10s, plus its first backoff and a handshake.
 REDIAL_WAIT_S = 30.0
-# How long a starting ride waits for another to finish connecting the radio or
-# letting go of it.
-RADIO_WAIT_S = 30.0
+# How long the connector may take to let go of the radio. It limits itself to
+# about 20s; an older one does not.
+RELEASE_WAIT_S = 25.0
+# How long a starting ride waits for another to finish connecting the radio
+# (60s at most) and to let go of it (10s for the trainer, then the above).
+RADIO_WAIT_S = 100.0
+# What to tell a rider for whom that, or the connector's own answer, was not
+# enough. Whoever has the radio by then is not using it.
+RADIO_SILENT = (
+    "The connector's Bluetooth is not answering. Try again in a moment, and if "
+    "this keeps happening, restart the connector."
+)
 # How long a connector may take to end a ride no server claims, before it is
 # told to: its own CLAIM_TIMEOUT_S (90s) and the time to upload the ride. Also
 # the time between two requests, if it does not answer one.
@@ -326,10 +335,7 @@ async def _turn(state: _State, wait=None) -> AsyncIterator[None]:
         if wait is None:
             await _wait_for(state, take, None)
         elif not await wait(_wait_for(state, take, RADIO_WAIT_S)):
-            raise RuntimeError(
-                "Another ride is still using the sensors. Try again in a "
-                "moment."
-            )
+            raise RuntimeError(RADIO_SILENT)
         yield
     finally:
         with _lock:
@@ -489,7 +495,10 @@ async def _confirm_idle(user_id: int) -> None:
                 return
             discard = state.discard
         try:
-            await session.call("ble.release", {"discard_buffer": discard})
+            await session.call(
+                "ble.release", {"discard_buffer": discard},
+                timeout=RELEASE_WAIT_S,
+            )
         except Exception as exc:
             log.warning(
                 "user %s's connector may still be recording, and did not let "
