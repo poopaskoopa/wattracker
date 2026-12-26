@@ -2014,6 +2014,7 @@ def test_a_connect_nobody_wants_any_more_starts_no_ride(
     tmp_path, monkeypatch, ending, stubborn
 ):
     _quick_limits(monkeypatch)
+    monkeypatch.setattr(blemod, "RADIO_LIMIT_S", WAIT)  # it is not waited out
 
     async def scenario(radio, state, start, settle):
         radio.stubborn = stubborn
@@ -2032,6 +2033,26 @@ def test_a_connect_nobody_wants_any_more_starts_no_ride(
         assert not state.riding and state.sampler is None
         assert radio.connected == [] and radio.targets == []
         assert radio.stops == int(stubborn)
+
+    _at_the_connector(tmp_path, monkeypatch, scenario)
+
+
+def test_a_connect_that_succeeds_as_it_is_called_off_starts_no_ride(
+    tmp_path, monkeypatch
+):
+    async def scenario(radio, state, start, settle):
+        radio.stubborn = True
+        connect = start("ble.connect", **_RIDE)
+        await settle()
+        release = start("ble.release")
+        await settle()
+        radio.may_connect.set()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await connect
+        await release
+        await settle()
+        assert not state.riding and state.sampler is None
+        assert radio.connected == []
 
     _at_the_connector(tmp_path, monkeypatch, scenario)
 
