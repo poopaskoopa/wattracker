@@ -613,7 +613,9 @@ private struct LoadChart: View {
     }
 
     private func chart(_ series: [LoadSeriesPoint]) -> some View {
-        Chart {
+        let dates = bars.map(\.date) + series.map(\.date)
+        let domain = DateTicks.domain(of: dates) ?? .distantPast ... .distantFuture
+        return Chart {
             // Bars first so the lines draw over them. One chart, one y axis: a
             // 250-TSS day sets the top of the axis.
             ForEach(bars, id: \.date) { bar in
@@ -649,27 +651,12 @@ private struct LoadChart: View {
             }
         }
         .chartLegend(.hidden)
+        .chartXScale(domain: domain)
         .chartYAxisLabel { AxisTitle("Load") }
         .chartYAxis { gridYAxis() }
-        .chartXAxis {
-            // By the days drawn, not the window asked for: a new rider's year
-            // may hold a fortnight.
-            let dates = bars.map(\.date) + series.map(\.date)
-            let ticks = DateTicks.ticks(for: dates)
-            AxisMarks(values: ticks.map(\.date)) { value in
-                AxisValueLabel(
-                    anchor: value.index == ticks.count - 1
-                        && DateTicks.endsAxis(ticks.last?.date, dates: dates)
-                        ? .topTrailing : .topLeading
-                ) {
-                    if ticks.indices.contains(value.index) {
-                        Text(ticks[value.index].label).fixedSize()
-                    }
-                }
-                .font(.manrope(.tick, .semibold))
-                .foregroundStyle(Palette.muted)
-            }
-        }
+        // By the days drawn, not the window asked for: a new rider's year may
+        // hold a fortnight.
+        .fittedXAxis { DateTicks.ticks(for: dates, plotWidth: $0, measure: $1) }
         .frame(minHeight: 240)
         .accessibilityIdentifier("dashboard-load-chart")
     }
@@ -793,18 +780,13 @@ private struct CurveChart: View {
         .chartYAxisLabel { AxisTitle("Power (W)") }
         .chartXScale(domain: shortest...longest, type: .log)
         .chartYAxis { gridYAxis() }
-        .chartXAxis {
-            AxisMarks(
-                values: DurationTicks.values.filter { $0 >= shortest && $0 <= longest }
-            ) { value in
-                AxisValueLabel {
-                    if let seconds = value.as(Double.self) {
-                        Text(DurationTicks.label(seconds))
-                    }
-                }
-                .font(.manrope(.tick, .semibold))
-                .foregroundStyle(Palette.muted)
-            }
+        .fittedXAxis { width, measure in
+            AxisLabels.pick(
+                DurationTicks.values.filter { $0 >= shortest && $0 <= longest },
+                strides: [1, 2, 3, 4], in: width, measure: measure,
+                position: { width * CGFloat(log($0 / shortest) / log(longest / shortest)) },
+                texts: { $0.map(DurationTicks.label) }
+            )
         }
         .frame(minHeight: 260)
         .accessibilityIdentifier("dashboard-power-curve-chart")

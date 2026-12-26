@@ -33,6 +33,9 @@ struct ActivitiesScreen: View {
             }
         }
         .background(Palette.bg)
+        // The stack is gone while both panes show. Narrowing the window again
+        // starts at the list, not at whatever was open before.
+        .onChange(of: usesTwoPaneLayout) { _, isTwoPane in if isTwoPane { path = [] } }
         .task(id: gate.backend) { await model.refresh(session: gate.activeSession) }
         .onChange(of: rides.map(\.id)) { _, ids in
             if model.selectedID == nil || !ids.contains(model.selectedID ?? "") {
@@ -374,6 +377,7 @@ struct StreamCharts: View {
             ? CombinedChartSeries.axis(.shared, in: all) : nil
         let extent = CombinedChartSeries.extent(series)
         let xTicks = ChartTicks.minutes(upTo: extent)
+        let xEnd = max(extent, 1.0 / 60)
         let xs = StreamSelection.xs(in: series)
         let readout = selectedMinutes.flatMap { x in
             StreamSelection.nearestIndex(xs: xs, at: x).flatMap {
@@ -450,7 +454,7 @@ struct StreamCharts: View {
             .chartForegroundStyleScale(domain: series.map(\.id), range: series.map(\.color))
             .chartLegend(.hidden)
             .chartYScale(domain: 0...1)
-            .chartXScale(domain: 0...max(extent, 1.0 / 60))
+            .chartXScale(domain: 0...xEnd)
             .chartYAxis {
                 if let powerAxis {
                     AxisMarks(position: .leading, values: powerAxis.scaledTicks) { value in
@@ -477,14 +481,7 @@ struct StreamCharts: View {
                     }
                 }
             }
-            .chartXAxis {
-                AxisMarks(values: xTicks) { value in
-                    AxisValueLabel {
-                        if let m = value.as(Double.self) { Text(Self.tickLabel(m)) }
-                    }
-                    .font(.manrope(.tick, .semibold)).foregroundStyle(Palette.muted)
-                }
-            }
+            .fittedXAxis(xTicks, upTo: xEnd, text: Self.tickLabel)
             .chartOverlay { proxy in
                 GeometryReader { geometry in
                     if let anchor = proxy.plotFrame {

@@ -1,5 +1,6 @@
 import Charts
 import SwiftUI
+import UIKit
 
 // What every chart in the app shares, matching `chart-theme.js` on the
 // desktop: horizontal gridlines only, no axis lines, muted semibold ticks and
@@ -127,63 +128,256 @@ struct EmptyChart: View {
     }
 }
 
+/// Which of an x axis's labels to draw, and where, so that none overlaps its
+/// neighbour or leaves the plot at any text size.
+///
+/// Swift Charts drops or cuts labels on its own, without knowing which matter.
+enum AxisLabels {
+    struct Label: Equatable {
+        let text: String
+        /// The tick's distance from the leading edge of the plot.
+        let position: CGFloat
+        let width: CGFloat
+        /// The label starts at its tick, or ends there if it would not fit.
+        let endsAtTick: Bool
+
+        var frame: ClosedRange<CGFloat> {
+            let start = endsAtTick ? position - width : position
+            return start...(start + width)
+        }
+    }
+
+    /// The labels in place, or nil if one leaves the plot or two are closer
+    /// than a gap.
+    static func fit(
+        _ ticks: [(text: String, position: CGFloat)],
+        in plotWidth: CGFloat,
+        measure: (String) -> CGFloat
+    ) -> [Label]? {
+        // About a word space, which has to grow with the text.
+        let gap = max(8, measure("0"))
+        var labels: [Label] = []
+        for tick in ticks {
+            let width = measure(tick.text)
+            let label = Label(
+                text: tick.text, position: tick.position, width: width,
+                endsAtTick: tick.position + width > plotWidth
+            )
+            guard label.frame.lowerBound >= 0, label.frame.upperBound <= plotWidth,
+                  labels.last.map({ $0.frame.upperBound + gap <= label.frame.lowerBound }) ?? true
+            else { return nil }
+            labels.append(label)
+        }
+        return labels
+    }
+
+    /// The most labels an axis carries, however wide it is.
+    static let limit = 7
+
+    /// Labels at the smallest of `strides` through `values` at which they fit.
+    ///
+    /// A last label that must end at its tick can land on the one before it.
+    /// The last is the one worth keeping, so the one before is dropped. If no
+    /// stride fits, one label is drawn: the last value that has room.
+    static func pick<Value>(
+        _ values: [Value],
+        strides: [Int],
+        in plotWidth: CGFloat,
+        measure: (String) -> CGFloat,
+        position: (Value) -> CGFloat,
+        texts: ([Value]) -> [String]
+    ) -> [(value: Value, label: Label)] {
+        guard plotWidth > 0 else { return [] }
+        func fitted(_ values: [Value]) -> [(value: Value, label: Label)]? {
+            let ticks = zip(texts(values), values).map { (text: $0, position: position($1)) }
+            return fit(ticks, in: plotWidth, measure: measure)
+                .map { labels in zip(values, labels).map { (value: $0, label: $1) } }
+        }
+        for step in strides {
+            let kept = stride(from: 0, to: values.count, by: step).map { values[$0] }
+            guard kept.count <= limit else { continue }
+            if let labels = fitted(kept) { return labels }
+            if kept.count > 2, let labels = fitted(kept.dropLast(2) + kept.suffix(1)) {
+                return labels
+            }
+        }
+        for value in values.reversed() {
+            if let label = fitted([value]) { return label }
+        }
+        return []
+    }
+
+    /// Measures in the font tick labels are drawn in.
+    static func measure(at size: DynamicTypeSize) -> (String) -> CGFloat {
+        let font = Manrope.semibold.uiFont(.tick, at: size)
+        return { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }
+    }
+}
+
+/// An x axis of labels already fitted to the plot. See `AxisLabels`.
+private struct FittedXAxis<Value: Plottable>: ViewModifier {
+    let labels: (CGFloat, (String) -> CGFloat) -> [(value: Value, label: AxisLabels.Label)]
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var plotWidth: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        let ticks = labels(plotWidth, AxisLabels.measure(at: dynamicTypeSize))
+        content
+            .chartXAxis {
+                AxisMarks(values: ticks.map(\.value)) { value in
+                    if ticks.indices.contains(value.index) {
+                        let label = ticks[value.index].label
+                        // Already fitted, so Charts must not drop or move any.
+                        AxisValueLabel(
+                            anchor: label.endsAtTick ? .topTrailing : .topLeading,
+                            collisionResolution: .disabled,
+                            horizontalSpacing: 0
+                        ) {
+                            Text(label.text)
+                                .font(.manrope(.tick, .semibold))
+                                .foregroundStyle(Palette.muted)
+                                .fixedSize()
+                        }
+                    }
+                }
+            }
+            .chartBackground { proxy in
+                Color.clear
+                    .onAppear { plotWidth = proxy.plotSize.width }
+                    .onChange(of: proxy.plotSize.width) { _, width in plotWidth = width }
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
+extension View {
+    /// Labels the x axis with what `labels` returns for the plot's width and a
+    /// function that measures text. The chart must set its own x domain, since
+    /// the labels are placed by it.
+    func fittedXAxis<Value: Plottable>(
+        _ labels: @escaping (CGFloat, (String) -> CGFloat)
+            -> [(value: Value, label: AxisLabels.Label)]
+    ) -> some View {
+        modifier(FittedXAxis(labels: labels))
+    }
+
+    /// `fittedXAxis` for a linear scale of numbers from zero to `end`.
+    func fittedXAxis(
+        _ values: [Double], upTo end: Double, text: @escaping (Double) -> String
+    ) -> some View {
+        fittedXAxis { width, measure in
+            AxisLabels.pick(
+                values, strides: [1, 2, 3, 4], in: width, measure: measure,
+                position: { width * CGFloat($0 / end) }, texts: { $0.map(text) }
+            )
+        }
+    }
+}
+
 /// The labels of an axis of days, chosen as the desktop's `monthYearTicks` and
 /// `dateAxisTicks` choose them: by how many days are drawn. A short stretch
 /// names days. A longer one names the first of each month, with the year on
-/// the first label and whenever it changes. No label is given twice.
+/// the first label and whenever it changes. No label is given twice, and there
+/// are only as many as fit.
 enum DateTicks {
-    /// Load points are dated by day and parsed as midnight UTC, so they are
-    /// counted and named in UTC: in the rider's zone they would be a day out.
+    /// Load points and weeks are dated by day and parsed as midnight UTC, so
+    /// they are counted and named in UTC: in the rider's zone they would be a
+    /// day out. Weeks start on Monday, as the published ones do.
     static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
+        calendar.firstWeekday = 2
         return calendar
     }()
 
     /// `SHORT_WINDOW_DAYS` in chart-theme.js.
     private static let shortSpanDays = 70
-    private static let maxTicks = 7
 
-    /// Whether a tick is so near the end of the axis that its label, which
-    /// starts at the tick, would run off the chart and must end there instead.
-    static func endsAxis(_ tick: Date?, dates: [Date]) -> Bool {
-        guard let tick, let first = dates.min(), let last = dates.max() else { return false }
-        // The last day's bar is drawn after its midnight.
-        let end = last.addingTimeInterval(86_400)
-        return end.timeIntervalSince(tick) < 0.07 * end.timeIntervalSince(first)
+    /// The axis: every date drawn, the last one to the end of its bar.
+    static func domain(of dates: [Date], barDays: Int = 1) -> ClosedRange<Date>? {
+        guard let first = dates.min(), let last = dates.max(),
+              let end = calendar.date(
+                  byAdding: .day, value: barDays, to: calendar.startOfDay(for: last)
+              )
+        else { return nil }
+        return calendar.startOfDay(for: first)...end
     }
 
     static func ticks(
-        for dates: [Date], locale: Locale = .current
-    ) -> [(date: Date, label: String)] {
-        guard let first = dates.min().map(calendar.startOfDay(for:)),
-              let last = dates.max(),
-              let span = calendar.dateComponents([.day], from: first, to: last).day
-        else { return [] }
-        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: .gmt)
-            .month(.abbreviated)
-
+        for dates: [Date],
+        plotWidth: CGFloat,
+        locale: Locale = .current,
+        measure: (String) -> CGFloat
+    ) -> [(value: Date, label: AxisLabels.Label)] {
+        guard let domain = domain(of: dates) else { return [] }
+        let start = domain.lowerBound
+        let span = Int((domain.upperBound.timeIntervalSince(start) / 86_400).rounded()) - 1
         if span <= shortSpanDays {
-            let step = [1, 2, 7].first { span / $0 < maxTicks } ?? 14
-            return stride(from: 0, through: span, by: step).compactMap { offset in
-                calendar.date(byAdding: .day, value: offset, to: first)
-                    .map { ($0, $0.formatted(style.day())) }
+            let days = (0...span).compactMap {
+                calendar.date(byAdding: .day, value: $0, to: start)
+            }
+            return pick(
+                days, strides: [1, 2, 7, 14, 28], in: domain, plotWidth: plotWidth,
+                measure: measure
+            ) { $0.map(style(locale).day().format) }
+        }
+
+        return pick(
+            months(in: domain), strides: [1, 2, 3, 4, 6], in: domain, plotWidth: plotWidth,
+            measure: measure
+        ) { months in
+            var labelledYear: Int?
+            return months.map { month in
+                let year = calendar.component(.year, from: month)
+                // Over a year apart, a month's name alone could come twice.
+                let isYearKnown = year == labelledYear && span <= 366
+                labelledYear = year
+                return (isYearKnown ? style(locale) : style(locale).year()).format(month)
             }
         }
+    }
 
+    /// The first days of bars a week wide, named by day.
+    static func weekTicks(
+        for weeks: [Date],
+        plotWidth: CGFloat,
+        locale: Locale = .current,
+        measure: (String) -> CGFloat
+    ) -> [(value: Date, label: AxisLabels.Label)] {
+        guard let domain = domain(of: weeks, barDays: 7) else { return [] }
+        return pick(
+            weeks.sorted(), strides: [1, 2, 4, 8, 13, 26], in: domain, plotWidth: plotWidth,
+            measure: measure
+        ) { $0.map(style(locale).day().format) }
+    }
+
+    private static func style(_ locale: Locale) -> Date.FormatStyle {
+        Date.FormatStyle(locale: locale, calendar: calendar, timeZone: .gmt)
+            .month(.abbreviated)
+    }
+
+    private static func pick(
+        _ dates: [Date], strides: [Int], in domain: ClosedRange<Date>, plotWidth: CGFloat,
+        measure: (String) -> CGFloat, texts: ([Date]) -> [String]
+    ) -> [(value: Date, label: AxisLabels.Label)] {
+        let length = domain.upperBound.timeIntervalSince(domain.lowerBound)
+        return AxisLabels.pick(
+            dates, strides: strides, in: plotWidth, measure: measure,
+            position: {
+                plotWidth * CGFloat($0.timeIntervalSince(domain.lowerBound) / length)
+            },
+            texts: texts
+        )
+    }
+
+    /// The first of each month in the domain.
+    private static func months(in domain: ClosedRange<Date>) -> [Date] {
         var months: [Date] = []
-        var month = calendar.dateInterval(of: .month, for: first)?.start
-        while let start = month, start <= last {
-            if start >= first { months.append(start) }
+        var month = calendar.dateInterval(of: .month, for: domain.lowerBound)?.start
+        while let start = month, start < domain.upperBound {
+            if start >= domain.lowerBound { months.append(start) }
             month = calendar.date(byAdding: .month, value: 1, to: start)
         }
-        let step = (months.count + maxTicks - 1) / maxTicks
-        var labelledYear: Int?
-        return stride(from: 0, to: months.count, by: max(step, 1)).map { index in
-            let date = months[index]
-            let year = calendar.component(.year, from: date)
-            defer { labelledYear = year }
-            return (date, date.formatted(year == labelledYear ? style : style.year()))
-        }
+        return months
     }
 }

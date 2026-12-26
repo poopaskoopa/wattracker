@@ -81,11 +81,25 @@ final class ThemeTests: XCTestCase {
 
     // MARK: - Date axis
 
-    /// Labels for one load point a day over `span` days, ending 26 Dec 2026.
-    private func labels(spanning span: Int) -> [String] {
+    /// One load point a day over `span` days, ending 26 Dec 2026.
+    private func days(spanning span: Int) -> [Date] {
         let last = DashboardData.date("2026-12-26")!
-        let dates = (0...span).map { last.addingTimeInterval(Double(-$0) * 86_400) }
-        return DateTicks.ticks(for: dates, locale: Locale(identifier: "en_US")).map(\.label)
+        return (0...span).map { last.addingTimeInterval(Double(-$0) * 86_400) }
+    }
+
+    private func ticks(
+        spanning span: Int, plotWidth: CGFloat = 600, at size: DynamicTypeSize = .large
+    ) -> [(value: Date, label: AxisLabels.Label)] {
+        DateTicks.ticks(
+            for: days(spanning: span), plotWidth: plotWidth,
+            locale: Locale(identifier: "en_US"), measure: AxisLabels.measure(at: size)
+        )
+    }
+
+    private func labels(
+        spanning span: Int, plotWidth: CGFloat = 600, at size: DynamicTypeSize = .large
+    ) -> [String] {
+        ticks(spanning: span, plotWidth: plotWidth, at: size).map(\.label.text)
     }
 
     func testDateTicksFollowTheDaysDrawn() {
@@ -108,23 +122,139 @@ final class ThemeTests: XCTestCase {
         )
     }
 
-    func testNoSpanRepeatsADateLabelOrOverfillsTheAxis() {
-        for span in 0...365 {
-            let labels = labels(spanning: span)
-            XCTAssertEqual(Set(labels).count, labels.count, "\(span) days: \(labels)")
-            XCTAssertTrue((1...7).contains(labels.count), "\(span) days: \(labels)")
-        }
-        XCTAssertTrue(DateTicks.ticks(for: []).isEmpty)
+    func testTheLabelBeforeTheLastMakesRoomForIt() {
+        XCTAssertEqual(
+            labels(spanning: 42, at: .xxxLarge),
+            ["Nov 14", "Nov 21", "Nov 28", "Dec 5", "Dec 12", "Dec 26"]
+        )
     }
 
-    func testOnlyALabelThatWouldRunOffTheChartEndsAtItsTick() {
+    /// Every span a window can hold, at the plot widths of a narrow iPad
+    /// window up to a large iPhone.
+    func testDateLabelsNeverOverlapRepeatOrLeaveThePlot() {
+        let sizes: [DynamicTypeSize] = [
+            .large, .xLarge, .xxxLarge, .accessibility2, .accessibility5,
+        ]
         let last = DashboardData.date("2026-12-26")!
-        func endsAxis(spanning span: Int) -> Bool {
-            DateTicks.endsAxis(last, dates: [last.addingTimeInterval(Double(-span) * 86_400), last])
+        for size in sizes {
+            // Kept, because a few hundred spans share a few hundred labels.
+            let measureInFull = AxisLabels.measure(at: size)
+            var widths: [String: CGFloat] = [:]
+            func measure(_ text: String) -> CGFloat {
+                if let width = widths[text] { return width }
+                let width = measureInFull(text)
+                widths[text] = width
+                return width
+            }
+            for plotWidth: CGFloat in [280, 340, 560, 630] {
+                for span in 0...365 {
+                    // Only the ends of a span decide its labels.
+                    let first = last.addingTimeInterval(Double(-span) * 86_400)
+                    let ticks = DateTicks.ticks(
+                        for: [first, last], plotWidth: plotWidth,
+                        locale: Locale(identifier: "en_US"), measure: measure
+                    )
+                    var what: String {
+                        "\(span) days, \(plotWidth)pt, \(size): \(ticks.map(\.label))"
+                    }
+                    XCTAssertTrue((1...7).contains(ticks.count), what)
+                    XCTAssertEqual(Set(ticks.map(\.label.text)).count, ticks.count, what)
+                    var previousEnd = -CGFloat.infinity
+                    for (date, label) in ticks {
+                        // Where the chart puts the tick, and so the label.
+                        let tick = plotWidth * date.timeIntervalSince(first)
+                            / (Double(span + 1) * 86_400)
+                        XCTAssertEqual(label.position, tick, accuracy: 0.01, what)
+                        let width = measure(label.text)
+                        let start = label.endsAtTick ? tick - width : tick
+                        XCTAssertGreaterThanOrEqual(start, 0, what)
+                        XCTAssertLessThanOrEqual(start + width, plotWidth, what)
+                        XCTAssertGreaterThanOrEqual(start, previousEnd + 8, what)
+                        previousEnd = start + width
+                    }
+                }
+            }
         }
-        XCTAssertFalse(endsAxis(spanning: 0))
-        XCTAssertFalse(endsAxis(spanning: 12))
-        XCTAssertTrue(endsAxis(spanning: 42))
+    }
+
+    private func assertFitted<Value>(
+        _ ticks: [(value: Value, label: AxisLabels.Label)], in plotWidth: CGFloat, _ what: String
+    ) {
+        XCTAssertFalse(ticks.isEmpty, what)
+        XCTAssertEqual(Set(ticks.map(\.label.text)).count, ticks.count, what)
+        var previousEnd = -CGFloat.infinity
+        for (_, label) in ticks {
+            XCTAssertGreaterThanOrEqual(label.frame.lowerBound, max(0, previousEnd + 8), what)
+            XCTAssertLessThanOrEqual(label.frame.upperBound, plotWidth, what)
+            previousEnd = label.frame.upperBound
+        }
+    }
+
+    /// The volume chart's weeks and the time axes of a ride and a workout.
+    func testWeekAndTimeLabelsNeverOverlapRepeatOrLeaveThePlot() {
+        let monday = DashboardData.date("2026-01-05")!
+        for size in [DynamicTypeSize.large, .xLarge, .xxxLarge, .accessibility2, .accessibility5] {
+            let measure = AxisLabels.measure(at: size)
+            for plotWidth: CGFloat in [280, 340, 560, 630] {
+                for count in 1...52 {
+                    let weeks = (0..<count).map {
+                        monday.addingTimeInterval(Double($0) * 7 * 86_400)
+                    }
+                    assertFitted(
+                        DateTicks.weekTicks(
+                            for: weeks, plotWidth: plotWidth,
+                            locale: Locale(identifier: "en_US"), measure: measure
+                        ),
+                        in: plotWidth, "\(count) weeks, \(plotWidth)pt, \(size)"
+                    )
+                }
+                for minutes in stride(from: 1.0, through: 600, by: 7) {
+                    assertFitted(
+                        AxisLabels.pick(
+                            CalendarWorkoutFormatting.chartTimeTicks(upTo: minutes * 60),
+                            strides: [1, 2, 3, 4], in: plotWidth, measure: measure,
+                            position: { plotWidth * CGFloat($0 / (minutes * 60)) },
+                            texts: { $0.map(CalendarWorkoutFormatting.chartTime) }
+                        ),
+                        in: plotWidth, "\(minutes) min, \(plotWidth)pt, \(size)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testWeeksAreNamedByTheirOwnMonday() {
+        let weeks = ["2026-12-07", "2026-12-14", "2026-12-21"].compactMap(DashboardData.date)
+        XCTAssertEqual(
+            DateTicks.weekTicks(
+                for: weeks, plotWidth: 600, locale: Locale(identifier: "en_US"),
+                measure: AxisLabels.measure(at: .large)
+            ).map(\.label.text),
+            ["Dec 7", "Dec 14", "Dec 21"]
+        )
+    }
+
+    func testNoDatesOrNoRoomDrawsNoLabel() {
+        let measure = AxisLabels.measure(at: .large)
+        XCTAssertTrue(DateTicks.ticks(for: [], plotWidth: 300, measure: measure).isEmpty)
+        XCTAssertTrue(labels(spanning: 42, plotWidth: 0).isEmpty)
+        XCTAssertTrue(labels(spanning: 42, plotWidth: 10).isEmpty)
+    }
+
+    /// Fitting is only as good as the measuring: it must agree with SwiftUI.
+    @MainActor func testMeasuredTickWidthsMatchWhatSwiftUIDraws() throws {
+        for size in [DynamicTypeSize.large, .xLarge, .xxxLarge, .accessibility2, .accessibility5] {
+            for text in ["Dec 26", "Nov 2026", "120:00"] {
+                let renderer = ImageRenderer(
+                    content: Text(text).font(.manrope(.tick, .semibold)).fixedSize()
+                        .environment(\.dynamicTypeSize, size)
+                )
+                let drawn = try XCTUnwrap(renderer.uiImage).size.width
+                XCTAssertEqual(
+                    AxisLabels.measure(at: size)(text), drawn, accuracy: 1.5, "\(text) \(size)"
+                )
+            }
+        }
     }
 
     // MARK: - Segments

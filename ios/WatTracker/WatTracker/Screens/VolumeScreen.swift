@@ -320,10 +320,16 @@ private struct VolumeChart: View {
         if points.isEmpty {
             EmptyChart(message: "No weeks in this range")
         } else {
+            let weekStarts = points.map(\.weekStart)
+            let domain = DateTicks.domain(of: weekStarts, barDays: 7)
+                ?? .distantPast ... .distantFuture
             Chart {
                 ForEach(points) { point in
                     BarMark(
-                        x: .value("Week", point.weekStart, unit: .weekOfYear),
+                        x: .value(
+                            "Week", point.weekStart, unit: .weekOfYear,
+                            calendar: DateTicks.calendar
+                        ),
                         y: .value(metric.title, point.value)
                     )
                     .foregroundStyle(metric.color.opacity(0.4))
@@ -342,13 +348,8 @@ private struct VolumeChart: View {
                 }
             }
             .chartYAxisLabel { AxisTitle(metric.unit) }
-            .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
-                    AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                        .font(.manrope(.tick, .semibold))
-                        .foregroundStyle(Palette.muted)
-                }
-            }
+            .chartXScale(domain: domain)
+            .fittedXAxis { DateTicks.weekTicks(for: weekStarts, plotWidth: $0, measure: $1) }
             .chartYAxis { gridYAxis() }
             .frame(minHeight: 230)
             .accessibilityIdentifier("volume-chart")

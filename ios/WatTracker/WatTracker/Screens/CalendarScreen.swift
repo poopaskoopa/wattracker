@@ -821,6 +821,7 @@ private struct CalendarWorkoutProfileChart: View {
     var body: some View {
         let hasFTP = ftp?.isFinite == true && (ftp ?? 0) > 0
         let timeMax = profile.map(\.end).max() ?? 0
+        let timeEnd = max(timeMax, 1)
         let lines = CalendarWorkoutFormatting.outlineNumbers(profile)
         Chart {
             ForEach(profile) { step in
@@ -881,20 +882,12 @@ private struct CalendarWorkoutProfileChart: View {
                     }
             }
         }
-        .chartXAxis {
-            AxisMarks(values: CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax)) { value in
-                AxisValueLabel {
-                    if let seconds = value.as(Double.self) {
-                        Text(CalendarWorkoutFormatting.chartTime(seconds))
-                            .fixedSize()
-                    }
-                }
-                .font(.manrope(.tick, .semibold))
-                .foregroundStyle(Palette.muted)
-            }
-        }
-        // Room for the last label, which is centred on its tick.
-        .chartXScale(domain: 0...max(timeMax, 1), range: .plotDimension(endPadding: 16))
+        .chartXScale(domain: 0...timeEnd)
+        .fittedXAxis(
+            CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax),
+            upTo: timeEnd,
+            text: CalendarWorkoutFormatting.chartTime
+        )
         .chartXAxisLabel(alignment: .center) { AxisTitle("Time (mm:ss)") }
         .chartYAxis { gridYAxis() }
         .chartYAxisLabel { AxisTitle(hasFTP ? "Power (W)" : "Target (% FTP)") }

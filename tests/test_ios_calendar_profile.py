@@ -32,9 +32,8 @@ def test_calendar_chart_formats_time_axis_labels_without_changing_seconds_data()
     chart = source.split("private struct CalendarWorkoutProfileChart", 1)[1].split(
         "private struct CalendarActivityRow", 1
     )[0]
-    assert ".chartXAxis {" in chart
-    assert "AxisValueLabel {" in chart
-    assert "Text(CalendarWorkoutFormatting.chartTime(seconds))" in chart
+    assert ".fittedXAxis(" in chart
+    assert "text: CalendarWorkoutFormatting.chartTime\n" in chart
     assert '.chartXAxisLabel(alignment: .center) { AxisTitle("Time (mm:ss)") }' in chart
     assert 'x: .value("Time", step.start)' in chart
     assert 'x: .value("Time", step.end)' in chart
@@ -55,4 +54,5 @@ def test_calendar_chart_uses_explicit_whole_minute_ticks():
         "private struct CalendarActivityRow", 1
     )[0]
     assert r"let timeMax = profile.map(\.end).max() ?? 0" in chart
-    assert "AxisMarks(values: CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax))" in chart
+    axis = chart.split(".fittedXAxis(", 1)[1]
+    assert axis.lstrip().startswith("CalendarWorkoutFormatting.chartTimeTicks(upTo: timeMax)")

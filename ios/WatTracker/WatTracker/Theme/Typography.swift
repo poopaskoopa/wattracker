@@ -24,6 +24,24 @@ enum Manrope: String, CaseIterable {
             ?? .systemFont(ofSize: size.points)
         return UIFontMetrics(forTextStyle: size.uiTextStyle).scaledFont(for: font)
     }
+
+    /// The font `Font.manrope` draws with at one Dynamic Type size, tabular
+    /// digits included, for measuring text before it is laid out.
+    func uiFont(_ size: TypeSize, at dynamicTypeSize: DynamicTypeSize) -> UIFont {
+        let font = UIFont(name: rawValue, size: size.points)
+            ?? .systemFont(ofSize: size.points)
+        let scaled = UIFontMetrics(forTextStyle: size.uiTextStyle).scaledFont(
+            for: font,
+            compatibleWith: UITraitCollection(
+                preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize)
+            )
+        )
+        let tabular = scaled.fontDescriptor.addingAttributes([.featureSettings: [[
+            UIFontDescriptor.FeatureKey.type: kNumberSpacingType,
+            UIFontDescriptor.FeatureKey.selector: kMonospacedNumbersSelector,
+        ]]])
+        return UIFont(descriptor: tabular, size: scaled.pointSize)
+    }
 }
 
 /// The desktop type scale (`--fs-*`, at the web's 16px root size).
