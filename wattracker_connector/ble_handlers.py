@@ -42,7 +42,8 @@ UNATTENDED_IDLE_S = 300.0
 #
 # From a connect or scan arriving to its answer. The server stops listening at
 # 60s, so nothing slower would have been of use to it. Four sensors that each
-# need a second try still fit.
+# need a second try still fit. A connect and the ble.prepare that follows it
+# share this, as they were one request once.
 RADIO_LIMIT_S = 55.0
 # How long a call that was cancelled may take to stop.
 CANCEL_LIMIT_S = 2.0
@@ -75,6 +76,7 @@ class BleState:
         # is under way also outdates it: see ``outdate``.
         self.radio = asyncio.Lock()
         self.attempt = 0
+        self.began = 0.0  # when the connect that made ``conn`` arrived
         self._outdated: Optional[asyncio.Future] = None
         # Connections nobody wanted by the time they were made. They wait here
         # for the next time the radio is let go of: a trainer cannot be told to
@@ -307,8 +309,12 @@ def build_ble_handlers(
         name: str = "Ride",
         ftp: float = 0.0,
         workout_id: Optional[int] = None,
+        prepare: bool = True,
     ) -> dict:
         """Connect the sensors and begin recording.
+
+        With ``prepare=False`` the trainer is sent nothing until ble.prepare. A
+        server that does not say so has never heard of that, and will not ask.
 
         The server sends the ride's identity along with the request - start
         time, name, FTP, plan workout - so that if the link dies mid-ride this
@@ -320,20 +326,20 @@ def build_ble_handlers(
         """
         began = asyncio.get_running_loop().time()
         attempt = state.outdate()
+        options: dict = {"timeout": timeout}
+        if selected is not None:
+            options["selected"] = selected
+        if not prepare:
+            options["prepare"] = False
         async with state.radio:
             if attempt == state.attempt:
                 await state._teardown()
             if attempt != state.attempt:
                 raise RuntimeError("the connection was cancelled")
             conn = await state.use_radio(
-                bledevices.connect_sensors(timeout=timeout)
-                if selected is None
-                else bledevices.connect_sensors(
-                    timeout=timeout, selected=selected
-                ),
-                began,
+                bledevices.connect_sensors(**options), began
             )
-            state.conn = conn
+            state.conn, state.began = conn, began
             if started_at:
                 state.buffer.start(started_at, name, ftp, workout_id)
                 state.ride = {
@@ -342,6 +348,26 @@ def build_ble_handlers(
                 }
                 state.claimed = True
             state.sampler = asyncio.create_task(_sample_loop())
+        return {"devices": _describe(conn), "errors": conn.get("errors", [])}
+
+    async def ble_prepare() -> dict:
+        """Take control of the trainer the last ble.connect left alone.
+
+        Whatever outdates a connect outdates this too. The trainer is then
+        given no further command but, if it had one, a stop. The ride never
+        began, so nothing recorded so far is kept.
+        """
+        conn, attempt = state.conn, state.attempt
+        async with state.radio:
+            if conn is None or conn is not state.conn or attempt != state.attempt:
+                raise RuntimeError("the connection was cancelled")
+            try:
+                await state.use_radio(
+                    bledevices.prepare_trainer(conn), state.began
+                )
+            except BaseException:
+                state.buffer.discard()
+                raise
         return {"devices": _describe(conn), "errors": conn.get("errors", [])}
 
     async def ble_catchup(since: int = 0) -> dict:
@@ -511,6 +537,7 @@ def build_ble_handlers(
         "ble.available": ble_available,
         "ble.scan": ble_scan,
         "ble.connect": ble_connect,
+        "ble.prepare": ble_prepare,
         "ble.catchup": ble_catchup,
         "ble.set_erg": ble_set_erg,
         "ble.disconnect": ble_disconnect,

@@ -944,7 +944,7 @@ def _patch_real_ride(monkeypatch, trainer, power_script):
     if trainer is not None:
         names["trainer"] = "FakeKickr"
 
-    async def fake_connect(timeout=6.0):
+    async def fake_connect(timeout=6.0, prepare=True):
         return {
             "trainer": trainer, "power_source": ps, "hr_source": hr,
             "clients": [], "names": names,
@@ -1096,7 +1096,7 @@ def test_ride_ws_awaits_ftms_commands_and_stops_before_disconnect(
         requested_sleeps.append(delay)
         await real_sleep(0)
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         connected_trainers.append(trainer)
@@ -1154,7 +1154,7 @@ def test_ride_ws_target_rejection_reports_erg_off_without_aborting(
     hardware = _AckingFtmsClient(results={0x05: 0x04})
     connected_trainers = []
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         connected_trainers.append(trainer)
@@ -1216,7 +1216,7 @@ def _run_erg_failure_ride(client, monkeypatch, hardware, powers):
     from wattracker import server as servermod
     from wattracker.ble.devices import BleakTrainer, SimulatedPowerSource
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         return {
@@ -1387,7 +1387,7 @@ def test_ride_ws_reports_failed_sensor_roles_without_stopping_the_ride(
         "Characteristic 00002a5b-0000-1000-8000-00805f9b34fb was not found!"
     )
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": SimulatedPowerSource(
@@ -1564,7 +1564,7 @@ def test_ride_ws_refusal_says_which_sensor_failed_and_why(client, monkeypatch):
         "Characteristic 00002a63-0000-1000-8000-00805f9b34fb was not found!"
     )
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": None,
@@ -1604,7 +1604,7 @@ def test_ride_ws_real_path_no_devices(client, monkeypatch):
 
     _register(client)
 
-    async def fake_connect(timeout=6.0):
+    async def fake_connect(timeout=6.0, prepare=True):
         return {"trainer": None, "power_source": None, "hr_source": None,
                 "clients": [], "names": {}}
 
@@ -1623,7 +1623,7 @@ def test_ride_ws_propagates_exact_explicit_sensor_selection(client, monkeypatch)
     _register(client)
     captured = []
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         captured.append(selected)
         return {
             "trainer": None,
@@ -1676,7 +1676,7 @@ def test_ride_ws_prepare_streams_and_auto_starts_on_power(client, monkeypatch):
     _register(client)
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([150, 150, 150, 150, 0, 0, 0, 0]),
@@ -1737,7 +1737,7 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
 
     connecting = asyncio.Event()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         connecting.set()
         await asyncio.sleep(0.05)
         return {
@@ -1858,7 +1858,7 @@ def test_ride_ws_prepared_actions_toggle_erg_and_disconnect_one_device(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(servermod.bledevices, "bluetooth_available", lambda: (True, "ok"))
@@ -1941,7 +1941,7 @@ def test_ride_ws_last_ride_device_disconnect_ends_session_and_releases_clients(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(
@@ -2004,7 +2004,7 @@ def test_ride_ws_active_actions_toggle_erg_and_validate_disconnect(
     _register(client)
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([150] * 100),
@@ -2045,7 +2045,7 @@ def test_ride_ws_erg_action_reports_unavailable_without_trainer(
 
     _register(client)
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": SimulatedPowerSource([0]),
@@ -2103,7 +2103,7 @@ def test_ride_ws_close_before_pedaling_does_not_save_activity(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([0]),
@@ -2149,7 +2149,7 @@ def test_ride_ws_inactivity_disconnects_without_saving_never_started_ride(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {"trainer": trainer, "power_source": SimulatedPowerSource([0]),
                 "hr_source": None, "clients": [ble_client],
                 "names": {"power": "Pedals"}, "errors": []}
@@ -2219,7 +2219,7 @@ def test_ride_ws_base_exception_finalizes_active_ride_and_cleans_every_client(
 
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": CancellingPower(),
@@ -2288,7 +2288,7 @@ def test_ride_ws_close_during_start_countdown_never_saves_activity(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {"trainer": trainer, "power_source": SimulatedPowerSource([150]),
                 "hr_source": None, "clients": [ble_client],
                 "names": {"power": "Pedals"}, "errors": []}
@@ -2512,7 +2512,7 @@ def test_ride_ws_intensity_nudge_raises_the_target_and_survives_bad_input(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(
@@ -2599,7 +2599,7 @@ def test_ride_ws_intensity_nudge_is_refused_during_a_ramp_test(client, monkeypat
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(

@@ -41,6 +41,10 @@ BLE_VALUE_STALE_S = 3.0
 # hanging the WebSocket forever.
 CONNECT_TIMEOUT_S = 10.0
 CONNECT_RETRY_DELAY_S = 0.25
+# How long ``prepare_trainer`` lets a trainer take. One that answers at all does
+# so within seconds, but the system may first ask the rider to allow pairing. A
+# connector stops sooner, at its own RADIO_LIMIT_S.
+PREPARE_LIMIT_S = 55.0
 SCAN_ATTEMPTS = 2
 
 
@@ -486,6 +490,9 @@ class BleakTrainer(Trainer):
         self._tasks: Set[asyncio.Task] = set()
         self._erg_available = False
         self._erg_enabled = False
+        # Whether anything has been written to the control point. Until then
+        # the trainer is not ours, and there is nothing to stop.
+        self._commanded = False
         self.last_response: Optional[dict] = None
         self.last_error: Optional[str] = None
 
@@ -540,6 +547,11 @@ class BleakTrainer(Trainer):
         a multi-step operation (e.g. enable ERG: request-control -> start ->
         set-target) keeps that operation atomic, so a concurrent command such as
         set-target-power cannot interleave between the handshake steps.
+
+        A cancelled caller first waits for the answer to a command already
+        written, for as long as the trainer may take to give it: a trainer
+        still busy with one command can refuse the next, and that one is
+        usually the stop.
         """
         request_op = payload[0]
         await self._ensure_notify()
@@ -547,13 +559,31 @@ class BleakTrainer(Trainer):
         response = loop.create_future()
         self._pending_op = request_op
         self._pending_response = response
-        try:
+        written = False
+
+        async def exchange() -> dict:
+            nonlocal written
+            written = self._commanded = True
             await self._client.write_gatt_char(
                 FITNESS_MACHINE_CONTROL_POINT, payload, response=True
             )
-            result = await asyncio.wait_for(
+            return await asyncio.wait_for(
                 response, timeout=self._response_timeout_s
             )
+
+        task = asyncio.ensure_future(exchange())
+        try:
+            await asyncio.wait({task})
+            result = task.result()
+        except asyncio.CancelledError:
+            try:
+                if written:
+                    await asyncio.wait({task}, timeout=self._response_timeout_s)
+            finally:
+                if task.done() and not task.cancelled():
+                    task.exception()  # nobody is left to hear of it
+                task.cancel()
+            raise
         except asyncio.TimeoutError as exc:
             message = f"FTMS {what} timed out waiting for acknowledgement"
             self.last_error = message
@@ -615,7 +645,10 @@ class BleakTrainer(Trainer):
             raise
 
     async def async_stop(self) -> None:
-        await self._procedure(encode_stop(), "stop")
+        """Stop the trainer, unless it was never told to do anything."""
+        async with self._procedure_lock:
+            if self._commanded:
+                await self._procedure_locked(encode_stop(), "stop")
         self._erg_enabled = False
 
     async def async_disable_erg(self) -> None:
@@ -726,6 +759,7 @@ async def connect_sensors(
     timeout: float = 6.0,
     selected: Optional[dict] = None,
     retry_delay: Optional[float] = None,
+    prepare: bool = True,
 ) -> dict:
     """Connect selected sensors, or auto-discover the first sensor per role.
 
@@ -736,6 +770,9 @@ async def connect_sensors(
     unavailable. ``selected`` maps ``power`` to zero or more opaque addresses
     and ``trainer`` / ``hr`` / ``cadence`` to zero or one. Explicit addresses are never
     replaced with a different discovered device.
+
+    With ``prepare=False`` the trainer is connected but sent no command. Pass
+    the result to ``prepare_trainer`` before giving it a target.
     """
     ok, reason = bleak_available()
     if not ok:
@@ -779,7 +816,7 @@ async def connect_sensors(
     out = {"trainer": None, "power_source": None, "cadence_source": None,
            "hr_source": None,
            "clients": [], "clients_by_address": clients, "bindings": {},
-           "names": {}, "errors": []}
+           "names": {}, "errors": [], "unprepared": []}
     power_sources = []
     power_names = []
     cadence_sources = []
@@ -836,7 +873,10 @@ async def connect_sensors(
                 try:
                     if role == "trainer":
                         trainer = BleakTrainer(client)
-                        await trainer.prepare()
+                        if prepare:
+                            await trainer.prepare()
+                        else:
+                            out["unprepared"].append(addr)
                         out["trainer"] = trainer
                         out["names"][role] = dev["name"]
                         out["bindings"].setdefault(
@@ -878,7 +918,7 @@ async def connect_sensors(
                             addr, {"name": dev["name"], "roles": {}}
                         )["roles"][role] = cadence
                 except Exception as e:  # role setup failed: keep the others working
-                    message = f"Could not set up {role} sensor {dev['name']} ({addr}): {e}"
+                    message = _setup_failure(role, dev["name"], addr, e)
                     log.warning(message)
                     out["errors"].append(message)
     except BaseException:
@@ -924,6 +964,57 @@ async def connect_sensors(
         if out["power_source"] is None:
             out["power_source"] = out["cadence_source"]
     return out
+
+
+def _setup_failure(role: str, name: str, address: str, reason) -> str:
+    return f"Could not set up {role} sensor {name} ({address}): {reason}"
+
+
+async def prepare_trainer(conn: dict) -> None:
+    """Take control of the trainer ``connect_sensors(prepare=False)`` left.
+
+    Does nothing if there is none. A trainer that fails is dropped from
+    ``conn`` and named in its errors, just as if ``connect_sensors`` had tried;
+    the other sensors carry on. If this is cancelled the trainer stays in
+    ``conn``, because it may have to be stopped.
+    """
+    addresses, conn["unprepared"] = conn.get("unprepared") or [], []
+    for address in addresses:
+        binding = conn["bindings"][address]
+        trainer = binding["roles"]["trainer"]
+        try:
+            await asyncio.wait_for(trainer.prepare(), PREPARE_LIMIT_S)
+        except Exception as e:
+            message = _setup_failure(
+                "trainer", binding["name"], address,
+                str(e) or "it did not answer",
+            )
+            log.warning(message)
+            # Where connect_sensors would have put it: trainers come first.
+            conn["errors"].insert(0, message)
+            await _drop_trainer(conn, address)
+
+
+async def _drop_trainer(conn: dict, address: str) -> None:
+    binding = conn["bindings"][address]
+    del binding["roles"]["trainer"]
+    conn["trainer"] = None
+    conn["names"].pop("trainer", None)
+    for other in conn["bindings"].values():
+        if "trainer" in other["roles"]:
+            conn["trainer"] = other["roles"]["trainer"]
+            conn["names"]["trainer"] = other["name"]
+    if binding["roles"]:
+        return
+    # Nothing else uses this device, so let another app have it.
+    client = conn["clients_by_address"][address]
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    del conn["bindings"][address]
+    del conn["clients_by_address"][address]
+    conn["clients"].remove(client)
 
 
 def _rebuild_connection_roles(conn: dict) -> None:

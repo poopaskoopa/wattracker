@@ -431,6 +431,7 @@ class Connector:
                 # A server that restarted, or gave this ride up, has no other
                 # way to know that a file transfer now would cost samples.
                 rpc.RECORDING_HEADER: "1" if self.ble.riding else "0",
+                rpc.PREPARES_HEADER: "1",
             },
             max_size=rpc.MAX_FRAME_BYTES,
             open_timeout=_HELLO_TIMEOUT_S,

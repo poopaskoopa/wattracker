@@ -317,6 +317,7 @@ class _AnsweringSession:
         self.devices = devices
         self.errors = errors or []
         self.ble_sink = None
+        self.prepares = False
         self.calls = []
 
     async def call(self, method, params=None, *, timeout=None, on_late=None):

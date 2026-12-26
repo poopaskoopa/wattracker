@@ -860,7 +860,7 @@ def test_revoking_closes_a_hardware_ride_socket_that_is_already_open(
     uid, token = _paired(client)
     device_id = connectorauth.list_devices(uid)[0]["id"]
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": SimulatedTrainer(),
             "power_source": SimulatedPowerSource([180]),

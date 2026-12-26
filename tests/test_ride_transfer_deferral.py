@@ -94,7 +94,7 @@ class Rider:
             self.client, self.uid, self.home,
             radio=FakeRadio() if radio else None)
         if says is not None:
-            attached.headers = {rpc.RECORDING_HEADER: says}
+            attached.headers[rpc.RECORDING_HEADER] = says
         for method in ("activities.list", "activities.read"):
             attached._handlers[method] = self._watched(
                 method, attached._handlers[method])
@@ -1004,7 +1004,7 @@ class _FirstTimeStuck(FakeRadio):
             self.stuck = None
             await _never()
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
         await self._maybe("connect")
         return {**await super().connect_sensors(), "clients": [self]}
 
@@ -1956,7 +1956,7 @@ class _SlowRadio(FakeRadio):
         self.stubborn = False
         self.disconnecting = None
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
         self.connects += 1
         number, stubborn = self.connects, self.stubborn
         while not self.may_connect.is_set():

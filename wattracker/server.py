@@ -6010,6 +6010,7 @@ def create_app() -> FastAPI:
             peer=peer,
             loop=asyncio.get_running_loop(),
             closer=_hang_up,
+            prepares=websocket.headers.get(rpc.PREPARES_HEADER) == "1",
         )
         recording = websocket.headers.get(rpc.RECORDING_HEADER)
         transfergate.connector_said(
@@ -6627,8 +6628,9 @@ def create_app() -> FastAPI:
 
         if not sim:
             # Real hardware: connect sensors, put the trainer in ERG (Request
-            # Control + Start inside prepare), then poll in real time. A ride
-            # without an FTMS trainer still works read-only (power/HR display).
+            # Control + Start inside prepare_trainer), then poll in real time.
+            # A ride without an FTMS trainer still works read-only (power/HR
+            # display).
             conn = None
             controller = None
             abnormal_cleanup = False
@@ -6672,11 +6674,22 @@ def create_app() -> FastAPI:
                                     on_late=connect_ended,
                                 )
                             elif selected is None:
-                                conn = await bledevices.connect_sensors()
+                                conn = await bledevices.connect_sensors(
+                                    prepare=False
+                                )
                             else:
                                 conn = await bledevices.connect_sensors(
-                                    selected=selected
+                                    selected=selected, prepare=False
                                 )
+                        # Connecting commands nothing. Whoever stopped or left
+                        # by now has a trainer that was never touched, and one
+                        # who does so from here on has it stopped again.
+                        page.check()
+                        await page.unless_over(
+                            remote_ble.prepare_trainer(ble_session, conn)
+                            if ble_session is not None
+                            else bledevices.prepare_trainer(conn)
+                        )
                     page.check()
                 except (_PageClosed, _RideStopped):
                     raise

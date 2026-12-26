@@ -169,6 +169,7 @@ class _LoopbackSession:
         self.label = label
         self.handlers = handlers
         self.ble_sink = None
+        self.prepares = False
         self.closed = False
         self.calls = []
 

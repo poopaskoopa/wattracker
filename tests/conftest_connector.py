@@ -142,7 +142,7 @@ class FakeRadio:
     async def scan(self, timeout=5.0, attempts=2):
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": self,
             "power_source": self,
@@ -161,6 +161,9 @@ class FakeRadio:
                       "hr": "FakeHRM"},
             "errors": [],
         }
+
+    async def prepare_trainer(self, conn):
+        self.erg_enabled = True
 
     async def disconnect_sensor(self, conn, address):
         return conn
@@ -193,7 +196,9 @@ class _Attached:
         self._token = token
         self._handlers = handlers
         self._radio = radio
-        self.headers = {}  # more of what this connector says as it dials in
+        # What this connector says of itself as it dials in. Without this
+        # header it is an older one, which prepares the trainer as it connects.
+        self.headers = {rpc.PREPARES_HEADER: "1"}
         self._ws = None
         self._connector = None
 

@@ -219,6 +219,9 @@ class RemoteConnection(dict):
         super().__init__(**fields)
         self.resolve_session = resolve_session
         self.sink = sink
+        # Set while the trainer is connected but not under control: the
+        # monotonic time by which ``prepare_trainer`` has to be done.
+        self.prepare_by: Optional[float] = None
 
     @property
     def live_session(self):
@@ -334,6 +337,16 @@ def _sources_from_devices(devices: List[dict], sink: RemoteSampleSink, resolve):
     return trainer, power_source, cadence_source, hr_source
 
 
+def _devices_from(result: dict) -> List[dict]:
+    """The connector's device rows, with every field there and a string."""
+    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
+    for d in devices:
+        d["address"] = str(d.get("address") or "")
+        d["name"] = str(d.get("name") or d["address"] or "(unknown)")
+        d["roles"] = [str(r) for r in (d.get("roles") or [])]
+    return devices
+
+
 async def connect_sensors(
     session,
     timeout: float = 6.0,
@@ -356,19 +369,19 @@ async def connect_sensors(
 
     Giving up on this call does not stop the connector: it may still connect,
     and record. ``on_late`` hears how that ended, as in ``RpcPeer.call``.
+
+    The trainer is sent no command yet: call ``prepare_trainer`` for that. Only
+    a connector too old to wait commands it at once (``rpc.PREPARES_HEADER``).
     """
     resolve = resolve_session or (lambda: session)
+    prepare_by = time.monotonic() + _CONNECT_TIMEOUT_S
+    params = {"timeout": timeout, "selected": selected, **(ride or {})}
+    if session.prepares:
+        params["prepare"] = False
     result = await session.call(
-        "ble.connect",
-        {"timeout": timeout, "selected": selected, **(ride or {})},
-        timeout=_CONNECT_TIMEOUT_S, on_late=on_late,
+        "ble.connect", params, timeout=_CONNECT_TIMEOUT_S, on_late=on_late,
     ) or {}
-    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
-    for d in devices:
-        d["address"] = str(d.get("address") or "")
-        d["name"] = str(d.get("name") or d["address"] or "(unknown)")
-        d["roles"] = [str(r) for r in (d.get("roles") or [])]
-
+    devices = _devices_from(result)
     sink = RemoteSampleSink()
     trainer, power_source, cadence_source, hr_source = _sources_from_devices(
         devices, sink, resolve
@@ -391,9 +404,29 @@ async def connect_sensors(
         errors=[str(e) for e in (result.get("errors") or [])],
         devices=devices,
     )
+    if session.prepares and trainer is not None:
+        conn.prepare_by = prepare_by
     # So the connector's ble.sample events know where to land.
     session.ble_sink = sink
     return conn
+
+
+async def prepare_trainer(session, conn: RemoteConnection) -> None:
+    """Take control of the trainer; mirrors devices.prepare_trainer.
+
+    ``session`` is the one ``conn`` was made through: a connector that dropped
+    since has let go of the radio, or may be another machine. Does nothing if
+    there is no trainer, or an older connector has prepared it already. Has
+    only the time the connect left of ``_CONNECT_TIMEOUT_S``.
+    """
+    prepare_by, conn.prepare_by = conn.prepare_by, None
+    if prepare_by is None:
+        return
+    result = await session.call(
+        "ble.prepare", timeout=max(0.0, prepare_by - time.monotonic())
+    ) or {}
+    _rebind(conn, _devices_from(result))
+    conn["errors"] = [str(e) for e in (result.get("errors") or [])]
 
 
 async def resume_ride(conn: RemoteConnection) -> "tuple[List[tuple], bool]":
@@ -444,12 +477,12 @@ async def disconnect_sensor(conn: RemoteConnection, address: str) -> RemoteConne
     result = await conn.session.call(
         "ble.disconnect", {"address": address}
     ) or {}
-    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
-    for d in devices:
-        d["address"] = str(d.get("address") or "")
-        d["name"] = str(d.get("name") or d["address"])
-        d["roles"] = [str(r) for r in (d.get("roles") or [])]
+    _rebind(conn, _devices_from(result))
+    return conn
 
+
+def _rebind(conn: RemoteConnection, devices: List[dict]) -> None:
+    """Have ``conn`` consist of just these devices."""
     trainer, power_source, cadence_source, hr_source = _sources_from_devices(
         devices, conn.sink, conn.resolve_session
     )
@@ -463,4 +496,3 @@ async def disconnect_sensor(conn: RemoteConnection, address: str) -> RemoteConne
     }
     conn["names"] = _names_from_devices(devices)
     conn["devices"] = devices
-    return conn

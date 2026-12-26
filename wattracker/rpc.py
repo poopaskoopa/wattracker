@@ -67,6 +67,17 @@ WS_REDIAL = 4410
 # anything can be asked of the connection. Absent from an older connector.
 RECORDING_HEADER = "X-Wattracker-Recording"
 
+# Handshake header in which a connector says ("1") that it can connect a
+# trainer without commanding it: it takes ``prepare`` on ble.connect, and has
+# ble.prepare. That is what lets a rider stop a ride while it is connecting and
+# have the trainer left alone.
+#
+# Both ends have to know it. An older connector does not send it, and is not
+# asked: it takes control of the trainer inside ble.connect, before the server
+# can tell it about a stop, and is then told to let go. An older server ignores
+# it and never sends ``prepare``, so the connector does the same for it.
+PREPARES_HEADER = "X-Wattracker-Prepares"
+
 
 class RpcError(RuntimeError):
     """The far end reported that it could not do what was asked."""
