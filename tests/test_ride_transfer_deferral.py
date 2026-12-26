@@ -919,6 +919,32 @@ def test_no_answer_counts_while_a_connect_is_unanswered():
     asyncio.run(scenario())
 
 
+def test_no_ride_connects_while_an_earlier_connect_is_unanswered():
+    """An older connector would run both, and either could end up recording."""
+    async def scenario():
+        first, second = transfergate.RideHold(), transfergate.RideHold()
+        await first.acquire(1)
+        await second.acquire(1)
+        with pytest.raises(rpc.ConnectorTimeout):
+            async with first.radio():
+                with first.connecting() as ended:
+                    raise rpc.ConnectorTimeout("late")
+        first.release()
+        got = asyncio.Event()
+
+        async def connect():
+            async with second.radio(lambda turn: turn):
+                got.set()
+
+        task = asyncio.create_task(connect())
+        await asyncio.sleep(0.05)
+        assert not got.is_set()
+        ended({"result": {}})
+        await asyncio.wait_for(task, 1.0)
+
+    asyncio.run(scenario())
+
+
 # ------------------------------------------------- stop before the ride starts
 _NOT_STARTED = "not_started"
 
