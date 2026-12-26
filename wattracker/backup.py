@@ -21,7 +21,9 @@ import logging
 import os
 import re
 import sqlite3
-from typing import Dict, List, Optional
+import tempfile
+import time
+from typing import Callable, Dict, List, Optional
 
 from .config import app_data_dir, db_path
 from .config import _restrict  # owner-only chmod (POSIX) / ACL (Windows)
@@ -44,6 +46,7 @@ _FILENAME_RE = re.compile(
     r"^wattracker-(\d{8})-(\d{6})-(daily|manual|pre-migration|pre-restore)\.db$"
 )
 _TS_FMT = "%Y%m%d-%H%M%S"
+_TEMP_PREFIX = ".wattracker-backup-"
 
 
 def backups_dir() -> str:
@@ -73,37 +76,86 @@ def create_backup(reason: str, src_path: Optional[str] = None) -> str:
     SQLite's backup API so WAL-resident committed data is included. ``prune`` is
     run afterward to enforce the per-reason retention caps.
     """
+    _check_reason(reason)
+    src = sqlite3.connect(src_path or db_path())
+    try:
+        dest = snapshot(src, reason)
+    finally:
+        src.close()
+    prune()
+    return dest
+
+
+def _check_reason(reason: str) -> None:
     if reason not in RETENTION:
         raise ValueError(
             f"unknown backup reason {reason!r}; expected one of "
             f"{sorted(RETENTION)}"
         )
-    src_path = src_path or db_path()
+
+
+def snapshot(
+    src: sqlite3.Connection,
+    reason: str,
+    progress: Optional[Callable[[int, int, int], object]] = None,
+) -> str:
+    """Copy ``src`` into a new backup file and return its path. Does not prune.
+
+    The copy is written under a temporary name that ``list_backups`` ignores and
+    renamed once complete, so an interrupted copy is never offered for restore.
+    ``progress`` is passed on to ``sqlite3.Connection.backup``.
+    """
+    _check_reason(reason)
     when = utc_now()
-    # A same-second collision (e.g. two backups within one second) would
-    # otherwise overwrite; bump the timestamp forward a second until the name is
-    # free so every backup stays a distinct, pattern-parseable file.
-    while True:
-        dest = os.path.join(
-            backups_dir(), f"wattracker-{when.strftime(_TS_FMT)}-{reason}.db"
-        )
-        if not os.path.exists(dest):
-            break
-        when += _dt.timedelta(seconds=1)
-    src = sqlite3.connect(src_path)
+    folder = backups_dir()
+    remove_stale_temp(folder, _TEMP_PREFIX)
+    fd, temp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".tmp", dir=folder)
+    os.close(fd)
     try:
-        dst = sqlite3.connect(dest)
+        dst = sqlite3.connect(temp)
         try:
-            src.backup(dst)
+            src.backup(dst, progress=progress)
         finally:
             dst.close()
-    finally:
-        src.close()
-    # A backup is a full copy of the DB (password hashes, encrypted creds) - keep
-    # it owner-only.
-    _restrict(dest, 0o600)
-    prune()
+        # A backup is a full copy of the DB (password hashes, encrypted creds) -
+        # keep it owner-only.
+        _restrict(temp, 0o600)
+        # A same-second collision (e.g. two backups within one second) would
+        # otherwise overwrite; bump the timestamp forward a second until the
+        # name is free so every backup stays a distinct, pattern-parseable file.
+        while True:
+            dest = os.path.join(
+                folder, f"wattracker-{when.strftime(_TS_FMT)}-{reason}.db"
+            )
+            if not os.path.exists(dest):
+                break
+            when += _dt.timedelta(seconds=1)
+        os.rename(temp, dest)
+    except BaseException:
+        for path in (temp, temp + "-journal"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
     return dest
+
+
+def remove_stale_temp(folder: str, prefix: str) -> None:
+    """Delete temp files that a killed run left in ``folder``.
+
+    Only ones untouched for an hour: a younger one may belong to a backup or
+    restore that is still running.
+    """
+    for name in os.listdir(folder):
+        if not name.startswith(prefix):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if time.time() - os.path.getmtime(path) > 3600:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def list_backups() -> List[dict]:
@@ -137,9 +189,11 @@ def list_backups() -> List[dict]:
     return out
 
 
-def prune() -> List[str]:
+def prune(protect: Optional[str] = None) -> List[str]:
     """Enforce per-reason retention caps, deleting the oldest excess backups.
 
+    ``protect`` is a ``list_backups`` path this pass must not delete, whatever
+    its age. It is only spared, not exempted: a later prune may still remove it.
     Returns the list of deleted paths.
     """
     by_reason: Dict[str, List[dict]] = {}
@@ -149,6 +203,8 @@ def prune() -> List[str]:
     for reason, items in by_reason.items():
         keep = RETENTION.get(reason, 0)
         for b in items[keep:]:
+            if b["path"] == protect:
+                continue
             try:
                 os.remove(b["path"])
                 deleted.append(b["path"])
