@@ -1745,10 +1745,12 @@ class _SlowRadio(FakeRadio):
     def __init__(self):
         super().__init__()
         self.under_way, self.most, self.let_go = 0, 0, 0
+        self.connects = 0
         self.may_connect = asyncio.Event()
 
     async def connect_sensors(self, timeout=6.0, selected=None):
         self.under_way += 1
+        self.connects += 1
         self.most = max(self.most, self.under_way)
         await self.may_connect.wait()
         self.under_way -= 1
@@ -1845,6 +1847,6 @@ def test_a_connect_still_queued_as_the_link_goes_starts_no_ride(
         letting_go.set()
         with pytest.raises(RuntimeError, match="cancelled"):
             await second
-        assert not state.riding
+        assert not state.riding and radio.connects == 1
 
     _at_the_connector(tmp_path, monkeypatch, scenario)
