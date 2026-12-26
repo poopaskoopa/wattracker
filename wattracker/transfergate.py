@@ -11,7 +11,11 @@ are gone for good. A postponed transfer costs nothing, so the ride wins:
 * ``RideHold.acquire`` is taken before a ride touches the connector. It stops
   new transfers at once, gives one already on the wire a few seconds to finish,
   and then drops the connection: that is the only way to take a half-sent frame
-  back, and the connector redials with a clear socket.
+  back, and the connector redials with a clear socket. Any other ride that
+  starts before it has redialled waits for it too.
+* ``RideHold.radio`` lets one ride at a time connect or let go of the radio.
+  The connector has one, and connecting takes it from whoever had it, so a ride
+  may only let go while it is still the last one that connected.
 
 The state is kept per user, not on ``ConnectorSession``, because a reconnect in
 the middle of a ride brings a new session. When this server gives a ride up
@@ -25,7 +29,10 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from contextlib import asynccontextmanager, contextmanager
+from typing import (
+    AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple,
+)
 
 from . import connectorhub
 from .rpc import WS_REDIAL
@@ -38,6 +45,9 @@ TRANSFER_GRACE_S = 10.0
 # How long it then waits for the connector to redial. The connector's own close
 # timeout on a clogged socket is 10s, plus its first backoff and a handshake.
 REDIAL_WAIT_S = 30.0
+# How long a starting ride waits for another to finish connecting the radio or
+# letting go of it.
+RADIO_WAIT_S = 30.0
 # The longest a returned connector goes on recording a ride no server claims:
 # its CLAIM_TIMEOUT_S (90s) and the time to release the radio and upload.
 UNCONFIRMED_MAX_S = 120.0
@@ -54,6 +64,11 @@ class _State:
         self.expiry: Optional[asyncio.TimerHandle] = None
         self.transfers: set = set()     # sent, and not yet answered
         self.owed = False               # a scan was refused
+        # Set while a connector that ``acquire`` cut off has yet to redial:
+        # the time by which it should have.
+        self.redial_by: Optional[float] = None
+        self.radio = asyncio.Lock()     # held to connect or let go of it
+        self.rider: Optional["RideHold"] = None  # who last connected it
         self.waiters: List[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
     @property
@@ -149,7 +164,7 @@ class RideHold:
         with _lock:
             state = _state(user_id)
             state.holds.add(self)
-            busy = bool(state.transfers)
+            busy = bool(state.transfers) or _redial_due(state)
         if not busy:
             return True
         if on_wait is not None:
@@ -160,7 +175,7 @@ class RideHold:
                 return not state.transfers
 
         if await _wait_for(state, idle, TRANSFER_GRACE_S):
-            return True
+            return await self._redialled(state)
         log.warning(
             "an activity transfer for user %s is still running after %.0fs; "
             "dropping the connection so the ride can start",
@@ -168,10 +183,80 @@ class RideHold:
         )
         session = connectorhub.get(user_id)
         if session is not None:
+            with _lock:
+                state.redial_by = time.monotonic() + REDIAL_WAIT_S
             session.close("cleared for a ride", code=WS_REDIAL)
-        return await _wait_for(
-            state, lambda: connectorhub.is_attached(user_id), REDIAL_WAIT_S
-        )
+        return await self._redialled(state)
+
+    @staticmethod
+    async def _redialled(state: _State) -> bool:
+        """False if a connector we cut off, for any ride, is not back in time.
+
+        True as well when none was cut off, whether or not one is attached.
+        """
+        def back() -> bool:
+            with _lock:
+                return state.redial_by is None
+
+        with _lock:
+            if not _redial_due(state):
+                return True
+            left = state.redial_by - time.monotonic()
+        return await _wait_for(state, back, left)
+
+    @asynccontextmanager
+    async def radio(self, wait=None) -> AsyncIterator[None]:
+        """Keep other rides from connecting or letting go of the radio.
+
+        A ride that is starting passes ``wait``, which may give up on the wait
+        for a turn early, and does not wait longer than ``RADIO_WAIT_S``.
+        """
+        if self._user_id is None:
+            yield  # this machine's own radio, which needs no gate
+            return
+        with _lock:
+            turn = _state(self._user_id).radio
+        if wait is None:
+            await turn.acquire()
+        else:
+            try:
+                await wait(asyncio.wait_for(turn.acquire(), RADIO_WAIT_S))
+            except asyncio.TimeoutError:
+                raise RuntimeError(
+                    "Another ride is still using the sensors. Try again in a "
+                    "moment."
+                ) from None
+        try:
+            yield
+        finally:
+            turn.release()
+
+    @contextmanager
+    def connecting(self) -> Iterator[None]:
+        """Become the ride that has the radio, unless connecting it fails.
+
+        Call inside ``radio``.
+        """
+        if self._user_id is None:
+            yield
+            return
+        with _lock:
+            state = _state(self._user_id)
+            before, state.rider = state.rider, self
+        try:
+            yield
+        except BaseException:
+            with _lock:
+                state.rider = before if before in state.holds else None
+            raise
+
+    @property
+    def has_radio(self) -> bool:
+        """Whether no other ride has connected the radio since this one did."""
+        if self._user_id is None:
+            return True
+        with _lock:
+            return _state(self._user_id).rider is self
 
     def release(self) -> None:
         """The ride is over. Does nothing if it never held anything."""
@@ -181,11 +266,20 @@ class RideHold:
         with _lock:
             state = _state(user_id)
             state.holds.discard(self)
+            if state.rider is self:
+                state.rider = None
             if self.still_recording is not None:
                 _set_unconfirmed(state, self.still_recording)
         if self.still_recording and connectorhub.is_attached(user_id):
             _start_expiry(user_id)
         _resume_if_due(user_id)
+
+
+def _redial_due(state: _State) -> bool:
+    """Whether a connector we cut off should still be back. ``_lock`` held."""
+    if state.redial_by is not None and state.redial_by <= time.monotonic():
+        state.redial_by = None  # it is simply gone now
+    return state.redial_by is not None
 
 
 async def _wait_for(
@@ -228,6 +322,7 @@ def connector_ready(user_id: int) -> None:
     """The connector is registered and greeted, so it can be called."""
     with _lock:
         state = _state(user_id)
+        state.redial_by = None
         _wake(state)
         unconfirmed = state.unconfirmed
     if unconfirmed:

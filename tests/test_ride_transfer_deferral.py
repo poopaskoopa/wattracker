@@ -435,6 +435,293 @@ def test_a_connector_that_does_not_come_back_does_not_hold_the_ride_forever(
         finish.set()
 
 
+@contextmanager
+def hung_read(rider):
+    """A scan whose file is on the wire until the block ends."""
+    rider.add_file(1)
+    reading, finish = threading.Barrier(2), threading.Event()
+
+    def hang(name):
+        reading.wait(WAIT)
+        finish.wait(WAIT)
+
+    rider.before_read = hang
+    try:
+        with rider.connector() as connector:
+            servermod._start_user_scan(rider.uid, None)
+            reading.wait(WAIT)
+            rider.before_read = lambda name: None
+            yield connector, finish
+    finally:
+        finish.set()
+
+
+def _is_waiting(message):
+    return message["status"] == "waiting"
+
+
+def test_closing_the_page_gives_up_the_wait_for_a_transfer(
+    client, rider, monkeypatch
+):
+    monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 5.0)
+    monkeypatch.setattr(transfergate, "REDIAL_WAIT_S", 0.1)
+    with hung_read(rider) as (connector, finish):
+        asked = []
+        real = connector._handlers["ble.connect"]
+
+        async def connect(**params):
+            asked.append(params)
+            return await real(**params)
+
+        connector._handlers["ble.connect"] = connect
+        began = time.monotonic()
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            _receive_until(ws, _is_waiting, "the wait")
+        # Leaving the block waits for the server's side of it to end.
+        assert time.monotonic() - began < 3.0
+        assert not transfergate.is_recording(rider.uid)
+        assert connectorhub.is_attached(rider.uid), "cut off for nobody"
+        finish.set()
+        _until(rider.imported, "the undisturbed import")
+        rider.scanned()
+        assert asked == []
+
+
+def test_what_the_page_sends_while_it_waits_is_kept(client, rider):
+    with hung_read(rider) as (_connector, finish):
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            _receive_until(ws, _is_waiting, "the wait")
+            ws.send_json({"action": "hello"})
+            finish.set()
+            _receive_until(ws, lambda m: m["status"] == "connected", "the ride")
+            _receive_until(ws, lambda m: m.get("error") == "Unknown ride action.",
+                           "an answer to it")
+            stop(ws)
+
+
+def _open_and_leave(client, rider, leave):
+    """A ride page, in a thread, that is closed once ``leave`` is set."""
+    def run():
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30"):
+            leave.wait(WAIT)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    rider.threads.append(thread)
+    return thread
+
+
+def test_a_page_closed_while_connecting_does_not_end_the_next_ride(client, rider):
+    attached = rider.connector()
+    connecting, connected, leave = (
+        threading.Event(), threading.Event(), threading.Event())
+    with attached as connector:
+        real = connector._handlers["ble.connect"]
+        names = []
+
+        async def connect(**params):
+            if not names:
+                connecting.set()
+                await asyncio.to_thread(connected.wait, WAIT)
+            names.append(params["started_at"])
+            return await real(**params)
+
+        connector._handlers["ble.connect"] = connect
+        first = _open_and_leave(client, rider, leave)
+        assert connecting.wait(WAIT)
+        leave.set()
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            time.sleep(0.2)  # both are now after the one radio
+            connected.set()
+            _receive_until(ws, lambda m: m["status"] == "connected", "the ride")
+            first.join(WAIT)
+            assert not first.is_alive()
+            state = attached._ble_state
+            assert state.riding and state.ride["started_at"] == names[1]
+            count = state.buffer.count
+            _until(lambda: state.buffer.count > count, "another sample")
+            assert transfergate.is_recording(rider.uid)
+            stop(ws)
+        assert len(names) == 2 and not state.riding
+        assert not transfergate.is_recording(rider.uid)
+
+
+def test_a_ride_another_has_taken_over_does_not_end_it(client, rider):
+    """The page reloaded with its old ride not yet over."""
+    attached, leave = rider.connector(), threading.Event()
+    with attached:
+        first = _open_and_leave(client, rider, leave)
+        _until(lambda: attached._ble_state.riding, "the first ride")
+        old = attached._ble_state.ride
+        with riding(client) as ws:
+            leave.set()
+            first.join(WAIT)
+            assert not first.is_alive()
+            state = attached._ble_state
+            assert state.riding and state.ride != old
+            assert state.buffer.recording
+            assert connectorhub.get(rider.uid).ble_sink is not None
+            stop(ws)
+        assert not state.riding
+
+
+def test_a_ride_that_failed_to_connect_does_not_take_the_radio():
+    async def scenario():
+        first, second = transfergate.RideHold(), transfergate.RideHold()
+        await first.acquire(1)
+        await second.acquire(1)
+        async with first.radio():
+            with first.connecting():
+                pass
+        with pytest.raises(OSError):
+            async with second.radio():
+                with second.connecting():
+                    raise OSError("no adapter")
+        assert (first.has_radio, second.has_radio) == (True, False)
+        with second.connecting():
+            pass
+        assert (first.has_radio, second.has_radio) == (False, True)
+        second.release()
+        assert not first.has_radio
+
+    asyncio.run(scenario())
+
+
+def test_a_ride_does_not_queue_for_the_radio_forever(monkeypatch):
+    monkeypatch.setattr(transfergate, "RADIO_WAIT_S", 0.02)
+
+    async def scenario():
+        first, second = transfergate.RideHold(), transfergate.RideHold()
+        await first.acquire(1)
+        await second.acquire(1)
+        async with first.radio():
+            with pytest.raises(RuntimeError, match="Try again"):
+                async with second.radio(lambda turn: turn):
+                    pass
+
+    asyncio.run(scenario())
+
+
+def test_every_ride_waits_for_a_connector_that_was_cut_off(
+    client, rider, monkeypatch
+):
+    monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 0.1)
+    with hung_read(rider):
+        first, second = [], []
+        _start_ride_during_a_read(client, rider, first)
+        _until(lambda: not connectorhub.is_attached(rider.uid), "the cut-off")
+        _start_ride_during_a_read(client, rider, second)
+        _until(lambda: second, "the second ride's first answer")
+        assert second == ["waiting"]
+        with rider.connector():
+            for thread in rider.threads:
+                thread.join(WAIT)
+            assert [r[1]["status"] for r in (first, second)] == ["connected"] * 2
+            _until(rider.imported, "the deferred import")
+            rider.scanned()
+
+
+def test_a_cut_off_connector_that_stays_away_is_soon_just_absent(
+    client, rider, monkeypatch
+):
+    monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", 0.05)
+    monkeypatch.setattr(transfergate, "REDIAL_WAIT_S", 1.0)
+
+    def start():
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            return [m for m in _drain_until_close(ws) if m["status"] != "workout"]
+
+    assert [m["status"] for m in start()] == ["unavailable"], "never attached"
+    with hung_read(rider):
+        first, second = [], []
+        _start_ride_during_a_read(client, rider, first)
+        _until(lambda: not connectorhub.is_attached(rider.uid), "the cut-off")
+        _start_ride_during_a_read(client, rider, second)
+        for thread in rider.threads:
+            thread.join(WAIT)
+        assert all("Try again" in r[1]["error"] for r in (first, second))
+        answer, = start()
+        assert "No connector is attached" in answer["reason"]
+
+
+def test_a_sensor_connection_that_timed_out_may_still_be_recording(
+    client, rider, monkeypatch
+):
+    monkeypatch.setattr(remote_ble, "_CONNECT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(transfergate, "UNCONFIRMED_MAX_S", 0.5)
+    rider.add_file(1)
+    finish = threading.Event()
+    with rider.connector() as connector:
+        async def slow(**params):
+            await asyncio.to_thread(finish.wait, WAIT)
+            return {}
+
+        connector._handlers["ble.connect"] = slow
+        with client.websocket_connect("/ride/ws?type=endurance&minutes=30") as ws:
+            assert "error" in [m["status"] for m in _drain_until_close(ws)]
+        assert importer.scan_activities(rider.uid)["deferred"] is True
+        finish.set()
+        _until(rider.imported, "the deferred import")
+        rider.scanned()
+
+
+def test_a_simulated_ride_defers_nothing(client, rider):
+    rider.add_file(1)
+    with rider.connector():
+        with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
+            _receive_until(ws, lambda m: m.get("simulated"), "the simulation")
+            assert not transfergate.is_recording(rider.uid)
+            assert rider.scan()["imported"] == 1
+
+
+def test_a_scan_owed_to_an_absent_connector_waits_for_it(monkeypatch):
+    resumed = []
+    monkeypatch.setattr(transfergate, "_resume_hook", resumed.append)
+
+    async def scenario():
+        hold = transfergate.RideHold()
+        await hold.acquire(1)
+        assert transfergate.defer_if_recording(1)
+        hold.release()
+        assert resumed == []
+        monkeypatch.setattr(connectorhub, "is_attached", lambda uid: True)
+        transfergate.connector_ready(1)
+        transfergate.connector_ready(1)
+        assert resumed == [1]
+
+    asyncio.run(scenario())
+
+
+def test_a_deferral_keeps_the_place_an_earlier_scan_stopped_at(
+    client, rider, monkeypatch
+):
+    rider.add_file(1)
+    rider.add_file(2)
+    folder = str(rider.home / "Activities")
+    importer._set_cursor(rider.uid, folder, os.path.join(folder, "ride1.fit"))
+    place = dict(importer._scan_cursors[rider.uid])
+    parsed, started = threading.Event(), threading.Event()
+    good = importer.parse_fit
+
+    def parse(path):
+        parsed.set()
+        assert started.wait(WAIT)
+        return good(path)
+
+    monkeypatch.setattr(importer, "parse_fit", parse)
+    with rider.connector():
+        servermod._start_user_scan(rider.uid, None)
+        assert parsed.wait(WAIT)
+        with riding(client) as ws:
+            started.set()
+            assert rider.scanned()["deferred"] is True
+            assert rider.imported() == ["ride2.fit"]
+            assert importer._scan_cursors[rider.uid] == place
+            stop(ws)
+        _until(lambda: len(rider.imported()) == 2, "the second import")
+        rider.scanned()
+
+
 def test_admission_and_a_starting_ride_cannot_both_win(monkeypatch):
     """Whichever is first, no transfer is under way once a ride has the wire."""
     monkeypatch.setattr(transfergate, "TRANSFER_GRACE_S", WAIT)
