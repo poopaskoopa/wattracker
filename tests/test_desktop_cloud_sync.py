@@ -1295,10 +1295,26 @@ def test_scheduler_requeue_bounds_sync_once_calls_under_frozen_clock(
     worker = threading.Thread(target=sync._run_scheduler, daemon=True)
     sync._worker = worker
     worker.start()
+    expected_calls = 1 if failure_mode == "daily-cap" else 2
     try:
-        assert first_call.wait(1)
+        assert first_call.wait(5)
+        with sync._scheduler_lock:
+            settled = sync._scheduler_lock.wait_for(
+                lambda: (
+                    len(calls) > expected_calls
+                    or sync._scheduled.get(user_id, now) > now
+                ),
+                timeout=5.0,
+            )
+            scheduled_due = sync._scheduled.get(user_id)
+        assert settled, (
+            f"scheduler did not settle (calls={len(calls)}, "
+            f"scheduled={scheduled_due})"
+        )
+        # Keep a short settle window after requeue to confirm the worker stays
+        # parked and does not spin extra sync_once calls under the frozen clock.
         time.sleep(0.05)
-        assert len(calls) == (1 if failure_mode == "daily-cap" else 2)
+        assert len(calls) == expected_calls
         if failure_mode == "expired-404":
             assert requeue_observations[0] == (now, None, now, True)
         with sync._scheduler_lock:
