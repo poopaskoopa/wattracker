@@ -8,6 +8,8 @@ import com.wattracker.android.json.optString
 import java.net.URI
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -62,6 +64,7 @@ class LocalClient(
     private val transport: LocalTransport = HttpLocalTransport(),
     private val isDebug: Boolean = BuildConfig.DEBUG,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val activitiesPageSize: Int = DEFAULT_ACTIVITIES_PAGE_SIZE,
 ) : ReadSession {
 
     private data class ActivityPayloadCache(
@@ -365,50 +368,69 @@ class LocalClient(
     }
 
     private suspend fun fetchActivityJson(activityId: Int): JsonValue {
-        val (cred, readIdentity) = snapshotCredentials()
-        val validUrl = validateServerUrl(cred.serverUrl, isDebug)
-        val key = activityId to readIdentity
-        val (deferred, isLeader) = synchronized(stateLock) {
-            val cached = lastActivityPayload
-            if (cached != null &&
-                cached.activityId == activityId &&
-                cached.identity == readIdentity &&
-                clock() - cached.fetchedAt <= ACTIVITY_SHARE_WINDOW_MS
-            ) {
-                return cached.payload
-            }
-            val existing = activityInFlight[key]
-            if (existing != null) {
-                existing to false
-            } else {
-                val created = CompletableDeferred<JsonValue>()
-                activityInFlight[key] = created
-                created to true
-            }
-        }
-        if (!isLeader) {
-            return deferred.await()
-        }
-        return try {
-            val json = getJson(cred, validUrl, "/api/activity/$activityId", readIdentity = readIdentity)
-            synchronized(stateLock) {
-                if (sessionIdentity == readIdentity) {
-                    lastActivityPayload = ActivityPayloadCache(activityId, readIdentity, clock(), json)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val (cred, readIdentity) = snapshotCredentials()
+            val validUrl = validateServerUrl(cred.serverUrl, isDebug)
+            val key = activityId to readIdentity
+            val (deferred, isLeader) = synchronized(stateLock) {
+                val cached = lastActivityPayload
+                if (cached != null &&
+                    cached.activityId == activityId &&
+                    cached.identity == readIdentity &&
+                    clock() - cached.fetchedAt <= ACTIVITY_SHARE_WINDOW_MS
+                ) {
+                    return cached.payload
                 }
-                if (activityInFlight[key] === deferred) {
-                    activityInFlight.remove(key)
+                val existing = activityInFlight[key]
+                if (existing != null && !existing.isCancelled) {
+                    existing to false
+                } else {
+                    if (existing != null) {
+                        activityInFlight.remove(key)
+                    }
+                    val created = CompletableDeferred<JsonValue>()
+                    activityInFlight[key] = created
+                    created to true
                 }
             }
-            deferred.complete(json)
-            json
-        } catch (t: Throwable) {
-            synchronized(stateLock) {
-                if (activityInFlight[key] === deferred) {
-                    activityInFlight.remove(key)
+            if (!isLeader) {
+                return try {
+                    deferred.await()
+                } catch (_: CancellationException) {
+                    // Only inherit cancellation when this waiter itself was cancelled.
+                    // If the leader was cancelled (e.g. a superseded pull-to-refresh),
+                    // remove the dead entry and start a fresh fetch for active readers.
+                    currentCoroutineContext().ensureActive()
+                    synchronized(stateLock) {
+                        if (activityInFlight[key] === deferred) {
+                            activityInFlight.remove(key)
+                        }
+                    }
+                    continue
                 }
             }
-            deferred.completeExceptionally(t)
-            throw t
+            return try {
+                val json = getJson(cred, validUrl, "/api/activity/$activityId", readIdentity = readIdentity)
+                synchronized(stateLock) {
+                    if (sessionIdentity == readIdentity) {
+                        lastActivityPayload = ActivityPayloadCache(activityId, readIdentity, clock(), json)
+                    }
+                    if (activityInFlight[key] === deferred) {
+                        activityInFlight.remove(key)
+                    }
+                }
+                deferred.complete(json)
+                json
+            } catch (t: Throwable) {
+                synchronized(stateLock) {
+                    if (activityInFlight[key] === deferred) {
+                        activityInFlight.remove(key)
+                    }
+                }
+                deferred.completeExceptionally(t)
+                throw t
+            }
         }
     }
 
@@ -456,7 +478,13 @@ class LocalClient(
         }
 
         try {
-            val activitiesJson = getJson(cred, baseUrl, "/api/activities", readIdentity = readIdentity)
+            val activitiesJson = getJson(
+                cred,
+                baseUrl,
+                "/api/activities",
+                mapOf("limit" to "5", "offset" to "0"),
+                readIdentity = readIdentity,
+            )
             if (activitiesJson is JsonValue.Array) {
                 activitiesJson.values.take(5).forEachIndexed { idx, elem ->
                     if (elem is JsonValue.Object) {
@@ -505,14 +533,61 @@ class LocalClient(
     }
 
     private suspend fun loadActivities(cred: LocalCredentials, baseUrl: String, readIdentity: Int): List<CloudItem> {
-        val json = getJson(cred, baseUrl, "/api/activities", readIdentity = readIdentity)
-        val itemsArr = (json as? JsonValue.Array)?.values ?: json.optArray("activities") ?: return emptyList()
-        return itemsArr.mapIndexedNotNull { idx, elem ->
-            (elem as? JsonValue.Object)?.let { obj ->
-                val summary = ActivitySummary.fromJson(obj)
-                CloudItem("activity-${summary.id ?: idx}", CloudKind.Activity, 1, deleted = false, payload = CloudPayload.Activity(summary))
+        val items = mutableListOf<CloudItem>()
+        val seenIds = HashSet<Double>()
+        var offset = 0
+        var pageSize = activitiesPageSize.coerceAtLeast(1)
+        var pageCount = 0
+
+        while (pageCount < MAX_ACTIVITIES_PAGES) {
+            val json = try {
+                getJson(
+                    cred,
+                    baseUrl,
+                    "/api/activities",
+                    mapOf("limit" to pageSize.toString(), "offset" to offset.toString()),
+                    readIdentity = readIdentity,
+                )
+            } catch (e: LocalResponseTooLargeException) {
+                if (e.serverPaged && pageSize > 1) {
+                    pageSize = maxOf(1, pageSize / 2)
+                    continue
+                }
+                throw e
             }
+            val pageArr = (json as? JsonValue.Array)?.values ?: json.optArray("activities") ?: break
+            if (pageArr.isEmpty()) break
+
+            var addedOnPage = 0
+            pageArr.forEachIndexed { idx, elem ->
+                (elem as? JsonValue.Object)?.let { obj ->
+                    val summary = ActivitySummary.fromJson(obj)
+                    val id = summary.id
+                    if (id == null || seenIds.add(id)) {
+                        items.add(
+                            CloudItem(
+                                "activity-${id ?: (offset + idx)}",
+                                CloudKind.Activity,
+                                1,
+                                deleted = false,
+                                payload = CloudPayload.Activity(summary),
+                            ),
+                        )
+                        addedOnPage++
+                    }
+                }
+            }
+
+            // Fewer rows than requested means final page. More rows than
+            // requested (or a repeat page with no new ids) means an older
+            // server ignored limit/offset and returned the full history.
+            if (pageArr.size < pageSize || pageArr.size > pageSize || addedOnPage == 0) {
+                break
+            }
+            offset += pageArr.size
+            pageCount++
         }
+        return items
     }
 
     private suspend fun loadCalendar(cred: LocalCredentials, baseUrl: String, month: CalendarMonth, readIdentity: Int): List<CloudItem> {
@@ -736,6 +811,8 @@ class LocalClient(
 
     companion object {
         private const val ACTIVITY_SHARE_WINDOW_MS = 5_000L
+        internal const val DEFAULT_ACTIVITIES_PAGE_SIZE = 500
+        private const val MAX_ACTIVITIES_PAGES = 1_000
 
         internal fun selectSessionCookie(setCookies: List<String>): String? {
             val pairs = setCookies.mapNotNull { raw ->

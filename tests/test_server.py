@@ -388,3 +388,40 @@ def test_settings_blank_model_clears_stored_model(client):
     assert data["api_key"] == "k"
     # The resolver now reports the provider default.
     assert config.llm_settings().model == "google/gemini-3.7-flash"
+
+
+# ------------------------------------------------------- /api/activities paging
+
+def test_api_activities_supports_bounded_limit_offset_pagination(client):
+    _register(client)
+    uid = db.get_user_by_username("tester")["id"]
+    for day in range(1, 6):
+        _seed_activity(uid, start_time=f"2026-06-0{day}T10:00:00")
+
+    unpaged = client.get("/api/activities")
+    assert unpaged.status_code == 200
+    assert "x-activities-paged" not in unpaged.headers
+    all_ids = [row["id"] for row in unpaged.json()]
+    assert len(all_ids) == 5
+
+    p1 = client.get("/api/activities?limit=2&offset=0")
+    assert p1.status_code == 200
+    assert p1.headers.get("x-activities-paged") == "1"
+    p2 = client.get("/api/activities?limit=2&offset=2")
+    assert p2.status_code == 200
+    p3 = client.get("/api/activities?limit=2&offset=4")
+    assert p3.status_code == 200
+    p4 = client.get("/api/activities?limit=2&offset=6")
+    assert p4.status_code == 200
+
+    assert [len(p1.json()), len(p2.json()), len(p3.json()), len(p4.json())] == [2, 2, 1, 0]
+    paged_ids = [row["id"] for page in (p1, p2, p3, p4) for row in page.json()]
+    assert paged_ids == all_ids
+
+
+def test_api_activities_rejects_invalid_pagination_params(client):
+    _register(client)
+    assert client.get("/api/activities?limit=0").status_code == 400
+    assert client.get("/api/activities?limit=1001").status_code == 400
+    assert client.get("/api/activities?offset=-1").status_code == 400
+

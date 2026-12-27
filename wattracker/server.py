@@ -7215,8 +7215,23 @@ def create_app() -> FastAPI:
         return JSONResponse(pipeline.curve_points(_uid(request)))
 
     @app.get("/api/activities")
-    def api_activities(request: Request):
-        return JSONResponse(db.list_activities(_uid(request)))
+    def api_activities(
+        request: Request,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ):
+        if limit is None and offset is None:
+            return JSONResponse(db.list_activities(_uid(request)))
+        if limit is not None and (limit < 1 or limit > 1000):
+            return JSONResponse({"error": "limit must be between 1 and 1000"}, status_code=400)
+        if offset is not None and offset < 0:
+            return JSONResponse({"error": "offset must be >= 0"}, status_code=400)
+        page_offset = offset or 0
+        page_limit = limit if limit is not None else 1000
+        return JSONResponse(
+            db.list_activities(_uid(request), limit=page_limit, offset=page_offset),
+            headers={"X-Activities-Paged": "1"},
+        )
 
     @app.get("/api/ftp")
     def api_ftp(request: Request, months: Optional[float] = None):
