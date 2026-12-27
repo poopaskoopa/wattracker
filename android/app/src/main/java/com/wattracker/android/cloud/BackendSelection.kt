@@ -334,3 +334,30 @@ class SelectionGuard {
         true
     }
 }
+
+/**
+ * Selects [paired] after pairing succeeds, unless the rider made a newer
+ * selection while pairing was in flight.
+ *
+ * Returns true when [paired] became the active selection, or false when a
+ * newer selection won. In the false case, [onPreserved] runs so an `Automatic`
+ * choice can re-resolve against the newly paired backend while an explicit
+ * override stands untouched.
+ */
+fun applyPostPairSelection(
+    guard: SelectionGuard,
+    beforePair: Pair<Int, BackendSelection>,
+    paired: BackendSelection,
+    onSelected: (BackendSelection) -> Unit,
+    onResolve: (Pair<Int, BackendSelection>) -> Unit,
+    onPreserved: () -> Unit,
+): Boolean {
+    val applied = guard.setIfCurrent(beforePair, paired, onSelected)
+    if (applied != null) {
+        onResolve(applied)
+        return true
+    }
+    onPreserved()
+    return false
+}
+

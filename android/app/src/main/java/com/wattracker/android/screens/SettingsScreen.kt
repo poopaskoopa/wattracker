@@ -27,10 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,30 +39,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.wattracker.android.R
-import com.wattracker.android.WatTrackerApp
-import com.wattracker.android.cloud.BackendSelection
 import com.wattracker.android.cloud.CloudDevice
-import com.wattracker.android.cloud.CloudKind
-import com.wattracker.android.cloud.CloudPayload
-import com.wattracker.android.cloud.CloudRoute
 import com.wattracker.android.cloud.DataSource
 import com.wattracker.android.cloud.DeviceKeyStore
 import com.wattracker.android.cloud.LocalCredentials
-import com.wattracker.android.cloud.LocalPairingFailureMessage
-import com.wattracker.android.cloud.PairingCode
-import com.wattracker.android.cloud.PairingFailureMessage
-import com.wattracker.android.cloud.RemoveDeviceFailureMessage
-import com.wattracker.android.cloud.RemoveDeviceResult
 import com.wattracker.android.cloud.StoreHealth
+import com.wattracker.android.screens.settings.SettingsNotice
+import com.wattracker.android.screens.settings.SettingsViewModel
+import com.wattracker.android.screens.settings.WatTrackerAppSettingsGateway
 import com.wattracker.android.shell.Panel
 import com.wattracker.android.shell.ScrollableScreenScaffold
 import com.wattracker.android.ui.theme.Palette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 /**
  * Settings (#195): backend pairing (cloud / local), device state, key type.
@@ -73,60 +64,35 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val activeSource by WatTrackerApp.dataSourceFlow.collectAsState()
-
-    var viewSource by remember { mutableStateOf(activeSource) }
-    var isLoading by remember { mutableStateOf(true) }
-    var isCloudPaired by remember { mutableStateOf(false) }
-    var isLocalPaired by remember { mutableStateOf(false) }
-    var cloudProfileName by remember { mutableStateOf<String?>(null) }
-    var currentCredentialId by remember { mutableStateOf<String?>(null) }
-    var localCreds by remember { mutableStateOf<LocalCredentials?>(null) }
-    var registeredDevices by remember { mutableStateOf<List<CloudDevice>>(emptyList()) }
-    var globalNotice by remember { mutableStateOf<String?>(null) }
-
-    val refreshState = {
-        scope.launch {
-            isLoading = true
-            try {
-                // A cloud this launch could not build is reported by null, not
-                // by an exception: the desktop half of this screen still has to
-                // load, and the reason belongs to `cloudStartFailure`, not here.
-                val s = WatTrackerApp.cloudSessionOrNull(context)
-                val lc = WatTrackerApp.localClient(context)
-                isCloudPaired = s?.isPaired == true
-                isLocalPaired = lc.isPaired
-                localCreds = lc.credentials
-
-                if (s != null && s.isPaired) {
-                    val cachedProfile = s.cached(CloudRoute.Profile)
-                    val profileItem = cachedProfile?.items?.firstOrNull { it.kind == CloudKind.Profile }
-                    val profile = (profileItem?.payload as? CloudPayload.Profile)?.value
-                    cloudProfileName = profile?.displayName
-                    currentCredentialId = WatTrackerApp.currentCredentialId
-                    registeredDevices = WatTrackerApp.listCloudDevices(context)
-                } else {
-                    cloudProfileName = null
-                    registeredDevices = emptyList()
-                }
-            } catch (_: Exception) {
-                // Keep standing UI state on refresh error
-            } finally {
-                isLoading = false
+    val appContext = remember(context) { context.applicationContext }
+    val factory = remember(appContext) {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return SettingsViewModel(
+                    gateway = WatTrackerAppSettingsGateway(appContext),
+                    defaultLabel = defaultDeviceLabel(),
+                ) as T
             }
         }
     }
+    val viewModel: SettingsViewModel = viewModel(factory = factory)
+    val uiState by viewModel.uiState.collectAsState()
 
-    LaunchedEffect(Unit) {
-        refreshState()
+    LaunchedEffect(viewModel) {
+        viewModel.refresh()
     }
 
     ScrollableScreenScaffold(
         title = stringResource(R.string.destination_settings),
         subtitle = stringResource(R.string.screen_settings_subtitle),
     ) {
-        if (globalNotice != null) {
+        val noticeText = when (uiState.globalNotice) {
+            SettingsNotice.CloudRemoveLocalFallback ->
+                stringResource(R.string.settings_cloud_remove_fallback_notice)
+            null -> null
+        }
+        if (noticeText != null) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -135,61 +101,60 @@ fun SettingsScreen() {
                     .padding(12.dp),
             ) {
                 Text(
-                    text = globalNotice!!,
+                    text = noticeText,
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.accent,
                 )
             }
         }
 
-        if (isLoading) {
+        if (uiState.isLoading) {
             Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Palette.accent)
             }
         } else {
             BackendSelector(
-                viewSource = viewSource,
-                activeSource = activeSource,
-                onViewSourceSelected = { viewSource = it },
-                onSetActiveSource = { source ->
-                    WatTrackerApp.setSelection(context, BackendSelection.of(source))
-                    refreshState()
-                },
+                viewSource = uiState.viewSource,
+                activeSource = uiState.activeSource,
+                onViewSourceSelected = viewModel::selectViewSource,
+                onSetActiveSource = viewModel::setActiveSource,
             )
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            if (viewSource == DataSource.Cloud) {
+            if (uiState.viewSource == DataSource.Cloud) {
                 CloudBackendPanel(
-                    isPaired = isCloudPaired,
-                    isActive = activeSource == DataSource.Cloud,
-                    profileName = cloudProfileName,
-                    registeredDevices = registeredDevices,
-                    currentCredentialId = currentCredentialId,
-                    onPairSuccess = {
-                        globalNotice = null
-                        WatTrackerApp.setSelection(context, BackendSelection.Cloud)
-                        refreshState()
-                    },
-                    onRemoveResult = { notice ->
-                        globalNotice = notice
-                        refreshState()
-                    },
+                    isPaired = uiState.isCloudPaired,
+                    profileName = uiState.cloudProfileName,
+                    registeredDevices = uiState.registeredDevices,
+                    currentCredentialId = uiState.currentCredentialId,
+                    keyKind = uiState.keyKind,
+                    credentialStoreHealth = uiState.credentialStoreHealth,
+                    codeInput = uiState.cloudCodeInput,
+                    labelInput = uiState.cloudLabelInput,
+                    isPairing = uiState.isCloudPairing,
+                    pairError = uiState.cloudPairError,
+                    isRemoving = uiState.isCloudRemoving,
+                    removeError = uiState.cloudRemoveError,
+                    onCodeChange = viewModel::onCloudCodeChange,
+                    onLabelChange = viewModel::onCloudLabelChange,
+                    onPair = viewModel::pairCloud,
+                    onRemove = viewModel::removeCloudDevice,
                 )
             } else {
                 LocalBackendPanel(
-                    isPaired = isLocalPaired,
-                    isActive = activeSource == DataSource.Local,
-                    credentials = localCreds,
-                    onPairSuccess = {
-                        globalNotice = null
-                        WatTrackerApp.setSelection(context, BackendSelection.Local)
-                        refreshState()
-                    },
-                    onRemoveSuccess = {
-                        globalNotice = null
-                        refreshState()
-                    },
+                    isPaired = uiState.isLocalPaired,
+                    credentials = uiState.localCredentials,
+                    urlInput = uiState.localUrlInput,
+                    tokenInput = uiState.localTokenInput,
+                    isPairing = uiState.isLocalPairing,
+                    pairError = uiState.localPairError,
+                    isRemoving = uiState.isLocalRemoving,
+                    removeFailed = uiState.localRemoveFailed,
+                    onUrlChange = viewModel::onLocalUrlChange,
+                    onTokenChange = viewModel::onLocalTokenChange,
+                    onPair = viewModel::pairLocal,
+                    onRemove = viewModel::removeLocalDevice,
                 )
             }
         }
@@ -288,16 +253,22 @@ private fun SelectorTab(
 @Composable
 private fun CloudBackendPanel(
     isPaired: Boolean,
-    isActive: Boolean,
     profileName: String?,
     registeredDevices: List<CloudDevice>,
     currentCredentialId: String?,
-    onPairSuccess: () -> Unit,
-    onRemoveResult: (notice: String?) -> Unit,
+    keyKind: DeviceKeyStore.KeyKind?,
+    credentialStoreHealth: StoreHealth,
+    codeInput: String,
+    labelInput: String,
+    isPairing: Boolean,
+    pairError: String?,
+    isRemoving: Boolean,
+    removeError: String?,
+    onCodeChange: (String) -> Unit,
+    onLabelChange: (String) -> Unit,
+    onPair: () -> Unit,
+    onRemove: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
     if (isPaired) {
         Panel {
             Text(
@@ -317,7 +288,7 @@ private fun CloudBackendPanel(
                 )
             }
 
-            val keyKindStr = when (WatTrackerApp.keyKind) {
+            val keyKindStr = when (keyKind) {
                 DeviceKeyStore.KeyKind.StrongBox -> "StrongBox Hardware Key"
                 DeviceKeyStore.KeyKind.TEE -> "TEE Hardware Key"
                 DeviceKeyStore.KeyKind.Software -> "Software Key (Fallback)"
@@ -349,50 +320,17 @@ private fun CloudBackendPanel(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            var isRemoving by remember { mutableStateOf(false) }
-            var removeError by remember { mutableStateOf<String?>(null) }
-
             if (removeError != null) {
                 Text(
-                    text = removeError!!,
+                    text = removeError,
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.alert,
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
 
-            val fallbackNoticeStr = stringResource(R.string.settings_cloud_remove_fallback_notice)
-
             Button(
-                onClick = {
-                    isRemoving = true
-                    removeError = null
-                    val appContext = context.applicationContext
-                    val deferred = WatTrackerApp.launchAppScoped {
-                        WatTrackerApp.removeCloudDevice(appContext)
-                    }
-                    scope.launch {
-                        try {
-                            when (val result = deferred.await()) {
-                                is RemoveDeviceResult.ServerRevoked -> {
-                                    onRemoveResult(null)
-                                }
-                                is RemoveDeviceResult.LocalFallback -> {
-                                    onRemoveResult(fallbackNoticeStr)
-                                }
-                                is RemoveDeviceResult.Failed -> {
-                                    removeError = result.message
-                                }
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            removeError = RemoveDeviceFailureMessage.text(e)
-                        } finally {
-                            isRemoving = false
-                        }
-                    }
-                },
+                onClick = onRemove,
                 enabled = !isRemoving,
                 colors = ButtonDefaults.buttonColors(containerColor = Palette.alert, contentColor = Palette.onAccent),
             ) {
@@ -432,7 +370,7 @@ private fun CloudBackendPanel(
             // one it can no longer read and pairing again replaces it (#457).
             // Unread is neither of those: nothing is known to be wrong and the
             // file may open on the next attempt, so there is no warning to give.
-            val storeWarning = when (WatTrackerApp.credentialStoreHealth) {
+            val storeWarning = when (credentialStoreHealth) {
                 StoreHealth.Unavailable -> R.string.settings_cloud_store_unavailable_warning
                 StoreHealth.UnreadableVault -> R.string.settings_cloud_vault_unreadable_warning
                 StoreHealth.Unread -> null
@@ -457,17 +395,9 @@ private fun CloudBackendPanel(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            var codeInput by remember { mutableStateOf("") }
-            var labelInput by remember { mutableStateOf(defaultDeviceLabel()) }
-            var isPairing by remember { mutableStateOf(false) }
-            var errorMessage by remember { mutableStateOf<String?>(null) }
-
             OutlinedTextField(
                 value = codeInput,
-                onValueChange = { input ->
-                    val raw = input.uppercase()
-                    codeInput = PairingCode.grouped(raw) ?: raw
-                },
+                onValueChange = onCodeChange,
                 label = { Text(stringResource(R.string.settings_code_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -478,17 +408,17 @@ private fun CloudBackendPanel(
 
             OutlinedTextField(
                 value = labelInput,
-                onValueChange = { labelInput = it },
+                onValueChange = onLabelChange,
                 label = { Text(stringResource(R.string.settings_device_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 colors = customTextFieldColors(),
             )
 
-            if (errorMessage != null) {
+            if (pairError != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = errorMessage!!,
+                    text = pairError,
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.alert,
                 )
@@ -497,32 +427,7 @@ private fun CloudBackendPanel(
             Spacer(modifier = Modifier.height(12.dp))
 
             Button(
-                onClick = {
-                    val canonical = PairingCode.normalized(codeInput)
-                    if (canonical == null) {
-                        errorMessage = "Check the pairing code characters and length."
-                        return@Button
-                    }
-                    isPairing = true
-                    errorMessage = null
-                    val appContext = context.applicationContext
-                    val label = labelInput.ifBlank { null }
-                    val deferred = WatTrackerApp.launchAppScoped {
-                        WatTrackerApp.pairCloud(appContext, canonical, label)
-                    }
-                    scope.launch {
-                        try {
-                            deferred.await()
-                            onPairSuccess()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            errorMessage = PairingFailureMessage.text(e)
-                        } finally {
-                            isPairing = false
-                        }
-                    }
-                },
+                onClick = onPair,
                 enabled = !isPairing && codeInput.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.onAccent),
             ) {
@@ -541,14 +446,18 @@ private fun CloudBackendPanel(
 @Composable
 private fun LocalBackendPanel(
     isPaired: Boolean,
-    isActive: Boolean,
     credentials: LocalCredentials?,
-    onPairSuccess: () -> Unit,
-    onRemoveSuccess: () -> Unit,
+    urlInput: String,
+    tokenInput: String,
+    isPairing: Boolean,
+    pairError: String?,
+    isRemoving: Boolean,
+    removeFailed: Boolean,
+    onUrlChange: (String) -> Unit,
+    onTokenChange: (String) -> Unit,
+    onPair: () -> Unit,
+    onRemove: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
     if (isPaired && credentials != null) {
         Panel {
             Text(
@@ -584,41 +493,17 @@ private fun LocalBackendPanel(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            var isRemoving by remember { mutableStateOf(false) }
-            var removeError by remember { mutableStateOf<String?>(null) }
-
-            if (removeError != null) {
+            if (removeFailed) {
                 Text(
-                    text = removeError!!,
+                    text = stringResource(R.string.settings_local_remove_failed),
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.alert,
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
 
-            val localRemoveFailedStr = stringResource(R.string.settings_local_remove_failed)
-
             Button(
-                onClick = {
-                    isRemoving = true
-                    removeError = null
-                    val appContext = context.applicationContext
-                    val deferred = WatTrackerApp.launchAppScoped {
-                        WatTrackerApp.removeLocalDevice(appContext)
-                    }
-                    scope.launch {
-                        try {
-                            deferred.await()
-                            onRemoveSuccess()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            removeError = localRemoveFailedStr
-                        } finally {
-                            isRemoving = false
-                        }
-                    }
-                },
+                onClick = onRemove,
                 enabled = !isRemoving,
                 colors = ButtonDefaults.buttonColors(containerColor = Palette.alert, contentColor = Palette.onAccent),
             ) {
@@ -648,14 +533,9 @@ private fun LocalBackendPanel(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            var urlInput by remember { mutableStateOf("") }
-            var tokenInput by remember { mutableStateOf("") }
-            var isPairing by remember { mutableStateOf(false) }
-            var errorMessage by remember { mutableStateOf<String?>(null) }
-
             OutlinedTextField(
                 value = urlInput,
-                onValueChange = { urlInput = it },
+                onValueChange = onUrlChange,
                 label = { Text(stringResource(R.string.settings_server_url_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -666,7 +546,7 @@ private fun LocalBackendPanel(
 
             OutlinedTextField(
                 value = tokenInput,
-                onValueChange = { tokenInput = it },
+                onValueChange = onTokenChange,
                 label = { Text(stringResource(R.string.settings_token_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -678,10 +558,10 @@ private fun LocalBackendPanel(
                 visualTransformation = PasswordVisualTransformation(),
             )
 
-            if (errorMessage != null) {
+            if (pairError != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = errorMessage!!,
+                    text = pairError,
                     style = MaterialTheme.typography.bodySmall,
                     color = Palette.alert,
                 )
@@ -690,28 +570,7 @@ private fun LocalBackendPanel(
             Spacer(modifier = Modifier.height(12.dp))
 
             Button(
-                onClick = {
-                    isPairing = true
-                    errorMessage = null
-                    val appContext = context.applicationContext
-                    val url = urlInput
-                    val token = tokenInput
-                    val deferred = WatTrackerApp.launchAppScoped {
-                        WatTrackerApp.pairLocal(appContext, url, token)
-                    }
-                    scope.launch {
-                        try {
-                            deferred.await()
-                            onPairSuccess()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            errorMessage = LocalPairingFailureMessage.text(e)
-                        } finally {
-                            isPairing = false
-                        }
-                    }
-                },
+                onClick = onPair,
                 enabled = !isPairing && urlInput.isNotBlank() && tokenInput.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = Palette.accent, contentColor = Palette.onAccent),
             ) {
