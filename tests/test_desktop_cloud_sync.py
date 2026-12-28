@@ -1869,7 +1869,7 @@ def test_quit_state_covers_pending_running_and_idle(tmp_path, caplog):
 
         release.set()
         _wait_until(lambda: not sync.sync_unfinished())
-        assert not sync.sync_failed()
+        assert not sync.sync_failed({user_id})
         # Only the ordinary periodic timer is left, and it does not count.
         with sync._scheduler_lock:
             assert sync._scheduled[user_id] > time.time()
@@ -1918,7 +1918,7 @@ def test_quit_state_ignores_requests_while_sync_is_disabled(tmp_path):
         assert not sync.sync_unfinished()
         release.set()
         _wait_until(lambda: sync._running is None)
-        assert not sync.sync_failed()
+        assert not sync.sync_failed({user_id})
     finally:
         release.set()
         sync.stop()
@@ -1931,7 +1931,7 @@ def test_offline_quit_state_stops_counting_after_the_first_failure(tmp_path):
     path, user_id, sync = _quit_state_sync(tmp_path, offline)
     sync.start()
     try:
-        _wait_until(sync.sync_failed)
+        _wait_until(lambda: sync.sync_failed({user_id}))
         assert not sync.sync_unfinished()
         # An automatic retry in progress is not worth holding the window for.
         with sync._scheduler_lock:
@@ -1945,12 +1945,72 @@ def test_offline_quit_state_stops_counting_after_the_first_failure(tmp_path):
         original = sync.sync_once
         sync.sync_once = lambda uid: (blocked.wait(20), original(uid))
         sync.request_sync(user_id)
-        assert sync.sync_unfinished() and not sync.sync_failed()
+        assert sync.sync_unfinished() and not sync.sync_failed({user_id})
         blocked.set()
-        _wait_until(sync.sync_failed)
+        _wait_until(lambda: sync.sync_failed({user_id}))
         assert not sync.sync_unfinished()
         sync.set_enabled(user_id, False)
-        assert not sync.sync_failed()
+        assert not sync.sync_failed({user_id})
+    finally:
+        sync.stop()
+
+
+def test_quit_state_keeps_riders_failures_apart(tmp_path):
+    path, first, sync = _quit_state_sync(tmp_path, _accept)
+    second = db.create_user("second-rider", "not-a-password", path=str(path))
+    sync.credential_store.save_writer(_credentials(), user_id=second)
+    db.save_cloud_sync_state(
+        second,
+        {
+            "read_endpoint": "https://cloud.example",
+            "sync_endpoint": "https://sync.example",
+            "enabled": True,
+        },
+        path=str(path),
+    )
+    _add_stream_activity(path, second, number=2)
+    offline, current = {second}, []
+    original = sync.sync_once
+    sync.sync_once = lambda uid: (current.append(uid), original(uid))
+
+    def transport(url, headers, body):
+        if current[-1] in offline:
+            raise OSError("offline")
+        return _accept(url, headers, body)
+
+    sync.transport = transport
+    sync.start()
+    try:
+        _wait_until(lambda: sync.sync_failed({second}))
+        sync.request_sync(first)
+        assert sync.sync_unfinished() == {first}
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert not sync.sync_failed({first})
+        assert sync.sync_failed({first, second})
+
+        # An earlier success must not hide this rider's own later failure.
+        offline.add(first)
+        _add_stream_activity(path, first)
+        sync.request_sync(first)
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert sync.sync_failed({first})
+    finally:
+        sync.stop()
+
+
+def test_failed_edit_pull_after_publishing_is_not_reported_as_unsent(tmp_path):
+    def transport(url, headers, body):
+        if url.endswith("/edits/pull"):
+            raise OSError("offline")
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    sync.start()
+    try:
+        _wait_until(lambda: user_id in sync._failed)
+        assert db.get_cloud_sync_state(user_id, path=str(path))["next_retry_at"]
+        assert not sync.sync_unfinished()
+        assert not sync.sync_failed({user_id})
     finally:
         sync.stop()
 
@@ -1985,7 +2045,7 @@ def test_desktop_backend_reports_the_running_servers_sync(monkeypatch):
     from wattracker.desktop_backend import DesktopBackend
 
     sync = types.SimpleNamespace(
-        sync_unfinished=lambda: True, sync_failed=lambda: True,
+        sync_unfinished=lambda: frozenset({3}), sync_failed=lambda users: 3 in users,
     )
     server = types.SimpleNamespace(app=types.SimpleNamespace(
         state=types.SimpleNamespace(cloud_sync=sync)
@@ -1996,7 +2056,8 @@ def test_desktop_backend_reports_the_running_servers_sync(monkeypatch):
         backend = DesktopBackend()
         assert not backend.sync_unfinished()  # still starting
         backend.ready.set()
-        assert backend.sync_unfinished() and backend.sync_failed()
+        assert backend.sync_unfinished() == {3}
+        assert backend.sync_failed({3}) and not backend.sync_failed({4})
         del server.app.state.cloud_sync
         assert not backend.sync_unfinished()
         server.app.state.cloud_sync = sync

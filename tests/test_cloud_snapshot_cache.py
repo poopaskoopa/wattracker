@@ -3,6 +3,7 @@
 import datetime as dt
 import hashlib
 import json
+import sys
 
 import pytest
 
@@ -336,6 +337,31 @@ def test_cache_is_bounded_without_evicting_what_the_build_still_uses():
     assert cache.get(("a",), second) is None
     assert cache.get(("b",), second) and cache.get(("c",), second)
     assert cache._bytes == 2 * size
+
+
+def test_cache_accounts_for_the_keys_of_heavily_corrected_rides(tmp_path):
+    path, user_id, rides = _history(tmp_path)
+    conn = db.connect(str(path))
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO power_sample_corrections (user_id, activity_id, "
+                "start_index, end_index, ftp_basis, created) "
+                "VALUES (?, ?, ?, ?, 240, '2026-09-01')",
+                [(user_id, rides[1], index, index) for index in range(0, 2900, 2)],
+            )
+    finally:
+        conn.close()
+    _build(path, user_id)
+
+    def size(value):
+        nested = sum(map(size, value)) if isinstance(value, tuple) else 0
+        return sys.getsizeof(value) + nested
+
+    cache = snapshot_module._ride_cache
+    assert len(cache._entries) >= 4 * len(rides)
+    for key in cache._entries:
+        assert size(key) < cache._ENTRY_OVERHEAD
 
 
 def test_builds_are_correct_when_nothing_fits_in_the_cache(tmp_path, monkeypatch):

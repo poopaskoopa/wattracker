@@ -38,8 +38,8 @@ class Backend:
     def stop(self):
         self.shutdown = True
     def sync_unfinished(self):
-        return False
-    def sync_failed(self):
+        return frozenset()
+    def sync_failed(self, user_ids):
         return False
 """
 
@@ -47,8 +47,8 @@ _SYNCING = """
 steps = []
 
 class Syncing(Backend):
-    unfinished = True
-    failed = False
+    unfinished = frozenset({1})
+    failed = frozenset()
     trigger = staticmethod(QApplication.closeAllWindows)
     def start(self):
         QTimer.singleShot(20, self.trigger)
@@ -57,8 +57,8 @@ class Syncing(Backend):
             QTimer.singleShot(ms, step)
     def sync_unfinished(self):
         return self.unfinished
-    def sync_failed(self):
-        return self.failed
+    def sync_failed(self, user_ids):
+        return not self.failed.isdisjoint(user_ids)
 
 def window():
     return next(w for w in QApplication.topLevelWidgets()
@@ -127,7 +127,7 @@ def test_close_waits_for_an_unfinished_sync_then_quits(trigger):
         def still_open():
             assert window().isVisible() and not backend.shutdown
             seen.append(prompt().text())
-            backend.unfinished = False
+            backend.unfinished = frozenset()
         later(1200, still_open)
         assert desktop.run(backend) == 0, errors
         assert not errors, errors
@@ -155,7 +155,7 @@ def test_close_prompt_can_be_dismissed_to_keep_the_window_open(dismiss):
         kept = []
         def dismiss():
             prompt().__DISMISS__()
-            backend.unfinished = False
+            backend.unfinished = frozenset()
         def still_open():
             assert window().isVisible() and not window().sync_wait.isVisible()
             kept.append(True)
@@ -174,12 +174,45 @@ def test_close_reports_a_sync_that_fails_while_waiting_then_quits():
         seen = []
         def fail():
             prompt()
-            backend.failed, backend.unfinished = True, False
+            backend.failed, backend.unfinished = {1}, frozenset()
         later(300, fail)
         later(1300, lambda: seen.append(prompt().text()))
         assert desktop.run(backend) == 0, errors
         assert not errors and seen == ["Cloud sync could not finish."]
         assert backend.shutdown
+    """))
+
+
+def test_another_riders_failure_is_not_reported_as_this_syncs():
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        backend.failed = {2}
+        waits = []
+        def finish():
+            waits.append(prompt())
+            backend.unfinished = frozenset()
+        later(300, finish)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and backend.shutdown
+        assert waits[0].text() == "Cloud sync is still finishing."
+    """))
+
+
+def test_a_rider_who_starts_syncing_during_the_wait_is_reported():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_NOTICE_S = 1
+        backend = Syncing()
+        seen = []
+        def second_rider():
+            prompt()
+            backend.unfinished = frozenset({2})
+        def second_fails():
+            backend.failed, backend.unfinished = {2}, frozenset()
+        later(300, second_rider)
+        later(1500, second_fails)
+        later(2400, lambda: seen.append(prompt().text()))
+        assert desktop.run(backend) == 0, errors
+        assert not errors and seen == ["Cloud sync could not finish."]
     """))
 
 

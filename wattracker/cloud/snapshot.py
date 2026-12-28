@@ -226,6 +226,7 @@ class _RideCache:
     when only those remain, a new result is simply not kept.
     """
 
+    # Covers a key (one digest, a name and at most one number) and bookkeeping.
     _ENTRY_OVERHEAD = 512
 
     def __init__(self, max_bytes: int) -> None:
@@ -278,8 +279,8 @@ _ride_cache = _RideCache(RIDE_CACHE_MAX_BYTES)
 class _RideStreams:
     """One ride's streams, decoded only when a calculation needs them.
 
-    ``derive`` keeps results between builds. Its key is the digest of the
-    stored blob, the active correction ranges, and every other input the
+    ``derive`` keeps results between builds. Its key is one digest of the
+    stored blob and the active correction ranges, plus every other input the
     calculation takes, so it may only be given pure functions of those. All
     database-dependent parts of a payload (summary, FTP and weight as of the
     ride, sources, workout links) are read afresh by each build instead.
@@ -292,8 +293,14 @@ class _RideStreams:
         self._ranges = tuple(ranges)
         self._build = build
         self._decoded: Any = None
+        # One fixed-size digest, so the cache can account for its keys however
+        # many corrections a ride has. The blob's own digest is fixed-length
+        # and the ranges are integer pairs, so the encoding is unambiguous.
         self._digest = (
-            hashlib.sha256(blob).digest() if isinstance(blob, bytes) else None
+            hashlib.sha256(
+                hashlib.sha256(blob).digest() + repr(self._ranges).encode("ascii")
+            ).digest()
+            if isinstance(blob, bytes) else None
         )
 
     def decoded(self) -> Any:
@@ -318,7 +325,7 @@ class _RideStreams:
         """Return ``compute(self, *inputs)``, reusing an identical result."""
         if self._digest is None:
             return compute(self, *inputs)
-        key = (self._digest, self._ranges, name, *inputs)
+        key = (self._digest, name, *inputs)
         payload = _ride_cache.get(key, self._build)
         if payload is not None:
             return pickle.loads(zlib.decompress(payload))

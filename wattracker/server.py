@@ -189,9 +189,10 @@ class _DesktopCloudSyncUnavailable:
         del user_id
 
     def sync_unfinished(self):
-        return False
+        return frozenset()
 
-    def sync_failed(self):
+    def sync_failed(self, user_ids):
+        del user_ids
         return False
 
     def start(self):

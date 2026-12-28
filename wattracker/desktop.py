@@ -94,9 +94,11 @@ class _SyncWait(QMessageBox):
 
     finished_waiting = Signal()
 
-    def __init__(self, backend, window):
+    def __init__(self, backend, window, unfinished):
         super().__init__(window)
         self.backend = backend
+        # Every rider waited for, so only their failures are reported.
+        self._waited_for = set(unfinished)
         # A native macOS alert cannot change its text once it is shown.
         self.setOption(QMessageBox.Option.DontUseNativeDialog)
         self.setIcon(QMessageBox.Icon.Information)
@@ -131,18 +133,24 @@ class _SyncWait(QMessageBox):
     def _check(self):
         if time.monotonic() >= self._deadline:
             self._finish()
-        elif not self._notice and not self.backend.sync_unfinished():
-            if not self.backend.sync_failed():
-                self._finish()
-                return
-            self._notice = True
-            self._deadline = time.monotonic() + SYNC_NOTICE_S
-            self.setText("Cloud sync could not finish.")
-            self.setInformativeText(
-                "Your rides are saved on this computer. Wattracker will try "
-                "again the next time you open it, and is closing now."
-            )
-            self.quit_button.setText("Quit")
+            return
+        if self._notice:
+            return
+        unfinished = self.backend.sync_unfinished()
+        self._waited_for.update(unfinished)
+        if unfinished:
+            return
+        if not self.backend.sync_failed(self._waited_for):
+            self._finish()
+            return
+        self._notice = True
+        self._deadline = time.monotonic() + SYNC_NOTICE_S
+        self.setText("Cloud sync could not finish.")
+        self.setInformativeText(
+            "Your rides are saved on this computer. Wattracker will try "
+            "again the next time you open it, and is closing now."
+        )
+        self.quit_button.setText("Quit")
 
     def _finish(self):
         self.timer.stop()
@@ -180,12 +188,13 @@ class _Window(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event):
-        if not self._quit_confirmed and self.backend.sync_unfinished():
+        unfinished = () if self._quit_confirmed else self.backend.sync_unfinished()
+        if unfinished:
             # Refuse this close and ask from the normal event loop. A nested
             # modal loop here would run inside NSApplication.terminate: on
             # macOS; refusing the event cancels that termination cleanly.
             event.ignore()
-            self._wait_for_sync()
+            self._wait_for_sync(unfinished)
             return
         self.save_geometry()
         self.timer.stop()
@@ -195,12 +204,12 @@ class _Window(QMainWindow):
         # which can exit the process before run() reaches its cleanup.
         QApplication.exit(0)
 
-    def _wait_for_sync(self):
+    def _wait_for_sync(self, unfinished):
         if self.sync_wait is not None and self.sync_wait.isVisible():
             self.sync_wait.raise_()
             return
         self.activate()
-        self.sync_wait = _SyncWait(self.backend, self)
+        self.sync_wait = _SyncWait(self.backend, self, unfinished)
         self.sync_wait.finished_waiting.connect(self._quit_after_sync)
         self.sync_wait.open()
 
