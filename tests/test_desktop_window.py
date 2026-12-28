@@ -37,6 +37,47 @@ class Backend:
     shutdown = False
     def stop(self):
         self.shutdown = True
+    def sync_unfinished(self):
+        return False
+    def sync_failed(self):
+        return False
+"""
+
+_SYNCING = """
+steps = []
+
+class Syncing(Backend):
+    unfinished = True
+    failed = False
+    trigger = staticmethod(QApplication.closeAllWindows)
+    def start(self):
+        QTimer.singleShot(20, self.trigger)
+        # Timers need the QApplication, which exists only from here on.
+        for ms, step in steps:
+            QTimer.singleShot(ms, step)
+    def sync_unfinished(self):
+        return self.unfinished
+    def sync_failed(self):
+        return self.failed
+
+def window():
+    return next(w for w in QApplication.topLevelWidgets()
+                if isinstance(w, desktop._Window))
+
+def prompt():
+    wait = window().sync_wait
+    assert wait is not None and wait.isVisible()
+    return wait
+
+def later(ms, action):
+    # An exception inside a Qt slot is only printed, so record it here.
+    def run():
+        try:
+            action()
+        except Exception as exc:
+            errors.append(repr(exc))
+            QApplication.exit(3)
+    steps.append((ms, run))
 """
 
 
@@ -75,6 +116,91 @@ def test_close_while_starting():
         assert desktop.run(backend) == 0, errors
         assert backend.shutdown
     """)
+
+
+@pytest.mark.parametrize("trigger", ["closeAllWindows", "quit"])
+def test_close_waits_for_an_unfinished_sync_then_quits(trigger):
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        backend.trigger = QApplication.__TRIGGER__
+        seen = []
+        def still_open():
+            assert window().isVisible() and not backend.shutdown
+            seen.append(prompt().text())
+            backend.unfinished = False
+        later(1200, still_open)
+        assert desktop.run(backend) == 0, errors
+        assert not errors, errors
+        assert seen == ["Cloud sync is still finishing."] and backend.shutdown
+    """.replace("__TRIGGER__", trigger)))
+
+
+def test_close_can_quit_without_waiting_for_the_sync():
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        clicked = []
+        def quit_anyway():
+            clicked.append(True)
+            prompt().quit_button.click()
+        later(300, quit_anyway)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and clicked and backend.unfinished and backend.shutdown
+    """))
+
+
+@pytest.mark.parametrize("dismiss", ["cancel_button.click", "close"])
+def test_close_prompt_can_be_dismissed_to_keep_the_window_open(dismiss):
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        kept = []
+        def dismiss():
+            prompt().__DISMISS__()
+            backend.unfinished = False
+        def still_open():
+            assert window().isVisible() and not window().sync_wait.isVisible()
+            kept.append(True)
+            window().close()
+        later(300, dismiss)
+        later(1500, still_open)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and kept and backend.shutdown
+    """.replace("__DISMISS__", dismiss)))
+
+
+def test_close_reports_a_sync_that_fails_while_waiting_then_quits():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_NOTICE_S = 1
+        backend = Syncing()
+        seen = []
+        def fail():
+            prompt()
+            backend.failed, backend.unfinished = True, False
+        later(300, fail)
+        later(1300, lambda: seen.append(prompt().text()))
+        assert desktop.run(backend) == 0, errors
+        assert not errors and seen == ["Cloud sync could not finish."]
+        assert backend.shutdown
+    """))
+
+
+def test_waiting_for_a_sync_that_never_ends_is_bounded():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_WAIT_LIMIT_S = 1
+        backend = Syncing()
+        assert desktop.run(backend) == 0, errors
+        assert backend.unfinished and backend.shutdown
+        assert window().sync_wait is not None
+    """))
+
+
+def test_sigterm_does_not_ask_about_an_unfinished_sync():
+    _run(_SYNCING + textwrap.dedent("""
+        import os, signal
+        backend = Syncing()
+        backend.trigger = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        assert desktop.run(backend) == 0, errors
+        assert backend.shutdown and window().sync_wait is None
+    """))
 
 
 def test_backend_failure_exits_with_error():

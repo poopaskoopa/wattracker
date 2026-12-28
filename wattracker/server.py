@@ -188,6 +188,12 @@ class _DesktopCloudSyncUnavailable:
     def request_sync(self, user_id):
         del user_id
 
+    def sync_unfinished(self):
+        return False
+
+    def sync_failed(self):
+        return False
+
     def start(self):
         return None
 

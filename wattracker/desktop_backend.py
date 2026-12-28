@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import socket
+import sys
 import threading
 
 import uvicorn
@@ -46,6 +47,23 @@ class DesktopBackend:
             self._server.should_exit = True
         if self._thread.ident is not None:
             self._thread.join()
+
+    def sync_unfinished(self) -> bool:
+        """Whether closing now would interrupt a cloud sync."""
+        return self._ask_cloud_sync("sync_unfinished")
+
+    def sync_failed(self) -> bool:
+        """Whether the latest cloud sync attempt has to be retried later."""
+        return self._ask_cloud_sync("sync_failed")
+
+    def _ask_cloud_sync(self, question: str) -> bool:
+        # Uvicorn imports the server on its own thread; never import it here.
+        if not self.ready.is_set() or self.stopped.is_set():
+            return False
+        server = sys.modules.get("wattracker.server")
+        sync = getattr(getattr(server, "app", None), "state", None)
+        ask = getattr(getattr(sync, "cloud_sync", None), question, None)
+        return bool(ask()) if ask is not None else False
 
     def _serve(self) -> None:
         try:
