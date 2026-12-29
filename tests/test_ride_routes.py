@@ -283,9 +283,6 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'id="hrChartBlock"' not in r.text
     assert 'id="rideChartSummary"' in r.text
     assert 'aria-label="Target and measured power, cadence, and heart rate over workout time"' in r.text
-    assert 'id="chartPowerValue"' in r.text
-    assert 'id="chartCadenceValue"' in r.text
-    assert 'id="chartHrValue"' in r.text
     assert "<span class=\"label\">Cadence</span>" in r.text
     assert "devices.slice().filter" in r.text
     assert 'device.name === "(unknown)"' in r.text
@@ -320,9 +317,9 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "callback: fmtAxisTime" in r.text
     assert "function fmtAxisTime(value)" in r.text
     assert "var minutes = Number(value) / 60;" not in r.text
-    # Ending the ride must drop out of the full-screen overlay; otherwise the
-    # rider is left on a fixed, never-updating chart covering the whole page.
-    assert "if (!active) exitChartFullscreen();" in r.text
+    # Ending the ride must drop out of the full-screen view; otherwise the
+    # rider is left on fixed, never-updating numbers covering the whole page.
+    assert "if (!active) exitRideFullscreen();" in r.text
     # Both end buttons confirm first, and ending asks the server to finalize
     # rather than silently dropping the socket.
     assert 'document.getElementById("stopBtn").addEventListener("click", requestEndRide)' in r.text
@@ -356,9 +353,6 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'indicator.classList.toggle("erg-lit", ergEnabled)' in r.text
     assert "function fmtHms(sec)" in r.text
     assert "function blockRemaining(elapsed)" in r.text
-    assert 'id="clockElapsed"' in r.text
-    assert 'id="clockBlock"' in r.text
-    assert 'id="clockTotal"' in r.text
     # One faint horizontal grid, from the power axis only.
     assert "grid: {color: gridLine}" in r.text
     assert "function timeStepSize(duration)" in r.text
@@ -398,10 +392,10 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "pointHoverRadius: 4" in r.text
     # The target is a prescription of steps and ramps: it must not be rounded.
     assert "showLine: false, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,\n                    tension: 0, order: 5" in r.text
-    assert 'id="chartFullscreenBtn"' in r.text
-    assert 'aria-controls="rideChartPanel"' in r.text
+    assert 'id="rideFullscreenBtn"' in r.text
+    assert 'aria-controls="rideFullscreenPanel"' in r.text
     assert "panel.requestFullscreen || panel.webkitRequestFullscreen" in r.text
-    assert '"ride-chart-fullscreen-fallback"' in r.text
+    assert '"ride-fullscreen-fallback"' in r.text
     assert 'event.key === "Escape"' in r.text
     assert 'button.setAttribute("aria-pressed", active ? "true" : "false")' in r.text
     assert "rideChart.resize();" in r.text
@@ -558,15 +552,13 @@ def test_ride_page_end_workout_button_reuses_the_stop_path(client, monkeypatch):
     assert 'class="danger ride-end"' in r.text
     assert "End ride" in r.text
     # A real button in the footer controls, not in the aria-hidden canvas
-    # overlays - and still inside the panel that goes full screen, because
-    # full screen hides the rest of the page and the rider must still be
-    # able to end the ride from there.
-    panel = r.text.index('id="rideChartPanel"')
+    # overlays. Whether it is really on screen in full screen is asserted on
+    # layout in tests/test_dom_smoke.py.
+    panel = r.text.index('id="rideFullscreenPanel"')
     footer = r.text.index('<div class="ride-footer">')
     assert panel < r.text.index('<canvas id="rideChart"') < footer
     assert footer < r.text.index('id="endWorkoutBtn"')
     assert r.text.index('id="endWorkoutBtn"') < r.text.index('<dialog id="endRideDialog"')
-    assert '<div class="ride-chart-actions">' in r.text
     # Disabled until a ride is active, exactly like #stopBtn.
     assert 'document.getElementById("endWorkoutBtn").disabled = !active;' in r.text
     # One stop code path, shared with #stopBtn.
@@ -629,57 +621,26 @@ def test_ride_page_shows_the_servers_erg_message_over_the_raw_error(client,
 def test_ride_chart_end_button_styles(client):
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-actions { display: flex;" in r.text
     # End ride is a destructive pill on the danger fill (button.danger).
     assert "button.danger { background: var(--danger-fill);" in r.text
     assert ".ride-end { border-radius: var(--r-pill);" in r.text
     assert ".ride-end:disabled" in r.text
 
 
-def test_ride_chart_styles_support_live_metrics_and_fullscreen(client):
+def test_ride_fullscreen_styles_replace_the_chart_overlays(client):
+    """Full screen shows the real readouts, so nothing is drawn over the chart.
+
+    The layout itself (one screen, no scrolling) is measured in a browser by
+    tests/test_dom_smoke.py; this pins the hooks the page script relies on.
+    """
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-metrics strong" in r.text
-    assert "font-size: 28px" in r.text
-    assert ".ride-chart-metrics .metric-power { color: var(--s-power); }" in r.text
-    assert ".ride-chart-metrics .metric-cadence { color: var(--s-cadence); }" in r.text
-    assert ".ride-chart-metrics .metric-heart-rate { color: var(--s-hr); }" in r.text
-    assert ".ride-chart-block:fullscreen" in r.text
-    assert ".ride-chart-fullscreen-fallback" in r.text
-    assert "body.ride-chart-fullscreen-open" in r.text
-    assert ".ride-chart-clocks" in r.text
-    # Keep the clocks readable in a constrained surface without creating a
-    # broad high-priority layer over the chart traces.
-    clocks = re.search(r"\.ride-chart-clocks \{(?P<rule>.*?)\n\}", r.text, re.S)
-    assert clocks
-    clock_rule = clocks.group("rule")
-    assert "z-index: 2" in clock_rule
-    assert "top: 72%" in clock_rule
-    assert "background: color-mix(" in clock_rule
-    assert "border: 1px solid" in clock_rule
-    assert "width: fit-content" in clock_rule
-    assert "max-width: 96%" in clock_rule
-    assert "pointer-events: none; color: var(--text-bright);" in r.text
-    assert "text-shadow: 0 1px 5px var(--surface-inset), 0 0 12px var(--surface-inset);" in r.text
-    assert "letter-spacing: -0.02em; opacity: 0.82;" in r.text
-    assert "text-transform: uppercase; opacity: 0.62;" in r.text
+    assert "body.ride-fullscreen-open { overflow: hidden; }" in r.text
+    assert ".ride-fullscreen-panel.ride-fullscreen-fallback { position: fixed;" in r.text
+    assert "ride-chart-metrics" not in r.text
+    assert "ride-chart-clocks" not in r.text
     assert ".ride-chart-erg.erg-lit .erg-led" in r.text
-    # Fullscreen sizing follows the available panel space, including short
-    # viewports, instead of subtracting a fixed heading height from 100vh, and
-    # the flex column keeps the chart from being clipped below the fold.
     assert "height: clamp(260px, 28vw, 400px)" in r.text
-    assert "display: flex; flex-direction: column; overflow: hidden;" in r.text
-    assert "width: 100%; height: 100%; min-height: 0; max-width: none;" in r.text
-    assert "flex: 1 1 auto; height: auto; min-height: 0;" in r.text
-    assert "@media (max-height: 520px)" in r.text
-    assert "top: 68%; gap: 0.35rem; width: fit-content; max-width: 98%;" in r.text
-    assert "font-size: clamp(16px, 7vh, 42px);" in r.text
-    assert "font-size: clamp(18px, 5vh, 32px);" in r.text
-    assert ".ride-chart-clocks { gap: 0.2rem; padding: 0.2rem 0.3rem; max-width: 98%; }" in r.text
-    assert ".ride-chart-clocks strong { font-size: clamp(12px, 5vw, 28px); }" in r.text
-    assert ".ride-chart-heading { align-items: flex-start; flex-wrap: wrap; }" in r.text
-    assert ".ride-chart-actions button { flex: 1 1 0; min-width: 0; white-space: normal; line-height: 1.2; }" in r.text
-    assert "height: calc(100vh - 5.5rem)" not in r.text
 
 
 def test_ride_chart_device_indicator_styles(client):
