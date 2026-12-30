@@ -1017,7 +1017,10 @@ def die_at(world, step):
 
             def watched(*arguments, **options):
                 tick()
-                nested, inside[0] = inside[0], inside[0] or name == "rmtree"
+                # One step each: the stand-in for the atomic exchange on other
+                # systems is several renames, which macOS never shows.
+                nested = inside[0]
+                inside[0] = nested or name in ("rmtree", "exchange")
                 try:
                     result = real(*arguments, **options)
                 finally:

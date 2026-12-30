@@ -1679,10 +1679,20 @@ def _inject_connected_frame(page, warnings):
             function Tracked(url, protocols) {
                 const socket = protocols === undefined
                     ? new Native(url) : new Native(url, protocols);
+                // The simulation is over in about a second. Hold back what
+                // follows the injected frame, so that on a slow machine the
+                // ride does not end while the test is still looking at it.
+                socket.addEventListener('close', (event) => {
+                    if (window.__injected) event.stopImmediatePropagation();
+                });
                 socket.addEventListener('message', (event) => {
+                    if (window.__injected) {
+                        event.stopImmediatePropagation();
+                        return;
+                    }
                     let frame;
                     try { frame = JSON.parse(event.data); } catch (e) { return; }
-                    if (frame.status !== 'workout' || window.__injected) return;
+                    if (frame.status !== 'workout') return;
                     window.__injected = true;
                     window.setTimeout(() => {
                         socket.onmessage({data: JSON.stringify({
