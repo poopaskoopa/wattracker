@@ -1393,6 +1393,18 @@ def test_uninstall_leaves_files_it_did_not_create(fresh):
     assert os.listdir(fresh.paths.root) == ["mine.txt"]
 
 
+@pytest.mark.parametrize("record", ["{}", "damaged"])
+def test_uninstall_keeps_the_app_set_aside_by_an_unsettled_swap(fresh, capsys, record):
+    """The staged bundle may be the only app that still opens."""
+    assert fresh.mod.main(["install", "--installed-commit", fresh.first]) == 0
+    make_app(fresh.paths.staging / fresh.app.name, "only good copy")
+    fresh.paths.swap.write_text(record)
+    assert fresh.mod.main(["uninstall"]) == 0
+    (kept,) = fresh.paths.root.iterdir()
+    assert kept.name.startswith("kept-") and str(kept) in capsys.readouterr().out
+    assert label(kept / fresh.app.name) == "only good copy"
+
+
 @pytest.mark.parametrize("commit", [None, "main", "--upload-pack=x", "f" * 40, "abc"])
 def test_install_needs_a_real_commit_of_main(fresh, commit):
     arguments = ["--installed-commit=" + commit] if commit else []

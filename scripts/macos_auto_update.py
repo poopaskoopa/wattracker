@@ -1292,7 +1292,12 @@ def uninstall(paths, _args):
         commit = load_state(paths)["installed_commit"]
     except Damaged:
         commit = "unknown, because state.json is missing or damaged"
+    kept = None
     with single_instance(paths, wait=60):
+        if os.path.lexists(paths.swap) and paths.staging.exists():
+            # An exchange never settled: this may be the only good copy.
+            kept = paths.root / ("kept-" + secrets.token_hex(4))
+            os.rename(paths.staging, kept)
         for path in paths.created():
             remove(path)
         remove_temporaries(paths.root, r"\.[\w.-]+\.[0-9a-f]{8}")
@@ -1300,6 +1305,8 @@ def uninstall(paths, _args):
         paths.root.rmdir()
     print("Removed the updater. The app and the database backups are unchanged.")
     print("Installed commit, for a later install: %s" % commit)
+    if kept:
+        print("An update was interrupted. If the app does not open, its other copy is in %s" % kept)
     if paths.root.exists():
         print("Left in place, because it holds other files: %s" % paths.root)
 
