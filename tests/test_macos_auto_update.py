@@ -172,6 +172,15 @@ class World:
     def state(self):
         return json.loads(self.paths.state.read_text())
 
+    def builds(self):
+        """How often the build marked by ``counted`` ran."""
+        tries = self.home / "tries"
+        return len(tries.read_text().split()) if tries.exists() else 0
+
+    @property
+    def counted(self):
+        return "echo x >> '%s'" % (self.home / "tries")
+
     def ship(self, name="built-2", files=None, extra="", **sig):
         """Merge a desktop change whose build produces ``name``."""
         return self.commit({"packaging/build-macos.sh": self.build_script(name, extra, **sig),
@@ -297,7 +306,8 @@ def test_builds_for_desktop_changes(world, name):
 
 
 def test_a_deleted_desktop_file_counts(world):
-    (world.origin / "wattracker/db.py").unlink()
+    world.install(world.commit({"wattracker/old.py": "x"}))
+    (world.origin / "wattracker/old.py").unlink()
     tip = world.commit({})
     assert world.run() == "installed " + tip
 
@@ -440,6 +450,20 @@ def test_unreadable_checks_fail_closed(mod, github, answer):
     ("/repo/.venv/bin/python -m wattracker", True),
     ("/opt/Python.app/Contents/MacOS/Python -u -m wattracker --headless", True),
     ("/repo/.venv/bin/python3.12 /repo/.venv/bin/wattracker", True),
+    ("/Applications/Wattracker 2.app/Contents/MacOS/wattracker", True),
+    ("/Applications/My Rides.app/Contents/MacOS/wattracker", True),
+    ("/repo/dist/wattracker/wattracker --headless", True),
+    ("/My Files/dist/wattracker/wattracker", True),
+    ("/repo/.venv/bin/python -mwattracker", True),
+    ("/repo/.venv/bin/python -Im wattracker", True),
+    ("/repo/.venv/bin/python -m wattracker.__main__", True),
+    ("/repo/.venv/bin/python -m wattracker.restore_backup x.db", True),
+    ("/repo/.venv/bin/python -m uvicorn wattracker.server:app --port 1", True),
+    ("/repo/.venv/bin/python /repo/.venv/bin/uvicorn wattracker.server:app", True),
+    ("/repo/.venv/bin/python /repo/.venv/bin/wattracker-restore x.db", True),
+    ("/repo/.venv/bin/python /repo/.venv/bin/wattracker-connector", False),
+    ("/usr/bin/git -C /_work/wattracker/wattracker fetch", False),
+    ("/bin/bash /_work/wattracker/wattracker/run.sh", False),
     ("/repo/.venv/bin/python -m wattracker_connector", False),
     ("/repo/.venv/bin/python -m pytest wattracker", False),
     ("vim /repo/wattracker/server.py", False),
@@ -516,15 +540,59 @@ def test_opening_the_app_after_the_build_stops_the_exchange(world):
 
 
 def test_a_held_desktop_lock_stops_the_exchange(world):
-    world.ship()
+    world.ship(extra=world.counted)
     with open(world.data / "desktop.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
+        assert "desktop lock" in world.run()
+        assert world.builds() == 0  # Known before the build, not after it.
+        world.patch.setattr(world.mod, "require_unlocked", lambda paths: None)
         assert "desktop lock" in world.run()
     assert label(world.app) == "original"
     # A crash leaves the file behind unlocked. That is not the app running, and
     # the file is Qt's to remove.
     assert world.run().startswith("installed")
     assert (world.data / "desktop.lock").exists()
+
+
+def test_a_build_that_had_to_wait_is_kept_and_not_repeated(world):
+    tip = world.ship(extra=world.counted)
+    real = world.mod.replace_app
+
+    def busy(*_arguments):
+        raise world.mod.Busy("Wattracker is open")
+
+    world.patch.setattr(world.mod, "replace_app", busy)
+    for _ in range(5):
+        assert world.run().startswith("waiting")
+    assert world.builds() == 1 and world.state["attempts"] == {}
+    world.patch.setattr(world.mod, "replace_app", real)
+    assert world.run() == "installed " + tip
+    assert world.builds() == 1 and label(world.app) == "built-2"
+    assert "built" not in world.state and not world.paths.staging.exists()
+
+
+@pytest.mark.parametrize("change", ["tampered", "replaced", "new commit"])
+def test_a_kept_build_is_checked_again_before_use(world, change):
+    world.ship(extra=world.counted)
+    real = world.mod.replace_app
+    world.patch.setattr(world.mod, "replace_app", lambda *_: (_ for _ in ()).throw(world.mod.Busy("x")))
+    world.run()
+    world.patch.setattr(world.mod, "replace_app", real)
+    staged = world.paths.staging / world.app.name
+    if change == "tampered":
+        sig = json.loads((staged / "Contents/sig").read_text())
+        (staged / "Contents/sig").write_text(json.dumps({**sig, "valid": False}))
+        assert "signature is not valid" in world.run()
+        assert label(world.app) == "original" and "built" not in world.state
+        return
+    if change == "replaced":
+        staged.rename(world.home / "old")
+        make_app(staged, "planted")
+    else:
+        world.ship("built-3", extra=world.counted)
+    assert world.run().startswith("installed")
+    assert world.builds() == 2
+    assert label(world.app) == ("built-2" if change == "replaced" else "built-3")
 
 
 def test_the_desktop_lock_is_held_during_the_exchange_and_then_gone(world):
@@ -807,6 +875,22 @@ def test_never_installs_an_app_older_than_the_database(world):
     assert label(world.app) == "original"
 
 
+@pytest.mark.parametrize("line", ["SCHEMA_VERSION: int = 40", "SCHEMA_VERSION:Final[int]=40  # note"])
+def test_reads_an_annotated_schema_version(world, line):
+    write_db(world, schema=41)
+    world.ship(files={"wattracker/db.py": line + "\n"})
+    assert "schema v41 but this commit only knows v40" in world.run()
+
+
+@pytest.mark.parametrize("line", [
+    "SCHEMA_VERSION = BASE + 1", "SCHEMA_VERSION = 40\nSCHEMA_VERSION = 41", "", "SCHEMA_VERSION = '40'"])
+def test_holds_a_commit_whose_schema_cannot_be_read(world, line):
+    write_db(world, schema=41)
+    world.ship(files={"wattracker/db.py": line + "\n"}, extra=world.counted)
+    assert "which database schema" in world.run()
+    assert label(world.app) == "original" and world.builds() == 0
+
+
 def test_a_ride_saved_after_the_backup_stops_the_exchange(world):
     database = write_db(world)
     world.ship(files={"wattracker/db.py": "SCHEMA_VERSION = 40\n"})
@@ -885,42 +969,366 @@ def test_only_one_run_at_a_time(world):
 
 
 def test_sigterm_stops_the_build_and_saves_the_state(world):
-    world.ship(extra="sleep 60")
+    started = world.home / "started"
+    world.ship(extra="touch '%s'; sleep 60" % started)
     world.patch.setattr(world.mod.os, "umask", lambda mask: mask)
+    sent = []
+
+    def processes():
+        # Asked repeatedly during a build: the signal is sent from inside the
+        # wait for it, once the build is known to run, however slow the machine.
+        if started.exists() and not sent:
+            sent.append(True)
+            os.kill(os.getpid(), signal.SIGTERM)
+        return [(1, "launchd")]
+
+    world.patch.setattr(world.mod, "list_processes", processes)
     before = signal.getsignal(signal.SIGTERM)
-    timer = threading.Timer(2, os.kill, (os.getpid(), signal.SIGTERM))
-    timer.start()
     try:
         assert world.mod.main(["run"]) == 1
     finally:
-        timer.cancel()
         signal.signal(signal.SIGTERM, before)
-    assert world.state["last_result"] == "stopped by macOS"
+    assert sent and world.state["last_result"] == "stopped by macOS"
     assert world.state["attempts"] == {} and label(world.app) == "original"
 
 
-# --- updating itself ----------------------------------------------------
+# --- interrupted exchanges ----------------------------------------------
 
 
-def test_replaces_itself_from_green_main_and_builds_with_the_new_copy(world):
+def die_at(world, step):
+    """Run in a child that dies, as in a power loss, at the given step from the
+    moment the exchange is put on record. Returns whether it got that far."""
+    child = os.fork()
+    if child:
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        assert code in (0, 9)
+        return code == 9
+    try:
+        mod, passed, inside = world.mod, [None], [False]
+
+        def tick():
+            if passed[0] is not None and not inside[0]:
+                passed[0] += 1
+                if passed[0] == step:
+                    os._exit(9)
+
+        def watch(owner, name):
+            real = getattr(owner, name)
+
+            def watched(*arguments, **options):
+                tick()
+                nested, inside[0] = inside[0], inside[0] or name == "rmtree"
+                try:
+                    result = real(*arguments, **options)
+                finally:
+                    inside[0] = nested
+                tick()
+                return result
+            setattr(owner, name, watched)
+
+        def write_json(path, value, real=mod.write_json):
+            if path == world.paths.swap:
+                passed[0] = 0
+            real(path, value)
+
+        mod.write_json = write_json
+        for owner, name in ((mod, "exchange"), (mod, "full_sync"), (os, "rename"),
+                            (os, "replace"), (os, "unlink"), (shutil, "rmtree")):
+            watch(owner, name)
+        world.run()
+        os._exit(0)
+    finally:
+        os._exit(1)
+
+
+@pytest.mark.timeout(300)  # Some forty small updates in a row.
+def test_a_power_loss_at_any_step_keeps_the_old_app(world):
+    """Kill the updater at every step in turn, then let the next run recover."""
+    step, moved = 0, set()
+    while True:
+        step += 1
+        old, new = label(world.app), "v%d" % step
+        (world.home / "tries").unlink(missing_ok=True)
+        tip = world.ship(new, extra=world.counted)
+        died = die_at(world, step)
+        # At no moment is the old app gone.
+        kept = [world.app, *world.paths.staging.glob("*"), *world.paths.previous.glob("*")]
+        assert old in map(label, kept), step
+        moved.add(label(world.app) == new)
+        if died:
+            world.paths.retry.touch()  # Only to skip the wait between attempts.
+            result = world.run()
+            assert result in ("up to date", "installed " + tip), (step, result)
+        assert label(world.app) == new, step
+        assert [label(p) for p in world.paths.previous.iterdir()] == [old], step
+        assert world.state["installed_commit"] == tip, step
+        assert not world.paths.swap.exists() and not world.paths.staging.exists(), step
+        assert world.builds() == 1, step
+        if not died:
+            break
+    assert step > 12 and moved == {True, False}
+
+
+@pytest.fixture
+def crashed(world):
+    """The power went right after the exchange."""
+    world.tip = world.ship()
+    real = world.mod.exchange
+
+    def exchange(first, second):
+        real(first, second)
+        os._exit(9)
+
+    child = os.fork()
+    if not child:
+        try:
+            world.mod.exchange = exchange
+            world.run()
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+    assert label(world.app) == "built-2" and world.state["installed_commit"] == world.first
+    return world
+
+
+def test_recovery_reports_the_update_it_finishes(crashed):
+    crashed.processes.append((77, APP_COMMAND))  # The rider was first.
+    assert crashed.run() == "up to date"
+    assert crashed.state["installed_commit"] == crashed.tip
+    assert [label(p) for p in crashed.paths.previous.iterdir()] == ["original"]
+    assert len(crashed.notices) == 1 and crashed.tip[:7] in crashed.notices[0]
+
+
+def test_recovery_undoes_an_exchange_that_does_not_verify(crashed):
+    sig = json.loads((crashed.app / "Contents/sig").read_text())
+    (crashed.app / "Contents/sig").write_text(json.dumps({**sig, "valid": False}))
+    crashed.processes.append((77, APP_COMMAND))
+    assert crashed.run().startswith("waiting")
+    assert label(crashed.paths.staging / crashed.app.name) == "original"
+    crashed.processes.pop()
+    assert "the old one is back" in crashed.run()
+    assert label(crashed.app) == "original"
+    assert crashed.state["installed_commit"] == crashed.first
+
+
+def test_an_old_app_that_cannot_be_put_back_yet_is_not_deleted(world):
+    world.ship()
+    real, calls = world.mod.exchange, []
+
+    def exchange(first, second):
+        calls.append(first)
+        if len(calls) == 2:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real(first, second)
+
+    def codesign(*arguments):
+        if arguments == ("--verify", "--strict", world.app) and label(world.app) == "built-2":
+            return subprocess.CompletedProcess(arguments, 1, b"", b"")
+        return fake_codesign(*arguments)
+
+    world.patch.setattr(world.mod, "exchange", exchange)
+    world.patch.setattr(world.mod, "codesign", codesign)
+    assert "could not put the old app back" in world.run()
+    assert label(world.paths.staging / world.app.name) == "original"
+    assert "the old one is back" in world.run()
+    assert label(world.app) == "original" and not world.paths.staging.exists()
+
+
+def test_recovery_keeps_the_old_app_after_a_replacement_by_hand(crashed):
+    shutil.rmtree(crashed.app)
+    make_app(crashed.app, "by hand")
+    crashed.processes.append((77, APP_COMMAND))
+    crashed.run()
+    assert label(crashed.app) == "by hand"
+    assert [label(p) for p in crashed.paths.previous.iterdir()] == ["original"]
+
+
+def test_a_damaged_exchange_record_deletes_neither_app(crashed):
+    crashed.paths.swap.write_text("{")
+    crashed.processes.append((77, APP_COMMAND))
+    crashed.run()
+    kept, = crashed.paths.root.glob("kept-*")
+    assert label(kept / crashed.app.name) == "original"
+    assert str(kept) in crashed.notices[0]
+
+
+def test_install_after_a_crash_keeps_the_old_app(crashed):
+    crashed.paths.state.write_text("{")
+    mod = crashed.mod
+    for name, value in (("platform", SimpleNamespace(machine=lambda: "arm64")),
+                        ("find_app", lambda: crashed.app)):
+        crashed.patch.setattr(mod, name, value)
+    crashed.patch.setattr(mod.sys, "platform", "darwin")
+    crashed.patch.setattr(mod.os, "umask", lambda mask: mask)
+    assert mod.main(["install", "--installed-commit", crashed.tip]) == 0
+    assert [label(p) for p in crashed.paths.previous.iterdir()] == ["original"]
+
+
+def test_the_new_app_is_on_disk_before_the_exchange(world):
+    world.ship()
+    order = []
+    for name in ("flush_tree", "exchange"):
+        real = getattr(world.mod, name)
+        world.patch.setattr(world.mod, name, lambda *a, real=real, name=name: (
+            order.append((name, label(a[0]))), real(*a)))
+    world.run()
+    assert order == [("flush_tree", "built-2"), ("exchange", "built-2")]
+
+
+def test_flushes_every_file_of_a_bundle(world, tmp_path):
+    app = tmp_path / "x.app"
+    make_app(app, "x")
+    (app / "link").symlink_to("/nowhere")
+    synced = []
+    real = os.fsync
+    world.patch.setattr(world.mod.os, "fsync", lambda fd: (synced.append(os.fstat(fd).st_ino), real(fd)))
+    world.mod.flush_tree(app)
+    expected = {p.stat().st_ino for p in [app, *app.rglob("*")] if not p.is_symlink()}
+    assert expected <= set(synced)
+
+
+# --- damaged files ------------------------------------------------------
+
+
+STATE_DAMAGE = [
+    None, "", "{", "[]", "{}", "null", b"\xff\xfe", "[" * 100000, "directory",
+    '{"installed_commit": "main"}', '{"installed_commit": 7}',
+    '{"installed_commit": "SHA", "attempts": "x"}', '{"installed_commit": "SHA", "attempts": {"count": 1}}',
+    '{"installed_commit": "SHA", "current_at": "x"}', '{"installed_commit": "SHA", "current_at": NaN}',
+    '{"installed_commit": "SHA", "current_at": 1%s}' % ("0" * 400),
+    '{"installed_commit": "SHA", "notified": 3}', '{"installed_commit": "SHA", "built": []}',
+    '{"installed_commit": "SHA", "last_result": "\\ud800"}',
+]
+CONFIG_DAMAGE = [None, "", "[]", "{}", '{"app": 1, "build_python": "/p"}', '{"app": "x", "build_python": "/p"}']
+
+
+@pytest.mark.parametrize("name, content", [
+    *(("state", c) for c in STATE_DAMAGE), *(("config", c) for c in CONFIG_DAMAGE)],
+    ids=lambda value: repr(value)[:40])
+def test_damaged_files_are_reported_and_can_be_repaired(fresh, capsys, name, content):
+    world, main = fresh, fresh.mod.main
+    assert main(["install", "--installed-commit", world.first]) == 0
+    tip = world.ship()
+
+    def damage():
+        path = getattr(world.paths, name)
+        world.mod.remove(path)
+        if content == "directory":
+            path.mkdir()
+        elif isinstance(content, bytes):
+            path.write_bytes(content)
+        elif content is not None:
+            path.write_text(content.replace("SHA", world.first))
+
+    damage()
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        assert [main(["run"]) for _ in range(3)] == [1, 1, 1]
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    message = name + ".json is missing or damaged"
+    assert len(world.notices) == 1 and message in world.notices[0]
+    assert message in world.paths.log.read_text()
+    assert label(world.app) == "original"
+    capsys.readouterr()
+    assert main(["status"]) == 1
+    assert message in capsys.readouterr().out
+
+    assert main(["install", "--installed-commit", world.first]) == 0
+    assert world.run() == "installed " + tip
+    damage()
+    assert main(["uninstall"]) == 0
+    assert not world.paths.root.exists() and not world.paths.plist.exists()
+
+
+def test_a_full_disk_does_not_stop_the_cleanup(world):
+    world.ship(extra="echo junk > junk; exit 3")
+    real, writes = world.mod.write_private, []
+
+    def full(path, data):
+        writes.append(path)
+        if path == world.paths.state and len(writes) > 1:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(path, data)
+
+    world.patch.setattr(world.mod, "write_private", full)
+    world.run()
+    assert (world.home / "build-env").exists()  # It did build.
+    assert not (world.paths.repo / "junk").exists() and not world.paths.tmp.exists()
+    for _ in range(3):
+        world.run()
+    assert len([n for n in world.notices if "Cannot save" in n]) == 1
+
+
+def test_one_failing_cleanup_step_does_not_stop_the_others(world):
+    real = world.mod.git
+
+    def git(paths, *arguments, **options):
+        if arguments[0] == "clean":
+            raise world.mod.GitError("clean failed")
+        return real(paths, *arguments, **options)
+
+    world.patch.setattr(world.mod, "git", git)
+    assert world.run() == "up to date"
+    assert not world.paths.tmp.exists() and world.state["last_result"] == "up to date"
+
+
+def test_a_full_disk_after_the_exchange_does_not_lose_the_old_app(world):
+    tip = world.ship()
+    real = world.mod.write_private
+
+    def full(path, data):
+        if path == world.paths.state and b'"%s"' % tip.encode() in data and world.paths.swap.exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(path, data)
+
+    world.patch.setattr(world.mod, "write_private", full)
+    world.run()
+    world.run()
+    assert [label(p) for p in world.paths.previous.iterdir()] == ["original"]
+    world.patch.setattr(world.mod, "write_private", real)
+    assert world.run() == "up to date"
+    assert world.state["installed_commit"] == tip and not world.paths.swap.exists()
+
+
+def test_leftover_temporary_files_are_removed(world):
+    (world.paths.root / ".state.json.0123abcd").write_text("x")
+    (world.data / ".desktop.lock.0123456789abcdef").write_text("x")
+    world.ship()
+    assert world.run().startswith("installed")
+    assert not list(world.paths.root.glob(".state*")) and os.listdir(world.data) == []
+
+
+# --- a newer updater ----------------------------------------------------
+
+
+def test_a_new_updater_is_announced_once_and_never_installed(world):
     new = SCRIPT.read_text() + "\n# newer\n"
     tip = world.ship(files={"scripts/macos_auto_update.py": new})
-    assert "the app is next" in world.run()
-    assert world.paths.script.read_text() == new and label(world.app) == "original"
-    assert world.run() == "installed " + tip
+    assert world.run() == "installed " + tip  # App updates go on meanwhile.
+    assert "install command" in world.notices[0]  # And do not delay the news.
+    assert world.paths.script.read_bytes() == SCRIPT.read_bytes()
+    assert world.state["updater_outdated"] is True
+    world.paths.retry.touch()
+    world.run()
+    asked = [n for n in world.notices if "install command" in n]
+    assert len(asked) == 1
+    world.commit({"scripts/macos_auto_update.py": new + "# again\n"})
+    world.run()
+    world.run()
+    assert len([n for n in world.notices if "install command" in n]) == 2
+    world.commit({"scripts/macos_auto_update.py": SCRIPT.read_text()})
+    world.run()
+    assert world.state["updater_outdated"] is False
 
 
-def test_does_not_replace_itself_from_a_commit_without_green_checks(world):
+def test_an_updater_without_green_checks_is_not_announced(world):
     world.runs = [("tests", "failure")]
-    world.commit({"scripts/macos_auto_update.py": SCRIPT.read_text() + "\n# newer\n"})
-    assert world.run().startswith("held")
-    assert world.paths.script.read_bytes() == SCRIPT.read_bytes()
-
-
-def test_does_not_replace_itself_with_a_copy_that_cannot_start(world):
     world.commit({"scripts/macos_auto_update.py": "syntax error("})
-    assert "does not start" in world.run()
-    assert world.paths.script.read_bytes() == SCRIPT.read_bytes()
+    assert world.run() == "up to date" and world.notices == []
+    world.runs = GOOD
+    world.run()
+    assert len(world.notices) == 1
 
 
 @pytest.mark.skipif(not os.access("/usr/bin/python3", os.X_OK), reason="no system python3")
@@ -958,7 +1366,13 @@ def test_install_status_run_now_uninstall(fresh, capsys):
 
     capsys.readouterr()
     assert main(["status"]) == 0
-    assert world.first in capsys.readouterr().out
+    shown = capsys.readouterr().out
+    assert world.first in shown and "outdated" not in shown
+    world.commit({"scripts/macos_auto_update.py": "# newer"})
+    world.run()
+    capsys.readouterr()
+    assert main(["status"]) == 0
+    assert "outdated; run install again" in capsys.readouterr().out
     assert main(["run-now"]) == 0
     assert world.launched[-1][0] == "kickstart" and world.paths.retry.exists()
 

@@ -28,6 +28,7 @@ import ctypes
 import datetime as dt
 import errno
 import fcntl
+import hashlib
 import http.client
 import json
 import logging
@@ -95,14 +96,19 @@ BACKUPS_KEPT = 2
 STALL_NOTICE_S = 3 * 24 * 3600
 
 _SHA = re.compile(r"[0-9a-f]{40}")
-_SCHEMA = re.compile(rb"^SCHEMA_VERSION\s*=\s*(\d+)\s*(?:#.*)?$", re.MULTILINE)
+_SCHEMA = re.compile(
+    rb"^SCHEMA_VERSION[ \t]*(?::[^=\n]+)?=[ \t]*(\d+)[ \t]*(?:#.*)?$", re.MULTILINE)
 _BACKUP = re.compile(r"auto-update-\d{8}-\d{6}-schema\w+-to-\w+\.db")
 _BACKUP_PARTIAL = re.compile(_BACKUP.pattern + r"\.partial(?:-journal)?")
-_APP_PROCESS = re.compile(
-    r"/wattracker\.app/Contents/MacOS/wattracker(?=\s|$)", re.IGNORECASE)
+# Any bundle holding this executable, because a copy can be renamed.
+_APP_PROCESS = re.compile(r"\.app/Contents/MacOS/wattracker(?=\s|$)", re.IGNORECASE)
 _SERVER_PROCESS = re.compile(
-    r"\s-m\s+wattracker(?=\s|$)"
-    r"|python[\d.]*\s+(?:-\S+\s+)*\S*/bin/wattracker(?=\s|$)", re.IGNORECASE)
+    # python -m wattracker, -mwattracker, and its offline database tools.
+    r"\s-\w*m\s*wattracker(?:\.[\w.]+)?(?=\s|$)"
+    r"|\swattracker\.server(?::\w+)?(?=\s|$)"  # uvicorn wattracker.server:app
+    r"|python[\d.]*\s+(?:-\S+\s+)*\S*/bin/wattracker(?:-restore|-ftp-rescore)?(?=\s|$)"
+    # The frozen app without its bundle, as the program and not as an argument.
+    r"|^(?:/(?:(?! [-/])[^/])+)*/wattracker/wattracker(?=\s|$)", re.IGNORECASE)
 
 log = logging.getLogger("wattracker-updater")
 
@@ -117,6 +123,10 @@ class Retry(Exception):
 
 class Held(Exception):
     """This commit will not be installed without a person or a newer commit."""
+
+
+class Damaged(Held):
+    """A file of the updater's own cannot be used."""
 
 
 class Failed(Exception):
@@ -143,6 +153,8 @@ class Paths:
         self.tmp = self.root / "tmp"
         self.config = self.root / "config.json"
         self.state = self.root / "state.json"
+        self.swap = self.root / "swap.json"
+        self.notice = self.root / "last-notice"
         self.lock = self.root / "lock"
         self.retry = self.root / "retry-requested"
         self.log = self.root / "updater.log"
@@ -157,7 +169,7 @@ class Paths:
         logs = [Path("%s%s" % (p, s)) for p in (self.log, self.build_log, self.agent_err)
                 for s in ("", ".1", ".2")]
         return [self.script.parent, self.repo, self.staging, self.previous, self.tmp,
-                self.config, self.state, self.retry, *logs, self.lock]
+                self.config, self.state, self.swap, self.retry, self.notice, *logs, self.lock]
 
 
 def home_dir():
@@ -177,16 +189,47 @@ def private_dir(path):
     os.chmod(path, 0o700)
 
 
+def full_sync(fd):
+    """Flush to the disk itself; on macOS fsync stops at the drive's cache."""
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    except (AttributeError, OSError):
+        os.fsync(fd)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        full_sync(fd)
+    finally:
+        os.close(fd)
+
+
+def flush_tree(top):
+    """Make a bundle survive a power loss: each file to the drive, then the
+    drive's cache once, which is what costs time."""
+    for folder, _folders, names in os.walk(top):
+        for path in [os.path.join(folder, name) for name in names] + [folder]:
+            if not os.path.islink(path):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+    sync_directory(top)
+
+
 def write_private(path, data):
-    """Replace ``path`` in one step, readable only by this user."""
+    """Replace ``path`` in one durable step, readable only by this user."""
     temp = path.with_name(".%s.%s" % (path.name, secrets.token_hex(4)))
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
             out.flush()
-            os.fsync(out.fileno())
+            full_sync(out.fileno())
         os.replace(temp, path)
+        sync_directory(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp)
@@ -197,14 +240,71 @@ def write_json(path, value):
     write_private(path, json.dumps(value, indent=2, sort_keys=True).encode() + b"\n")
 
 
-def read_json(path):
+def _is_text(value):
+    try:
+        return isinstance(value, str) and b"\0" not in value.encode()
+    except UnicodeEncodeError:
+        return False
+
+
+def _is_path(value):
+    return _is_text(value) and os.path.isabs(value)
+
+
+def _is_commit(value):
+    return _is_text(value) and bool(_SHA.fullmatch(value))
+
+
+def _is_number(value):
+    # The range also refuses NaN and infinity, which json accepts.
+    return type(value) in (int, float) and 0 <= value < 1e12
+
+
+def _is_inode(value):
+    return type(value) is int and value > 0
+
+
+def _is_attempts(value):
+    return value == {} or _has_shape(value, _ATTEMPTS, ("commit", "count", "at"))
+
+
+def _has_shape(value, shape, required):
+    return (isinstance(value, dict) and all(key in value for key in required)
+            and all(check(value[key]) for key, check in shape.items() if key in value))
+
+
+_ATTEMPTS = {"commit": _is_commit, "count": lambda n: type(n) is int and n >= 0,
+             "at": _is_number, "error": _is_text}
+_BUILT = {"commit": _is_commit, "inode": _is_inode}
+_CONFIG = {"app": _is_path, "build_python": _is_path}
+_STATE = {
+    "installed_commit": _is_commit, "installed_at": _is_text, "seen_commit": _is_commit,
+    "last_run": _is_text, "last_result": _is_text, "current_at": _is_number,
+    "attempts": _is_attempts, "built": lambda value: _has_shape(value, _BUILT, _BUILT),
+    "notified": lambda value: isinstance(value, list) and all(map(_is_text, value)),
+    "updater_outdated": lambda value: type(value) is bool,
+}
+_SWAP = {"app": _is_path, "commit": _is_commit, "old": _is_inode, "new": _is_inode}
+
+
+def _load(path, shape, required):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError("%s does not hold an object" % path)
+        usable = _has_shape(value, shape, required)
+    except (OSError, ValueError, RecursionError):
+        usable = False
+    if not usable:
+        raise Damaged("%s is missing or damaged; run install again with --installed-commit"
+                      % path.name)
     return value
+
+
+def load_config(paths):
+    return _load(paths.config, _CONFIG, _CONFIG)
+
+
+def load_state(paths):
+    return _load(paths.state, _STATE, ("installed_commit",))
 
 
 def remove(path):
@@ -214,6 +314,21 @@ def remove(path):
     else:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+
+
+def remove_temporaries(folder, pattern):
+    """Delete the temporary files that a killed run left in ``folder``."""
+    for name in os.listdir(folder):
+        if re.fullmatch(pattern, name) and not (folder / name).is_dir():
+            os.unlink(folder / name)
+
+
+def inode(path):
+    """What tells one bundle from another, wherever it was renamed to."""
+    try:
+        return os.lstat(path).st_ino
+    except FileNotFoundError:
+        return None
 
 
 def not_shared(path):
@@ -638,22 +753,32 @@ def back_up(paths, old_schema, new_schema):
     log.info("backed up the database to %s", folder / name)
 
 
-def protect_database(paths, installed, target):
-    """Back up the database if needed; return its mark, for a last check."""
+def check_database(paths, target):
+    """Refuse a commit that cannot open the database as it is now."""
+    new = schema_version(paths, target)
+    if new is None:
+        raise Held("cannot tell which database schema this commit needs")
     database = paths.data / "wattracker.db"
     if not database.is_file():
-        return None
-    new = schema_version(paths, target)
-    old = schema_version(paths, installed)
-    mark = database_mark(database)
+        return
     try:
         with open_read_only(database) as source:
             stored = source.execute("PRAGMA user_version").fetchone()[0]
     except sqlite3.Error as exc:
         raise Failed("cannot read the database: %s" % exc) from None
-    if new is not None and stored > new:
+    if stored > new:
         raise Held("the database is schema v%d but this commit only knows v%d" % (stored, new))
-    if new is None or old != new:
+
+
+def protect_database(paths, installed, target):
+    """Back up the database if needed; return its mark, for a last check."""
+    database = paths.data / "wattracker.db"
+    if not database.is_file():
+        return None
+    mark = database_mark(database)
+    check_database(paths, target)
+    old, new = schema_version(paths, installed), schema_version(paths, target)
+    if old != new:
         back_up(paths, old, new)
     if database_mark(database) != mark:
         raise Busy("the database changed during the update")
@@ -661,6 +786,22 @@ def protect_database(paths, installed, target):
 
 
 # --- the exchange -------------------------------------------------------
+
+
+def require_unlocked(paths):
+    """Raise Busy if the app holds its desktop.lock. Creates and keeps nothing."""
+    try:
+        fd = os.open(paths.data / "desktop.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise Busy("cannot check Wattracker's desktop lock") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Busy("Wattracker holds its desktop lock") from None
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -676,6 +817,7 @@ def desktop_lock(paths):
         yield
         return
     path = paths.data / "desktop.lock"
+    remove_temporaries(paths.data, r"\.desktop\.lock\.[0-9a-f]{16}")
     temp = paths.data / (".desktop.lock.%s" % secrets.token_hex(8))
     fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     created = False
@@ -724,40 +866,96 @@ def uninterrupted():
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
-def replace_app(paths, app, staged, database_was):
-    """Exchange the staged and the installed app. ``staged`` then holds the old
-    one. On any problem the old app is back in place."""
+def replace_app(paths, state, staged, commit, database_was, app):
+    """Exchange the staged and the installed app, and settle the result."""
     with desktop_lock(paths):
         require_idle(paths)
         database = paths.data / "wattracker.db"
         if database_was is not None and database_mark(database) != database_was:
             raise Busy("the database changed during the update")
+        # On disk before anything moves, so that a power loss at any point
+        # leaves enough to tell the two bundles apart.
+        write_json(paths.swap, {
+            "app": str(app), "commit": commit, "old": inode(app), "new": inode(staged)})
         try:
             exchange(staged, app)
         except OSError as exc:
+            settle_swap(paths, state, locked=True)  # Nothing moved.
             if exc.errno in (errno.EPERM, errno.EACCES):
                 raise Held(
                     "macOS refused to change %s. Allow python3 under System Settings > "
                     "Privacy & Security > App Management, then use run-now" % app) from None
             raise Failed("could not exchange the apps: %s" % exc) from None
         try:
-            if codesign("--verify", "--strict", app).returncode:
-                raise Failed("the app did not verify after the exchange")
-        except BaseException:
-            try:
-                exchange(staged, app)
-            except OSError as exc:
-                rescue = paths.root / ("rescue-" + secrets.token_hex(4))
-                os.rename(paths.staging, rescue)
-                raise Held("could not put the old app back (%s); it is in %s" % (exc, rescue)) from None
-            raise
-        # Something may have launched the old copy between the check and the
-        # exchange, and be loading a mix of both. It stops at the lock.
-        deadline = time.monotonic() + LATE_START_S
-        with contextlib.suppress(Busy):
-            while running(paths, app_only=True) and time.monotonic() < deadline:
-                log.warning("Wattracker was opened during the exchange; holding its lock")
-                time.sleep(1)
+            settle_swap(paths, state, locked=True)
+        finally:
+            # Something may have launched a copy between the check and the
+            # exchange, and be loading a mix of both. It stops at the lock.
+            deadline = time.monotonic() + LATE_START_S
+            with contextlib.suppress(Busy):
+                while running(paths, app_only=True) and time.monotonic() < deadline:
+                    log.warning("Wattracker was opened during the exchange; holding its lock")
+                    time.sleep(1)
+
+
+def settle_swap(paths, state, locked=False):
+    """Bring the record of an exchange to its end, from wherever it stopped.
+
+    Every exchange ends here, in the run that made it or, after a crash, in the
+    next one. Each step can be repeated, and the record goes last. Returns the
+    commit if the new app is installed.
+    """
+    if not os.path.lexists(paths.swap):
+        return None
+    try:
+        swap = _load(paths.swap, _SWAP, _SWAP)
+    except Damaged:
+        # Which bundle is which is unknown, so neither may be deleted.
+        if paths.staging.exists():
+            kept = paths.root / ("kept-" + secrets.token_hex(4))
+            os.rename(paths.staging, kept)
+            nag(paths, "An update was interrupted and its record is damaged. "
+                       "The app it set aside is in %s" % kept)
+        remove(paths.swap)
+        return None
+    app = Path(swap["app"])
+    staged = paths.staging / app.name
+    here, aside = inode(app), inode(staged)
+    installed = here == swap["new"]
+    if installed and aside == swap["old"]:
+        if codesign("--verify", "--strict", app).returncode:
+            undo_swap(paths, app, staged, locked)
+            remove(paths.swap)
+            raise Failed("the new app did not verify once installed; the old one is back")
+        sync_directory(app.parent)
+    if aside == swap["old"]:
+        # The new app is in place, or someone replaced it by hand since. The
+        # staged copy is the only one of the old app until this rename.
+        remove(paths.previous)
+        private_dir(paths.previous)
+        # Not named .app, so that macOS never offers the old copy to open.
+        os.rename(staged, paths.previous / (app.name + ".previous"))
+        sync_directory(paths.previous)
+    if installed:
+        state.pop("built", None)
+        state.update(installed_commit=swap["commit"], attempts={}, current_at=time.time(),
+                     installed_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+        write_json(paths.state, state)
+    remove(paths.swap)
+    return swap["commit"] if installed else None
+
+
+def undo_swap(paths, app, staged, locked):
+    # After a crash the app may be open by now; then this waits, too.
+    with contextlib.nullcontext() if locked else desktop_lock(paths):
+        if not locked:
+            require_idle(paths)
+        try:
+            exchange(staged, app)
+        except OSError as exc:
+            raise Held("could not put the old app back (%s); it is in %s"
+                       % (exc, paths.staging)) from None
+        sync_directory(app.parent)
 
 
 # --- one run ------------------------------------------------------------
@@ -771,26 +969,41 @@ def notify(message):
         capture(["/usr/bin/osascript", *script, message], timeout=30)
 
 
-def notify_once(state, commit, message):
+def notify_once(state, key, message):
     seen = state.setdefault("notified", [])
-    if commit not in seen:
-        state["notified"] = (seen + [commit])[-20:]
+    if key not in seen:
+        state["notified"] = (seen + [key])[-20:]
         notify(message)
 
 
-def refresh_self(paths, commit):
-    """Replace the installed copy of this file with the one from ``commit``."""
+def nag(paths, message):
+    """Notify about a lasting problem, at most once every few days.
+
+    The time is that of a file rather than in state.json, which may be the
+    problem. Setting it needs no disk space, since install creates the file.
+    """
+    log.warning("%s", message)
+    with contextlib.suppress(OSError):
+        if 0 <= time.time() - os.stat(paths.notice).st_mtime < STALL_NOTICE_S:
+            return
+    with contextlib.suppress(OSError):
+        paths.notice.touch()
+    notify(message)
+
+
+def updater_version(paths, commit):
+    """A name for the updater on ``commit`` if it is not the installed one."""
     new = file_at(paths, commit, SELF_PATH)
-    if new is None or new == paths.script.read_bytes():
-        return False
-    trial = paths.tmp / "macos_auto_update.py"
-    write_private(trial, new)
-    # A copy that cannot start could never replace itself again.
-    result = capture([AGENT_PYTHON, "-I", "-B", trial, "self-check"], timeout=60)
-    if result.returncode or text(result.stdout) != "ok":
-        raise Held("the new updater does not start: %s" % text(result.stderr)[-300:])
-    write_private(paths.script, new)
-    return True
+    if new is None or (paths.script.is_file() and new == paths.script.read_bytes()):
+        return None
+    return "updater:" + hashlib.sha256(new).hexdigest()[:16]
+
+
+def report_new_updater(state, version):
+    # Never replaced automatically: a bad copy could not be replaced by a good
+    # one, and nothing would say so.
+    notify_once(state, version, "The updater itself has a new version. Run its install command "
+                                "again from an up-to-date checkout; app updates continue.")
 
 
 def build(paths, config, commit):
@@ -805,10 +1018,17 @@ def build(paths, config, commit):
 def update(paths, config, state, commit):
     app = Path(config["app"])
     installed = state["installed_commit"]
+    staged = paths.staging / app.name
+    # Everything that can be known to stop the exchange, before a build.
+    require_idle(paths)
+    require_unlocked(paths)
     check_app_path(paths, app)
     check_build_python(Path(config["build_python"]))
     signature(app)
-    if shutil.disk_usage(paths.root).free < BUILD_FREE_BYTES:
+    check_database(paths, commit)
+    # A finished build that had to wait for Wattracker is used again.
+    ready = state.get("built") == {"commit": commit, "inode": inode(staged)}
+    if not ready and shutil.disk_usage(paths.root).free < BUILD_FREE_BYTES:
         raise Held("not enough free disk space to build (%d GB needed)" % (BUILD_FREE_BYTES >> 30))
     attempts = state.get("attempts") or {}
     count = attempts.get("count", 0) if attempts.get("commit") == commit else 0
@@ -822,34 +1042,38 @@ def update(paths, config, state, commit):
     state["attempts"] = {"commit": commit, "count": count + 1, "at": time.time()}
     write_json(paths.state, state)
     try:
-        log.info("building %s", commit)
-        build(paths, config, commit)
-        remove(paths.staging)
-        private_dir(paths.staging)
-        staged = paths.staging / app.name
-        os.rename(paths.built_app, staged)
+        if not ready:
+            log.info("building %s", commit)
+            state.pop("built", None)
+            build(paths, config, commit)
+            remove(paths.staging)
+            private_dir(paths.staging)
+            os.rename(paths.built_app, staged)
         check_replacement(staged, app)
+        if not ready:
+            flush_tree(staged)
+            state["built"] = {"commit": commit, "inode": inode(staged)}
+            write_json(paths.state, state)
         database_was = protect_database(paths, installed, commit)
         with uninterrupted():
-            replace_app(paths, app, staged, database_was)
-            state.update(installed_commit=commit, attempts={},
-                         installed_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
-            write_json(paths.state, state)
-            remove(paths.previous)
-            private_dir(paths.previous)
-            # Not named .app, so that macOS never offers the old copy to open.
-            os.rename(staged, paths.previous / (app.name + ".previous"))
+            replace_app(paths, state, staged, commit, database_was, app)
     except BaseException as exc:
         if state["installed_commit"] == commit:
-            raise  # Installed; only putting the old copy away went wrong.
+            raise  # Installed; only recording it went wrong. settle_swap will.
         if isinstance(exc, (Busy, Terminated)):
             state["attempts"] = attempts  # Interrupted, not broken.
         else:
-            state["attempts"]["error"] = str(exc) or type(exc).__name__
+            state.pop("built", None)
+            state["attempts"]["error"] = printable(exc)
             if isinstance(exc, Held):
                 # Another build of the same commit would end the same way.
                 state["attempts"]["count"] = MAX_ATTEMPTS
         raise
+
+
+def printable(exc):
+    """Text that can be stored and shown whatever bytes it was made from."""
+    return (str(exc) or type(exc).__name__).encode("utf-8", "replace").decode()
 
 
 def cycle(paths, config, state):
@@ -859,72 +1083,96 @@ def cycle(paths, config, state):
     installed = state["installed_commit"]
     if not is_ancestor(paths, installed, commit):
         raise Held("main no longer contains the installed commit %s" % installed[:12])
-    changes = relevant(changed_files(paths, installed, commit))
-    script = file_at(paths, commit, SELF_PATH)
-    if not changes:
+    version = updater_version(paths, commit)
+    state["updater_outdated"] = version is not None
+    if not relevant(changed_files(paths, installed, commit)):
         state["current_at"] = time.time()
-        if script in (None, paths.script.read_bytes()):
-            return "up to date"
+        state.pop("built", None)
+        if version and version not in state.get("notified", []):
+            with contextlib.suppress(Retry, Held):  # Asked again on the next run.
+                judge_checks(fetch_checks(commit), commit)
+                report_new_updater(state, version)
+        return "up to date"
     judge_checks(fetch_checks(commit), commit)
-    if refresh_self(paths, commit):
-        # Let the new copy do the build, in case it is what makes it work.
-        return "updated the updater itself" + ("; the app is next" if changes else "")
-    require_idle(paths)
+    if version:
+        report_new_updater(state, version)
     update(paths, config, state, commit)
-    state["current_at"] = time.time()
-    notify("Updated to %s. The previous version is kept." % commit[:7])
+    report_installed(commit)
     return "installed %s" % commit
+
+
+def report_installed(commit):
+    notify("Updated to %s. The previous version is kept." % commit[:7])
+
+
+def clean_up(paths, state):
+    """Free what a run used. One step failing must not stop the others."""
+    steps = [lambda: remove(paths.tmp),
+             lambda: remove_temporaries(paths.root, r"\.[\w.-]+\.[0-9a-f]{8}")]
+    if (paths.repo / ".git").is_dir():
+        # A finished or abandoned build is gigabytes; nothing reuses it there.
+        steps.insert(0, lambda: git(paths, "clean", "-ffdxq"))
+    # While an exchange is on record, staging may hold the only old app.
+    if not os.path.lexists(paths.swap) and "built" not in state:
+        steps.append(lambda: remove(paths.staging))
+    for step in steps:
+        try:
+            step()
+        except (GitError, OSError) as exc:
+            log.warning("cleaning up: %s", printable(exc))
 
 
 def run(paths):
     """The LaunchAgent's entry point."""
-    config, state = read_json(paths.config), read_json(paths.state)
-    if not _SHA.fullmatch(str(state.get("installed_commit"))):
-        raise Held("not installed: run the install command first")
-    if paths.retry.exists():
-        paths.retry.unlink()
-        state.update(attempts={}, notified=[])
-    remove(paths.tmp)
-    private_dir(paths.tmp)
+    config, state = load_config(paths), load_state(paths)
     problem = False
     try:
+        if paths.retry.exists():
+            paths.retry.unlink()
+            state.update(attempts={}, notified=[
+                key for key in state.get("notified", []) if key.startswith("updater:")])
+        remove(paths.tmp)
+        private_dir(paths.tmp)
+        recovered = settle_swap(paths, state)
+        if recovered:
+            log.info("finished the interrupted update to %s", recovered)
+            report_installed(recovered)
         result = cycle(paths, config, state)
     except Busy as exc:
-        result = "waiting: %s" % exc
+        result = "waiting: %s" % printable(exc)
     except Retry as exc:
-        result = "will retry: %s" % exc
+        result = "will retry: %s" % printable(exc)
     except Terminated:
         result = "stopped by macOS"
         raise
     except Held as exc:
-        result = "held: %s" % exc
+        result = "held: %s" % printable(exc)
         problem = True
     except Exception as exc:
+        # Set first: the finally below needs it whatever happens here.
+        result = "failed: %s" % printable(exc)
+        problem = True
         if isinstance(exc, GitError):
-            remove(paths.repo)  # Perhaps damaged by a killed run; fetch it again.
+            # Perhaps damaged by a killed run; fetch it again.
+            shutil.rmtree(paths.repo, ignore_errors=True)
         elif not isinstance(exc, Failed):
             log.exception("unexpected error")
-        result = "failed: %s" % (exc or type(exc).__name__)
-        problem = True
     finally:
         log.info("%s", result)
-        commit = state.get("seen_commit", "")
+        # First, because on a full disk it makes room for the state.
+        clean_up(paths, state)
         if problem:
+            commit = state.get("seen_commit", state["installed_commit"])
             notify_once(state, commit, "Update to %s %s" % (commit[:7], result))
         # Whatever the cause, silence must not pass for being up to date.
-        since = time.time() - max(state.get("current_at", 0), state.get("stall_notice_at", 0))
-        if since > STALL_NOTICE_S:
-            state["stall_notice_at"] = time.time()
-            notify("No update for several days. Last run: %s" % result)
+        if not 0 <= time.time() - state.get("current_at", 0) < STALL_NOTICE_S:
+            nag(paths, "No update for several days. Last run: %s" % result)
         state["last_run"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         state["last_result"] = result
-        write_json(paths.state, state)
-        # A finished or abandoned build is gigabytes; nothing reuses it.
-        with contextlib.suppress(GitError, OSError):
-            if (paths.repo / ".git").is_dir():
-                git(paths, "clean", "-ffdxq")
-        remove(paths.staging)
-        remove(paths.tmp)
+        try:
+            write_json(paths.state, state)
+        except OSError as exc:
+            nag(paths, "Cannot save the updater's state: %s" % printable(exc))
     return result
 
 
@@ -978,7 +1226,16 @@ def install(paths, args):
     private_dir(paths.root)
     with single_instance(paths):
         private_dir(paths.tmp)
-        config, state = read_json(paths.config), read_json(paths.state)
+        config, state = {}, {}
+        for path, load, target in ((paths.config, load_config, config),
+                                   (paths.state, load_state, state)):
+            try:
+                target.update(load(paths))
+            except Damaged:
+                if os.path.lexists(path):
+                    print("%s was damaged and is replaced." % path.name)
+                    remove(path)
+        settle_swap(paths, state)  # Before anything here can touch the old app.
         app = Path(args.app or config.get("app") or find_app())
         python = Path(args.build_python or config.get("build_python") or default_build_python())
         check_app_path(paths, app)
@@ -1002,7 +1259,12 @@ def install(paths, args):
         if check.returncode or text(check.stdout) != "ok":
             raise Held("the updater does not start under %s: %s" % (AGENT_PYTHON, text(check.stderr)))
         write_json(paths.config, {"app": str(app), "build_python": str(python)})
-        state.update(installed_commit=commit, attempts={}, notified=[], current_at=time.time())
+        state.pop("built", None)
+        state.update(installed_commit=commit, attempts={}, notified=[], current_at=time.time(),
+                     updater_outdated=False)
+        remove(paths.staging)
+        write_private(paths.notice, b"")
+        os.utime(paths.notice, (0, 0))
         write_json(paths.state, state)
         paths.plist.parent.mkdir(mode=0o700, exist_ok=True)
         write_private(paths.plist, plistlib.dumps(agent_plist(paths)))
@@ -1026,10 +1288,14 @@ def uninstall(paths, _args):
         print("Not installed.")
         return
     private_dir(paths.root)
-    commit = read_json(paths.state).get("installed_commit")
+    try:
+        commit = load_state(paths)["installed_commit"]
+    except Damaged:
+        commit = "unknown, because state.json is missing or damaged"
     with single_instance(paths, wait=60):
         for path in paths.created():
             remove(path)
+        remove_temporaries(paths.root, r"\.[\w.-]+\.[0-9a-f]{8}")
     with contextlib.suppress(OSError):
         paths.root.rmdir()
     print("Removed the updater. The app and the database backups are unchanged.")
@@ -1051,31 +1317,44 @@ def run_now(paths, _args):
 
 
 def status(paths, _args):
-    config, state = read_json(paths.config), read_json(paths.state)
-    if not state:
+    if not any(map(os.path.lexists, (paths.config, paths.state, paths.script, paths.plist))):
         print("Not installed.")
         return 1
+    config, state, problems = {}, {}, []
+    for load, target in ((load_config, config), (load_state, state)):
+        try:
+            target.update(load(paths))
+        except Damaged as exc:
+            problems.append(("PROBLEM", exc))
     loaded = not launchctl("print", "%s/%s" % (_domain(), LABEL)).returncode
     attempts = state.get("attempts") or {}
-    rows = [
+    try:
+        now = running(paths) or "not running"
+    except Busy as exc:
+        now = exc
+    rows = problems + [
         ("Agent", "loaded" if loaded else "NOT loaded; run install again"),
-        ("App", config.get("app")),
-        ("Installed commit", state.get("installed_commit")),
-        ("Installed at", state.get("installed_at", "before the updater")),
+        ("App", config.get("app", "unknown")),
+        ("Installed commit", state.get("installed_commit", "unknown")),
+        ("Installed at", state.get("installed_at", "before the updater" if state else "unknown")),
         ("Latest main seen", state.get("seen_commit", "none yet")),
         ("Last run", state.get("last_run", "none yet")),
         ("Last result", state.get("last_result", "none yet")),
-        ("Wattracker now", running(paths) or "not running"),
+        ("Wattracker now", now),
+        ("Updater", "outdated; run install again from an up-to-date checkout"
+         if state.get("updater_outdated") else "current" if state else "unknown"),
         ("Log", paths.log),
     ]
     if attempts.get("count"):
-        rows.insert(7, ("Failed attempts", "%s for %s: %s" % (
+        rows.append(("Failed attempts", "%s for %s: %s" % (
             attempts["count"], attempts["commit"][:12], attempts.get("error", "interrupted"))))
-    kept = paths.previous / (Path(str(config.get("app"))).name + ".previous")
-    rows.append(("Previous app", kept if kept.exists() else "none"))
+    if state.get("built"):
+        rows.append(("Ready to install", state["built"]["commit"]))
+    kept = sorted(paths.previous.glob("*.previous"))
+    rows.append(("Previous app", kept[0] if kept else "none"))
     for label, value in rows:
         print("%-17s %s" % (label + ":", value))
-    return 0 if loaded else 1
+    return 0 if loaded and not problems else 1
 
 
 def agent_run(paths, _args):
@@ -1097,6 +1376,10 @@ def agent_run(paths, _args):
                 os.truncate(paths.agent_err, 0)
         with single_instance(paths):
             run(paths)
+    except (Held, OSError) as exc:
+        # run reports its own results. This is what kept it from starting.
+        nag(paths, "Updates are not running: %s" % printable(exc))
+        return 1
     finally:
         log.removeHandler(handler)
         handler.close()
@@ -1115,7 +1398,7 @@ def main(argv=None):
     commands.add_parser("run-now", help="check now, and retry a commit that was given up")
     commands.add_parser("uninstall", help="remove the updater; keeps the app and backups")
     commands.add_parser("run", help="one pass; used by the LaunchAgent")
-    commands.add_parser("self-check", help="used before the updater replaces itself")
+    commands.add_parser("self-check", help="used by install")
     args = parser.parse_args(argv)
     if args.command == "self-check":
         print("ok")
@@ -1125,8 +1408,8 @@ def main(argv=None):
               "uninstall": uninstall, "run": agent_run}[args.command]
     try:
         return action(Paths(home_dir()), args) or 0
-    except (Busy, Retry, Held, Failed) as exc:
-        print("%s" % exc, file=sys.stderr)
+    except (Busy, Retry, Held, Failed, GitError, OSError) as exc:
+        print(printable(exc), file=sys.stderr)
         return 1
     except Terminated:
         return 1

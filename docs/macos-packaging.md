@@ -231,9 +231,10 @@ minutes. Each run:
    commit. `tests` and `package-unsigned` must have succeeded, every other build
    or test job must have finished without failing, and cancelled jobs are
    fine. Deploy and monitoring jobs (`IGNORED_CHECKS`) are not considered.
-4. Waits if Wattracker is open or a `-m wattracker` server is running. It never
-   quits either. Opening Wattracker during a build stops the build within a
-   few seconds.
+4. Waits if Wattracker is open, under whatever bundle name, or a server is
+   running from a checkout. It never quits either. Opening Wattracker during a
+   build stops the build within a few seconds. A build that finished but had to
+   wait is kept, checked again and used once Wattracker is closed.
 5. Runs `packaging/build-macos.sh` with a fixed environment and without the
    test suite and the DMG. Signing and the smoke test stay; the smoke test
    shows a second Wattracker icon in the Dock for a moment.
@@ -242,15 +243,25 @@ minutes. Each run:
    requirement, which is what the Keychain grant is bound to.
 7. If `SCHEMA_VERSION` differs, copies the live database to
    `~/.wattracker/backups/auto-update-*.db` and checks the copy. It keeps its
-   own latest two and touches no other backup. A database newer than the commit
-   stops the update.
+   own latest two and touches no other backup. A database newer than the commit,
+   or a commit whose `SCHEMA_VERSION` is not a plain number, stops the update.
 8. Takes the app's own `desktop.lock`, checks again that nothing is running and
    that the database has not changed, and exchanges the two bundles in one
    atomic step. If the installed result does not verify, it exchanges them back.
+   The new bundle is flushed to disk and the exchange recorded in `swap.json`
+   first, so after a power loss the next run finishes or undoes it, and the old
+   app always ends up in `previous/`.
 
 A failed build is tried three times per commit, at least one and then two hours
 apart. An update and a commit that cannot be installed each give one
-notification, and so does a standstill of three days, whatever its cause.
+notification, and so does a standstill of three days, whatever its cause. If
+`state.json` or `config.json` is damaged, updates stop, a notification says so
+at most every three days, and `status` shows it. `install --installed-commit
+<sha>` repairs both.
+
+The updater does not update itself, because a broken copy could not repair
+itself. When `main` has a different version it says so once and `status` shows
+it; run `install` again from an up-to-date checkout. App updates go on meanwhile.
 
 Everything it owns is in `~/Library/Application Support/wattracker-updater/`:
 the clone, `state.json`, `updater.log`, `build.log` and `previous/`, which holds
@@ -276,10 +287,7 @@ and `pyproject.toml` need owner review through `.github/CODEOWNERS`;
 
 - The agent runs a copy in the folder above (mode 0700), never a file in a
   checkout, under `/usr/bin/python3 -I`, so a branch being worked on cannot
-  change it. The copy replaces itself from `main` after the same checks, and
-  only with a version that starts. It adds no trust, since that commit's app code
-  runs anyway, and it lets a fix to the updater arrive without a reinstall. A
-  change to the LaunchAgent itself does need `install` again.
+  change it. Only `install` replaces that copy.
 - The repository URL and numeric ID are constants in the file. The user's git and
   pip configuration, credential helpers and hooks are not used, redirects are
   refused, and no request carries a credential or anything about the user.
