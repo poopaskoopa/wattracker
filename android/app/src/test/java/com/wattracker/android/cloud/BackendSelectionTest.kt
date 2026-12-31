@@ -505,4 +505,88 @@ class BackendSelectionTest {
         assertTrue(setCompleted.await(5, TimeUnit.SECONDS))
         assertEquals(listOf("resolve-start", "resolve-end", "set-done"), events)
     }
+
+    @Test
+    fun postPairSelectionOverridesExplicitBackendWhenNoNewerSelectionOccurred() {
+        val guard = SelectionGuard()
+        guard.set(BackendSelection.Local)
+        val beforePair = guard.snapshot()
+        var selected: BackendSelection? = null
+        var resolvedSource: DataSource? = null
+        var preservedCalled = false
+
+        val applied = applyPostPairSelection(
+            guard = guard,
+            beforePair = beforePair,
+            paired = BackendSelection.Cloud,
+            onSelected = { selected = it },
+            onResolve = { snap ->
+                guard.dropIfStale(snap) { sel ->
+                    resolvedSource = resolveBackend(sel, cloudPaired = true, localPaired = true)
+                }
+            },
+            onPreserved = { preservedCalled = true },
+        )
+
+        assertTrue(applied)
+        assertEquals(BackendSelection.Cloud, selected)
+        assertEquals(BackendSelection.Cloud, guard.snapshot().second)
+        assertEquals(DataSource.Cloud, resolvedSource)
+        assertFalse(preservedCalled)
+    }
+
+    @Test
+    fun postPairSelectionPreservesNewerUserOverrideMadeWhilePairingWasInFlight() {
+        val guard = SelectionGuard()
+        val beforePair = guard.snapshot()
+        guard.set(BackendSelection.Local)
+        var selected: BackendSelection? = null
+        var resolved = false
+        var preservedCalled = false
+
+        val applied = applyPostPairSelection(
+            guard = guard,
+            beforePair = beforePair,
+            paired = BackendSelection.Cloud,
+            onSelected = { selected = it },
+            onResolve = { resolved = true },
+            onPreserved = { preservedCalled = true },
+        )
+
+        assertFalse(applied)
+        assertNull(selected)
+        assertFalse(resolved)
+        assertTrue(preservedCalled)
+        assertEquals(BackendSelection.Local, guard.snapshot().second)
+    }
+
+    @Test
+    fun postPairSelectionPreservesNewerAutomaticChoiceAndReResolves() {
+        val guard = SelectionGuard()
+        guard.set(BackendSelection.Local)
+        val beforePair = guard.snapshot()
+        guard.set(BackendSelection.Automatic)
+        var resolvedSource: DataSource? = null
+
+        val applied = applyPostPairSelection(
+            guard = guard,
+            beforePair = beforePair,
+            paired = BackendSelection.Cloud,
+            onSelected = { error("must not overwrite Automatic with an override") },
+            onResolve = { error("must not resolve as override") },
+            onPreserved = {
+                val snap = guard.snapshot()
+                if (!snap.second.isOverride) {
+                    guard.dropIfStale(snap) { sel ->
+                        resolvedSource = resolveBackend(sel, cloudPaired = true, localPaired = true)
+                    }
+                }
+            },
+        )
+
+        assertFalse(applied)
+        assertEquals(BackendSelection.Automatic, guard.snapshot().second)
+        assertEquals(DataSource.Cloud, resolvedSource)
+    }
 }
+

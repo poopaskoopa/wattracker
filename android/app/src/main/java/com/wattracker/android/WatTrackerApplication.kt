@@ -2,6 +2,7 @@ package com.wattracker.android
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.room.Room
 import com.wattracker.android.cache.RoomSnapshotCache
 import com.wattracker.android.cache.WatTrackerDatabase
@@ -22,6 +23,7 @@ import com.wattracker.android.cloud.ReadModel
 import com.wattracker.android.cloud.RemoveDeviceResult
 import com.wattracker.android.cloud.SelectionGuard
 import com.wattracker.android.cloud.SharedPreferencesRemovalGate
+import com.wattracker.android.cloud.applyPostPairSelection
 import com.wattracker.android.cloud.decideStartupSelection
 import com.wattracker.android.cloud.launchObservations
 import com.wattracker.android.cloud.resolveBackend
@@ -29,11 +31,15 @@ import com.wattracker.android.cloud.StoreHealth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -95,6 +101,15 @@ object WatTrackerApp {
     /** The backend the screens are reading, resolved from [selectionFlow]. */
     val dataSourceFlow: StateFlow<DataSource> = _dataSourceFlow.asStateFlow()
 
+    private val _accountStateVersion = MutableStateFlow(0L)
+
+    /**
+     * Monotonic counter bumped whenever an app-scoped pair, removal, or
+     * revocation commits, so a recreated Settings screen refreshes after an
+     * in-flight operation finishes (#588).
+     */
+    val accountStateVersionFlow: StateFlow<Long> = _accountStateVersion.asStateFlow()
+
     val isReady: Boolean
         get() = readModel != null
 
@@ -155,6 +170,52 @@ object WatTrackerApp {
         ensureStarted(context)
     }
 
+    /**
+     * Run a pairing or removal operation on the process-wide scope so screen
+     * rotation or leaving Settings cannot cancel it mid-flight (#588).
+     */
+    fun <T> launchAppScoped(block: suspend () -> T): Deferred<T> = scope.async { block() }
+
+    /**
+     * Start cloud pairing on the process-wide scope, capturing the current
+     * selection generation synchronously so any newer rider choice wins.
+     */
+    fun startCloudPair(context: Context, code: String, label: String?): Deferred<Unit> {
+        val appContext = context.applicationContext
+        val initialSelection = if (isReady) selectionGuard.snapshot() else null
+        return launchAppScoped {
+            pairCloud(appContext, code, label, initialSelection)
+        }
+    }
+
+    /**
+     * Start local pairing on the process-wide scope, capturing the current
+     * selection generation synchronously so any newer rider choice wins.
+     */
+    fun startLocalPair(context: Context, serverUrl: String, token: String): Deferred<LocalCredentials> {
+        val appContext = context.applicationContext
+        val initialSelection = if (isReady) selectionGuard.snapshot() else null
+        return launchAppScoped {
+            pairLocal(appContext, serverUrl, token, initialSelection)
+        }
+    }
+
+    /** Start cloud device removal on the process-wide scope. */
+    fun startCloudRemove(context: Context): Deferred<RemoveDeviceResult> {
+        val appContext = context.applicationContext
+        return launchAppScoped {
+            removeCloudDevice(appContext)
+        }
+    }
+
+    /** Start local device removal on the process-wide scope. */
+    fun startLocalRemove(context: Context): Deferred<Unit> {
+        val appContext = context.applicationContext
+        return launchAppScoped {
+            removeLocalDevice(appContext)
+        }
+    }
+
     suspend fun readModel(context: Context): ReadModel {
         ensureStarted(context).await()
         return readModel ?: error("read model unavailable")
@@ -179,19 +240,44 @@ object WatTrackerApp {
      * first run. Only an explicit backend is persisted.
      */
     fun setSelection(context: Context, selection: BackendSelection) {
-        // The guard bumps the generation, records the selection, and mirrors it
+        // The guard bumps the generation, persists the choice, and mirrors it
         // to `_selectionFlow` under one lock -- the same lock [applySelection]
         // checks and writes under -- so no resolve can capture a pre-change
         // selection under a post-change generation or write after a newer set
         // (findings B and N3).
-        val snap = selectionGuard.set(selection) { _selectionFlow.value = it }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val snap = selectionGuard.set(selection) { chosen ->
+            persistSelection(prefs, chosen)
+            _selectionFlow.value = chosen
+        }
+        applySelection(snap)
+    }
+
+    private fun persistSelection(prefs: SharedPreferences, selection: BackendSelection) {
         if (selection.isOverride) {
             prefs.edit().putString(KEY_BACKEND_OVERRIDE, selection.name).apply()
         } else {
             prefs.edit().remove(KEY_BACKEND_OVERRIDE).apply()
         }
-        applySelection(snap)
+    }
+
+    private fun selectAfterPair(
+        context: Context,
+        beforePair: Pair<Int, BackendSelection>,
+        selection: BackendSelection,
+    ) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        applyPostPairSelection(
+            guard = selectionGuard,
+            beforePair = beforePair,
+            paired = selection,
+            onSelected = { chosen ->
+                persistSelection(prefs, chosen)
+                _selectionFlow.value = chosen
+            },
+            onResolve = ::applySelection,
+            onPreserved = ::refreshBackend,
+        )
     }
 
     /**
@@ -234,15 +320,25 @@ object WatTrackerApp {
         }
     }
 
-    suspend fun pairCloud(context: Context, code: String, label: String?) = withContext(Dispatchers.IO) {
+    suspend fun pairCloud(
+        context: Context,
+        code: String,
+        label: String?,
+        selectionBeforePair: Pair<Int, BackendSelection>? = null,
+    ) = withContext(Dispatchers.IO) {
         ensureStarted(context).await()
+        val beforePair = selectionBeforePair ?: selectionGuard.snapshot()
         // NotPaired is what every screen already renders as "pair first", and it
         // is close enough here: with no session there is nothing to pair against
         // this launch. Why there is none is not a pairing failure -- it waits in
         // [cloudStartFailure], and A1's gate is what refuses the attempt before a
         // screen can offer one.
         val s = session ?: throw CloudSession.Failure.NotPaired()
-        s.pair(code, label).also { refreshBackend() }
+        s.pair(code, label)
+        withContext(NonCancellable) {
+            selectAfterPair(context, beforePair, BackendSelection.Cloud)
+            _accountStateVersion.update { it + 1 }
+        }
     }
 
     suspend fun removeCloudDevice(context: Context): RemoveDeviceResult = withContext(Dispatchers.IO) {
@@ -256,7 +352,10 @@ object WatTrackerApp {
             s.signOut()
             RemoveDeviceResult.LocalFallback
         } finally {
-            refreshBackend()
+            withContext(NonCancellable) {
+                refreshBackend()
+                _accountStateVersion.update { it + 1 }
+            }
         }
     }
 
@@ -279,8 +378,14 @@ object WatTrackerApp {
         }
     }
 
-    suspend fun pairLocal(context: Context, serverUrl: String, token: String): LocalCredentials = withContext(Dispatchers.IO) {
+    suspend fun pairLocal(
+        context: Context,
+        serverUrl: String,
+        token: String,
+        selectionBeforePair: Pair<Int, BackendSelection>? = null,
+    ): LocalCredentials = withContext(Dispatchers.IO) {
         ensureStarted(context).await()
+        val beforePair = selectionBeforePair ?: selectionGuard.snapshot()
         val lc = localClient ?: error("local client unavailable")
         val store = credentialStore ?: error("credential store unavailable")
 
@@ -290,12 +395,15 @@ object WatTrackerApp {
 
         try {
             lc.authenticate(creds)
-            store.saveLocal(creds)
-            refreshBackend()
+            withContext(NonCancellable) {
+                store.saveLocal(creds)
+                selectAfterPair(context, beforePair, BackendSelection.Local)
+                _accountStateVersion.update { it + 1 }
+            }
             creds
         } catch (e: Exception) {
             // A pairing that did not work persists nothing (iOS test 37):
-            // `refreshBackend` stays on the success path only.
+            // `selectAfterPair` stays on the success path only.
             lc.reset()
             throw e
         }
@@ -311,8 +419,11 @@ object WatTrackerApp {
         // it cannot use leaves the file alone instead of deleting it. That is a
         // `CredentialStoreException`, which Settings already renders as "could
         // not save local credentials" rather than a silent success.
-        store.clearLocal()
-        refreshBackend()
+        withContext(NonCancellable) {
+            store.clearLocal()
+            refreshBackend()
+            _accountStateVersion.update { it + 1 }
+        }
     }
 
     private fun ensureStarted(context: Context): CompletableDeferred<Unit> = synchronized(lock) {
@@ -366,6 +477,7 @@ object WatTrackerApp {
                 // launch stayed pinned to a desktop it had just lost until the
                 // next restart.
                 refreshBackend()
+                _accountStateVersion.update { it + 1 }
             },
         )
 
