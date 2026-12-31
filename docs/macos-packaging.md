@@ -193,6 +193,113 @@ from the child environment first. The port is kernel-assigned, never the default
 backstop the real `~/.wattracker/wattracker.db` size and mtime are captured
 before the run and compared after; a mismatch fails the smoke test.
 
+## Automatic local updates
+
+`scripts/macos_auto_update.py` keeps a locally built, certificate-signed
+`Wattracker.app` up to date with `main`, so that a merged desktop change needs
+no manual rebuild. It is opt-in, per user, and for Apple silicon. It builds
+locally rather than installing the rolling preview because the preview is
+ad-hoc signed, which breaks the app's Keychain grants on every update.
+
+```sh
+# Once, from an up-to-date checkout of main. <sha> is the commit of main that
+# the app in /Applications was built from.
+/usr/bin/python3 scripts/macos_auto_update.py install --installed-commit <sha>
+
+/usr/bin/python3 scripts/macos_auto_update.py status
+/usr/bin/python3 scripts/macos_auto_update.py run-now     # check now; also retries a commit it gave up on
+/usr/bin/python3 scripts/macos_auto_update.py uninstall   # keeps the app and the database backups
+```
+
+`install` takes `--app` (default: the bundle in `/Applications`, under either
+capitalisation) and `--build-python` (default: uv's
+`cpython-3.12-macos-aarch64-none`; anything that is not native arm64 Python
+3.12+ is refused). Run it again to change either, or after replacing the app by
+hand, with the new `--installed-commit`.
+
+### What a run does
+
+A LaunchAgent (`com.wattracker.auto-update`) runs at login and every 30
+minutes. Each run:
+
+1. Fetches `main`, and nothing else, into its own clone. `main` must still
+   contain the installed commit.
+2. Stops if nothing under `wattracker/`, `packaging/` or `pyproject.toml`
+   changed since the installed commit. The cloud modules that the desktop app
+   cannot import are left out; a test recomputes the import graph.
+3. Asks GitHub's public API, without credentials, for the checks of that exact
+   commit. `tests` and `package-unsigned` must have succeeded, every other build
+   or test job must have finished without failing, and cancelled jobs are
+   fine. Deploy and monitoring jobs (`IGNORED_CHECKS`) are not considered.
+4. Waits if Wattracker is open, under whatever bundle name, or a server is
+   running from a checkout. It never quits either. Opening Wattracker during a
+   build stops the build within a few seconds. A build that finished but had to
+   wait is kept, checked again and used once Wattracker is closed.
+5. Runs `packaging/build-macos.sh` with a fixed environment and without the
+   test suite and the DMG. Signing and the smoke test stay; the smoke test
+   shows a second Wattracker icon in the Dock for a moment.
+6. Requires a valid signature, the same bundle ID and Team ID as the installed
+   app, arm64, and that the new app meets the installed app's designated
+   requirement, which is what the Keychain grant is bound to.
+7. If `SCHEMA_VERSION` differs, copies the live database to
+   `~/.wattracker/backups/auto-update-*.db` and checks the copy. It keeps its
+   own latest two and touches no other backup. A database newer than the commit,
+   or a commit whose `SCHEMA_VERSION` is not a plain number, stops the update.
+8. Takes the app's own `desktop.lock`, checks again that nothing is running and
+   that the database has not changed, and exchanges the two bundles in one
+   atomic step. If the installed result does not verify, it exchanges them back.
+   The new bundle is flushed to disk and the exchange recorded in `swap.json`
+   first, so after a power loss the next run finishes or undoes it, and the old
+   app always ends up in `previous/`.
+
+A failed build is tried three times per commit, at least one and then two hours
+apart. An update and a commit that cannot be installed each give one
+notification, and so does a standstill of three days, whatever its cause. If
+`state.json` or `config.json` is damaged, updates stop, a notification says so
+at most every three days, and `status` shows it. `install --installed-commit
+<sha>` repairs both.
+
+The updater does not update itself, because a broken copy could not repair
+itself. When `main` has a different version it says so once and `status` shows
+it; run `install` again from an up-to-date checkout. App updates go on meanwhile.
+
+Everything it owns is in `~/Library/Application Support/wattracker-updater/`:
+the clone, `state.json`, `updater.log`, `build.log` and `previous/`, which holds
+the one previous app. To go back to it, `uninstall` would delete it, so first
+quit Wattracker and copy it out:
+
+```sh
+ditto ~/Library/Application\ Support/wattracker-updater/previous/Wattracker.app.previous ~/Desktop/Wattracker.app
+```
+
+Then uninstall the updater, or it will install the newer commit again on the
+next desktop change, and replace the app in `/Applications` with the copy. If the
+newer version migrated the database, restore the matching backup as well: an
+older app refuses a newer database.
+
+### Trust
+
+Whatever reaches `main` with green checks runs on this Mac as this user, and so
+does whatever pip resolves for it: the dependencies are not hash-locked. That is
+what a manual build trusts too, but nobody looks first. `scripts/`, `packaging/`
+and `pyproject.toml` need owner review through `.github/CODEOWNERS`;
+`wattracker/` does not.
+
+- The agent runs a copy in the folder above (mode 0700), never a file in a
+  checkout, under `/usr/bin/python3 -I`, so a branch being worked on cannot
+  change it. Only `install` replaces that copy.
+- The repository URL and numeric ID are constants in the file. The user's git and
+  pip configuration, credential helpers and hooks are not used, redirects are
+  refused, and no request carries a credential or anything about the user.
+
+### If macOS refuses the exchange
+
+macOS can stop a background program from changing another app. The updater then
+says so, leaves the installed app alone and does not rebuild that commit. Allow
+`python3` under System Settings > Privacy & Security > App Management, then use
+`run-now`. That permission covers every script the system Python runs in the
+background, so give it only if it is needed.
+
 ## CI
 
 `.github/workflows/macos-release.yml` runs on a `v*` tag push only, and is
@@ -310,3 +417,7 @@ and *was* fixable, has been moved off argv entirely.
   `tests/test_desktop_signing_boundary.py` with fake tools; the environment
   approval, the artifact transfer and everything Apple's side does are not.
 - Python dependencies in the `build` job are not hash-locked.
+- **The automatic updater has not replaced an app in `/Applications` yet.** Its
+  tests use temporary folders and fakes for codesign and launchd. Whether macOS
+  asks for App Management on the first exchange, and whether signing works from
+  the LaunchAgent without a Keychain prompt, will show on its first real run.

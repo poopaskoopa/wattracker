@@ -7,7 +7,7 @@ import signal
 import sys
 import time
 
-from PySide6.QtCore import QLockFile, QSettings, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QLockFile, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
@@ -18,6 +18,13 @@ from PySide6.QtWidgets import (
 
 from . import config
 from .desktop_backend import DesktopBackend
+
+
+# A first sync of a long history can take minutes. Past this the window closes
+# anyway: everything is saved locally and the next launch resumes the sync.
+SYNC_WAIT_LIMIT_S = 300
+# How long the "could not finish" notice stays up before the window closes.
+SYNC_NOTICE_S = 15
 
 
 def _web_url(url: QUrl) -> bool:
@@ -77,6 +84,80 @@ class _Page(QWebEnginePage):
         return False
 
 
+class _SyncWait(QMessageBox):
+    """Hold a closing window open until its cloud sync ends.
+
+    ``finished_waiting`` fires once the window should close: the sync ended,
+    the rider chose to quit anyway, or the time limit passed. Cancelling
+    leaves the window open.
+    """
+
+    finished_waiting = Signal()
+
+    def __init__(self, backend, window, unfinished):
+        super().__init__(window)
+        self.backend = backend
+        # Every rider waited for, so only their failures are reported.
+        self._waited_for = set(unfinished)
+        # A native macOS alert cannot change its text once it is shown.
+        self.setOption(QMessageBox.Option.DontUseNativeDialog)
+        self.setIcon(QMessageBox.Icon.Information)
+        self.setWindowTitle("Wattracker")
+        self.setText("Cloud sync is still finishing.")
+        self.setInformativeText(
+            "Wattracker will close by itself when it is done. If you quit now, "
+            "your rides stay saved on this computer and the sync continues the "
+            "next time you open Wattracker."
+        )
+        self.quit_button = self.addButton(
+            "Quit Anyway", QMessageBox.ButtonRole.DestructiveRole
+        )
+        self.cancel_button = self.addButton(
+            "Keep Open", QMessageBox.ButtonRole.RejectRole
+        )
+        self.setEscapeButton(self.cancel_button)
+        self.setDefaultButton(self.cancel_button)
+        # Unlike buttonClicked, this also fires when the dialog is closed.
+        self.finished.connect(self._answered)
+        self._deadline = time.monotonic() + SYNC_WAIT_LIMIT_S
+        self._notice = False
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._check)
+        self.timer.start(500)
+
+    def _answered(self, _result):
+        self.timer.stop()
+        if self.clickedButton() == self.quit_button:
+            self.finished_waiting.emit()
+
+    def _check(self):
+        if time.monotonic() >= self._deadline:
+            self._finish()
+            return
+        if self._notice:
+            return
+        unfinished = self.backend.sync_unfinished()
+        self._waited_for.update(unfinished)
+        if unfinished:
+            return
+        if not self.backend.sync_failed(self._waited_for):
+            self._finish()
+            return
+        self._notice = True
+        self._deadline = time.monotonic() + SYNC_NOTICE_S
+        self.setText("Cloud sync could not finish.")
+        self.setInformativeText(
+            "Your rides are saved on this computer. Wattracker will try "
+            "again the next time you open it, and is closing now."
+        )
+        self.quit_button.setText("Quit")
+
+    def _finish(self):
+        self.timer.stop()
+        self.hide()
+        self.finished_waiting.emit()
+
+
 class _Window(QMainWindow):
     def __init__(self, backend, data):
         super().__init__()
@@ -94,6 +175,8 @@ class _Window(QMainWindow):
         file_menu.addAction("&Close", QKeySequence.StandardKey.Close, self.close)
         file_menu.addAction("&Quit", QKeySequence("Ctrl+Q"), self.close)
         self.view = None
+        self.sync_wait = None
+        self._quit_confirmed = False
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
         self.timer.start(100)
@@ -105,6 +188,14 @@ class _Window(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event):
+        unfinished = () if self._quit_confirmed else self.backend.sync_unfinished()
+        if unfinished:
+            # Refuse this close and ask from the normal event loop. A nested
+            # modal loop here would run inside NSApplication.terminate: on
+            # macOS; refusing the event cancels that termination cleanly.
+            event.ignore()
+            self._wait_for_sync(unfinished)
+            return
         self.save_geometry()
         self.timer.stop()
         super().closeEvent(event)
@@ -112,6 +203,20 @@ class _Window(QMainWindow):
         # NSApplication.terminate: while it is already closing this window,
         # which can exit the process before run() reaches its cleanup.
         QApplication.exit(0)
+
+    def _wait_for_sync(self, unfinished):
+        if self.sync_wait is not None and self.sync_wait.isVisible():
+            self.sync_wait.raise_()
+            return
+        self.activate()
+        self.sync_wait = _SyncWait(self.backend, self, unfinished)
+        self.sync_wait.finished_waiting.connect(self._quit_after_sync)
+        self.sync_wait.open()
+
+    def _quit_after_sync(self):
+        self._quit_confirmed = True
+        # Let the dialog finish closing before its parent does.
+        QTimer.singleShot(0, self.close)
 
     def save_geometry(self):
         self.settings.setValue("geometry", self.saveGeometry())

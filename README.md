@@ -159,6 +159,9 @@ ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
 
+To keep such an app current without rebuilding it by hand, see
+[Automatic local updates](docs/macos-packaging.md#automatic-local-updates).
+
 ## Test
 
 ```sh
