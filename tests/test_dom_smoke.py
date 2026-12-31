@@ -1679,10 +1679,20 @@ def _inject_connected_frame(page, warnings):
             function Tracked(url, protocols) {
                 const socket = protocols === undefined
                     ? new Native(url) : new Native(url, protocols);
+                // The simulation is over in about a second. Hold back what
+                // follows the injected frame, so that on a slow machine the
+                // ride does not end while the test is still looking at it.
+                socket.addEventListener('close', (event) => {
+                    if (window.__injected) event.stopImmediatePropagation();
+                });
                 socket.addEventListener('message', (event) => {
+                    if (window.__injected) {
+                        event.stopImmediatePropagation();
+                        return;
+                    }
                     let frame;
                     try { frame = JSON.parse(event.data); } catch (e) { return; }
-                    if (frame.status !== 'workout' || window.__injected) return;
+                    if (frame.status !== 'workout') return;
                     window.__injected = true;
                     window.setTimeout(() => {
                         socket.onmessage({data: JSON.stringify({
@@ -2085,20 +2095,17 @@ def _record_sends_and_answer_intensity(page):
     )
 
 
-# Both badges, as the rider sees them: the text of each, or None when it does
+# The intensity badge, as the rider sees it: its text, or None when it does
 # not render at all. Read in one page-side pass, because a hidden attribute
 # toggling under a live ride makes two separate Playwright queries disagree.
 _BADGE_STATE_JS = """() => {
-    const read = (id) => {
-        const el = document.getElementById(id);
-        if (!el || el.hidden) return null;
-        const style = getComputedStyle(el);
-        const box = el.getBoundingClientRect();
-        if (style.display === 'none' || style.visibility === 'hidden') return null;
-        if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
-        return el.textContent;
-    };
-    return {chart: read('rIntensityBiasChart'), card: read('rIntensityBias')};
+    const el = document.getElementById('rIntensityBias');
+    if (!el || el.hidden) return null;
+    const style = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    if (style.display === 'none' || style.visibility === 'hidden') return null;
+    if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
+    return el.textContent;
 }"""
 
 
@@ -2199,10 +2206,9 @@ def _wait_for(page, expression, timeout=10_000):
 
 
 def _wait_for_badge(page, text, timeout=10_000):
-    """Wait until BOTH badges render exactly `text` and are really visible."""
+    """Wait until the badge renders exactly `text` and is really visible."""
     page.wait_for_function(
-        "(want) => { const s = (" + _BADGE_STATE_JS + ")();"
-        " return s.chart === want && s.card === want; }",
+        "(want) => (" + _BADGE_STATE_JS + ")() === want",
         arg=text, timeout=timeout, polling=100)
 
 
@@ -2240,9 +2246,8 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
 ):
     """+/- in full screen is the only way to change intensity mid-ride.
 
-    Full screen hides the cards row, so the badge is asserted where the rider
-    actually is -- on the chart chip -- and the keys are asserted to be inert
-    before full screen, where they would otherwise fight ordinary page use.
+    The keys are asserted to be inert before full screen, where they would
+    otherwise fight ordinary page use.
     """
     _record_sends_and_answer_intensity(page)
     page.goto(f"{live_server.base}/ride")
@@ -2255,10 +2260,10 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -2271,17 +2276,17 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     # Down through neutral: the badge disappears at 0% and comes back negative.
     for _ in range(3):
         page.keyboard.press("-")
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     page.keyboard.press("-")
     _wait_for_ride_badge(page, "-1%")
 
     # Back out of full screen: the badge the rider set is still on the card.
     page.keyboard.press("Escape")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'false'")
-    assert _badge_state(page)["card"] == "-1%"
+    assert _badge_state(page) == "-1%"
 
     _assert_clean(console_errors, "/ride intensity nudge")
 
@@ -2296,8 +2301,8 @@ def test_ride_fullscreen_equals_and_underscore_are_aliases_for_plus_minus(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -2322,8 +2327,8 @@ def test_ride_fullscreen_intensity_key_prevents_default_only_for_itself(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -2353,8 +2358,8 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -2370,7 +2375,7 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
     assert page.evaluate(
         "document.getElementById('probeTypingInput').value"
     ) == "+-"
@@ -2389,8 +2394,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_the_status_reply_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate("window.__suppressRunningFrames = true")
@@ -2413,8 +2418,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_a_state_frame_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Bypass the send/reply machinery entirely: hand the socket a synthetic
@@ -2440,10 +2445,10 @@ _LOCK_NOTE = "Intensity locked during a ramp test"
 def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page, live_server, console_errors
 ):
-    """A ramp test refuses the nudge, so the chip must explain the dead key.
+    """A ramp test refuses the nudge, so the badge must explain the dead key.
 
     A `+0%` badge would be the wrong answer twice over: it reads as a bias the
-    rider set, and 0% is precisely the state the chip is meant to be absent
+    rider set, and 0% is precisely the state the badge is meant to be absent
     for. The note is transient -- the 1 Hz state frames must not wipe it the
     instant it appears, and it must not sit there for the rest of the ride.
     """
@@ -2452,12 +2457,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Nothing is badged on an ordinary ride at 0%, before any key is pressed.
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
     page.evaluate("window.__lockIntensity = true")
     page.keyboard.press("+")
@@ -2466,12 +2471,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     # It survives the state frames arriving underneath it...
     page.wait_for_timeout(1_500)
     shown = _badge_state(page)
-    assert shown["chart"] == shown["card"] == _LOCK_NOTE
-    assert "%" not in shown["chart"]
+    assert shown == _LOCK_NOTE
+    assert "%" not in shown
 
     # ...and then clears itself, back to the no-badge state of an unbiased ride.
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     # The keys are not broken by the refusal: an unlocked ride still nudges.
     page.evaluate("window.__lockIntensity = false")
@@ -3147,17 +3152,10 @@ _HOLD_RIDE_OPEN_JS = """
 """
 
 
-def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
+def test_ride_readouts_show_live_values_windowed_and_in_full_screen(
     page, live_server, console_errors
 ):
-    """The hero and tiles carry the live numbers; the chart overlay repeats
-    them only in full screen, which hides everything outside the chart panel.
-
-    Windowed, a second copy of power/cadence/HR and the three clocks drawn
-    over the traces is clutter the readouts already answer. In full screen
-    those overlays are the only place the rider can read them, so they must
-    come back there.
-    """
+    """The hero and tiles carry the live numbers, and full screen keeps them."""
     page.add_init_script(_HOLD_RIDE_OPEN_JS)
     page.goto(f"{live_server.base}/ride")
     page.wait_for_load_state("networkidle")
@@ -3201,10 +3199,14 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
         "#rSeg": "2",
         "#rSegCount": str(expect["segments"]),
     }
-    for selector, want in readouts.items():
-        assert page.locator(selector).is_visible(), f"{selector} is not shown"
-        assert page.inner_text(selector).strip() == want, (
-            selector, page.inner_text(selector))
+
+    def assert_readouts():
+        for selector, want in readouts.items():
+            assert page.locator(selector).is_visible(), f"{selector} is not shown"
+            assert page.inner_text(selector).strip() == want, (
+                selector, page.inner_text(selector))
+
+    assert_readouts()
     # The hero number is the big one on the page.
     hero = page.evaluate(
         "() => parseFloat(getComputedStyle("
@@ -3212,27 +3214,153 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
     assert hero >= 72, f"hero power is not at-a-glance size: {hero}px"
     assert "next" in page.inner_text("#rNextBlock")
 
-    # Windowed: the overlay copies are not drawn over the chart.
-    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
-        assert not page.locator(overlay).is_visible(), f"{overlay} shown windowed"
-
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                          ".getAttribute('aria-pressed') === 'true'")
-    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
-        assert page.locator(overlay).is_visible(), f"{overlay} hidden in full screen"
-    assert page.inner_text("#chartPowerValue") == "213"
-    assert page.inner_text("#chartCadenceValue") == "91"
-    assert page.inner_text("#chartHrValue") == "147"
-    assert page.inner_text("#clockBlock") == hms(expect["block"])
-    assert page.inner_text("#clockTotal") == hms(expect["left"])
+    assert_readouts()
     # The rider can still end the ride and toggle ERG from full screen.
     assert page.locator("#endWorkoutBtn").is_visible()
     assert page.locator("#endWorkoutBtn").is_enabled()
     assert page.locator("#ergBtn").is_visible()
 
     page.keyboard.press("Escape")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                          ".getAttribute('aria-pressed') === 'false'")
-    assert not page.locator(".ride-chart-metrics").is_visible()
     _assert_clean(console_errors, "/ride readouts")
+
+
+# What the rider reads or presses mid-ride. All of it has to be inside the
+# viewport at once: full screen exists so that nobody scrolls from the saddle.
+_FULLSCREEN_ESSENTIALS = (
+    "#rideFullscreenBtn", "#rStatus", "#rPower", "#rTarget", "#rBlockLeft",
+    "#rProgress", "#rCad", "#rHr", "#rElapsed", "#rWorkoutLeft", "#rideChart",
+    "#ergBtn", "#endWorkoutBtn",
+)
+
+_FULLSCREEN_LAYOUT_JS = """(selectors) => {
+    const panel = document.getElementById('rideFullscreenPanel');
+    const outside = selectors.filter((selector) => {
+        const el = document.querySelector(selector);
+        const b = el.getBoundingClientRect();
+        return !panel.contains(el) || b.height <= 0 || b.top < 0 || b.left < 0
+            || b.bottom > innerHeight + 0.5 || b.right > innerWidth + 0.5;
+    });
+    // The unit ends the hero number; its box moves with overflowing text,
+    // which the shrunken column around it would not show.
+    const unit = document.querySelector('.ride-hero-value .unit').getBoundingClientRect();
+    const side = document.querySelector('.ride-hero-side').getBoundingClientRect();
+    return {
+        outside: outside,
+        scrolls: panel.scrollHeight > panel.clientHeight
+            || panel.scrollWidth > panel.clientWidth,
+        fills: panel.clientHeight === innerHeight && panel.clientWidth === innerWidth,
+        heroOverlap: unit.right > side.left + 0.5,
+        chart: document.getElementById('rideChart').getBoundingClientRect().height
+            / innerHeight,
+    };
+}"""
+
+_NO_FULLSCREEN_API_JS = """
+Element.prototype.requestFullscreen = undefined;
+Element.prototype.webkitRequestFullscreen = undefined;
+"""
+
+
+def _start_held_ride(page, live_server):
+    page.add_init_script(_HOLD_RIDE_OPEN_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => !!window.__workout", timeout=_RIDE_WAIT_TIMEOUT)
+    page.evaluate(
+        """() => window.__deliver({status: 'running', elapsed: 700,
+            total: window.__workout.duration_s, power: 1213, cadence: 91, hr: 147,
+            target_watts: 185, target_free: false, segment_index: 1,
+            segment_count: window.__workout.profile.length, progress: 0.25,
+            intensity_bias: 1.03})"""
+    )
+
+
+def _wait_for_fullscreen(page, on):
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
+                         f".getAttribute('aria-pressed') === '{str(on).lower()}'")
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "fallback"])
+def test_ride_fullscreen_fits_readouts_and_chart_without_scrolling(
+    page, live_server, console_errors, native
+):
+    """Power, clocks, chart and End ride share one screen at every laptop size.
+
+    The chart is sized by what the readouts leave over, so it also has to
+    follow the viewport down again: Chart.js writes a pixel height on the
+    canvas, and a canvas left in flow would hold the old height open.
+    """
+    if not native:
+        page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    assert page.evaluate("!!document.fullscreenElement") is native
+    assert page.inner_text("#rideFullscreenBtn") == "Exit full screen"
+
+    # Largest first, so every later size has to shrink the chart.
+    sizes = [
+        (1512, 982, 0.4), (1440, 900, 0.4), (1512, 860, 0.4), (1280, 720, 0.4),
+        (390, 844, 0.2), (844, 390, 0.3),
+    ]
+    if native:
+        # Chromium refuses to resize a window that is natively full screen,
+        # so that mode is measured at the one size it was entered at.
+        sizes = [(None, None, 0.4)]
+    for width, height, min_chart in sizes:
+        if width:
+            page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_timeout(250)
+        layout = page.evaluate(_FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS))
+        where = f"{width}x{height}: {layout}"
+        assert layout["fills"], where
+        assert not layout["outside"], where
+        assert not layout["scrolls"], where
+        assert not layout["heroOverlap"], where
+        assert layout["chart"] >= min_chart, where
+
+    _assert_clean(console_errors, "/ride full-screen layout")
+
+
+def test_ride_fullscreen_shows_the_sensor_notice_and_yields_escape_to_dialogs(
+    page, live_server, console_errors
+):
+    page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+
+    # A sensor that failed to bind is reported inside the full-screen view.
+    page.evaluate("window.__deliver({status: 'connected', devices: {},"
+                  " workout: window.__workout,"
+                  " warnings: ['HR strap did not answer.']})")
+    page.wait_for_selector("#sensorNotice")
+    page.wait_for_timeout(200)
+    layout = page.evaluate(
+        _FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS) + ["#sensorNotice"])
+    assert not layout["outside"] and not layout["scrolls"], layout
+
+    # Escape answers an open dialog first and leaves full screen second.
+    page.evaluate("document.getElementById('endRideDialog').showModal()")
+    page.keyboard.press("Escape")
+    _wait_for(page, "!document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "true"
+    page.keyboard.press("Escape")
+    _wait_for_fullscreen(page, False)
+    assert page.inner_text("#rideFullscreenBtn") == "Full screen"
+
+    # End ride from full screen comes back to the page and asks.
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    page.click("#endWorkoutBtn")
+    _wait_for(page, "document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "false"
+    page.click("#endRideCancelBtn")
+
+    _assert_clean(console_errors, "/ride full-screen escape")
