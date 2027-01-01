@@ -33,18 +33,18 @@ struct PairingScreen: View {
             ScrollView {
                 Group {
                     if proxy.size.width >= 700 {
-                        HStack(alignment: .top, spacing: 16) {
+                        HStack(alignment: .top, spacing: Spacing.sp4) {
                             form.frame(maxWidth: .infinity, alignment: .leading)
                             scanner.frame(maxWidth: .infinity)
                         }
                     } else {
-                        VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: Spacing.sp4) {
                             form
                             scanner
                         }
                     }
                 }
-                .padding(16)
+                .padding(Spacing.sp4)
                 .frame(maxWidth: 900, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
@@ -55,7 +55,7 @@ struct PairingScreen: View {
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.sp3) {
             VStack(alignment: .leading, spacing: 2) {
                 pairingTitleRow
                 Text(
@@ -63,18 +63,18 @@ struct PairingScreen: View {
                         ? "Open wattracker on your computer and ask it for a pairing code."
                         : "Enter the HTTPS address and connector token from your desktop server."
                 )
-                    .font(.subheadline)
+                    .font(.manrope(.base))
                     .foregroundStyle(Palette.muted)
             }
 
             Panel {
-                VStack(alignment: .leading, spacing: 14) {
-                    Picker("Data source", selection: $model.backend) {
-                        ForEach(SessionGate.Backend.allCases) { backend in
-                            Text(backend.title).tag(backend)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                VStack(alignment: .leading, spacing: Spacing.sp4) {
+                    SegmentedPills(
+                        label: "Data source",
+                        options: SessionGate.Backend.allCases,
+                        title: \.title,
+                        selection: $model.backend
+                    )
                     .onChange(of: model.backend) { _, backend in
                         Task { await model.selectBackend(backend, gate: gate) }
                     }
@@ -84,55 +84,53 @@ struct PairingScreen: View {
                             title: "Name for this device",
                             note: "Shown in the device list on your computer."
                         ) {
-                            TextField("iPad", text: $model.label)
-                                .textFieldStyle(.roundedBorder)
+                            TextField("iPad", text: $model.label, prompt: .fieldPrompt("iPad"))
                                 .autocorrectionDisabled()
                                 .submitLabel(.next)
+                                .inputField()
                         }
                     }
 
                     if model.backend == .cloud {
                         field(title: "Pairing code", note: nil) {
-                            TextField("XXXX-XXXX-XXXX", text: $model.code)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(.title3, design: .monospaced))
+                            TextField("XXXX-XXXX-XXXX", text: $model.code, prompt: .fieldPrompt("XXXX-XXXX-XXXX"))
+                                .font(.code(.lg))
                                 .textInputAutocapitalization(.characters)
                                 .autocorrectionDisabled()
                                 .submitLabel(.go)
                                 .onSubmit { pair() }
                                 .accessibilityIdentifier("pairing-code")
+                                .inputField()
                         }
                     } else {
                         field(
                             title: "Desktop HTTPS address",
                             note: "Use the TLS terminator address in front of the desktop server."
                         ) {
-                            TextField("https://desktop.example", text: $model.localHost)
-                                .textFieldStyle(.roundedBorder)
+                            TextField("https://desktop.example", text: $model.localHost, prompt: .fieldPrompt("https://desktop.example"))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
                                 .accessibilityIdentifier("local-host")
+                                .inputField()
                         }
                         field(
                             title: "Connector token",
                             note: "Create a device token in the desktop web settings."
                         ) {
-                            SecureField("Token", text: $model.localToken)
-                                .textFieldStyle(.roundedBorder)
+                            SecureField("Token", text: $model.localToken, prompt: .fieldPrompt("Token"))
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                                 .submitLabel(.go)
                                 .onSubmit { pair() }
                                 .accessibilityIdentifier("local-token")
+                                .inputField()
                         }
                     }
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: Spacing.sp3) {
                         Button("Pair") { pair() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(Palette.accent)
-                            .foregroundStyle(Palette.onAccent)
+                            .buttonStyle(.pill)
                             .disabled(!model.canSubmit)
                         if model.isWorking {
                             ProgressView().tint(Palette.accent)
@@ -141,7 +139,7 @@ struct PairingScreen: View {
 
                     if let message = model.message {
                         Text(message)
-                            .font(.callout)
+                            .font(.manrope(.base, .medium))
                             .foregroundStyle(Palette.alert)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("pairing-message")
@@ -153,16 +151,14 @@ struct PairingScreen: View {
 
     private var pairingHeading: some View {
         Text("Pair this device")
-            .font(.title2.weight(.semibold))
-            .foregroundStyle(Palette.textBright)
+            .heading(.xl, .extrabold)
     }
 
     @ViewBuilder
     private var cancelButton: some View {
         if gate.canCancelPairing, let fallback = gate.pairedFallback {
             Button("Cancel") { Task { await gate.cancelPairing() } }
-                .buttonStyle(.bordered)
-                .tint(Palette.accent)
+                .buttonStyle(.pillSecondary)
                 .disabled(model.isWorking)
                 .accessibilityIdentifier("pairing-cancel")
                 .accessibilityHint("Return to \(fallback.title)")
@@ -190,10 +186,9 @@ struct PairingScreen: View {
     private var scanner: some View {
         if model.backend == .cloud {
             Panel {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Spacing.sp3) {
                     Text("Or scan the QR code")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(Palette.textBright)
+                        .heading(.md)
                     switch model.cameraAccess {
                     case .allowed:
                         QRCodeScannerView { scanned in
@@ -204,12 +199,12 @@ struct PairingScreen: View {
                         // take out of the sides.
                         .aspectRatio(4 / 3, contentMode: .fit)
                         .frame(maxWidth: .infinity)
-                        .clipShape(.rect(cornerRadius: 10))
+                        .clipShape(.rect(cornerRadius: Radius.lg))
                         Text(
                             model.scanHint
                                 ?? "Hold the code shown on your computer inside the frame."
                         )
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(model.scanHint == nil ? Palette.muted : Palette.accent)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("pairing-scan-hint")
@@ -218,25 +213,23 @@ struct PairingScreen: View {
                             "wattracker can read the pairing code with the camera so you do not "
                             + "have to type it."
                         )
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(Palette.muted)
                         Button("Use the camera") { Task { await model.requestCamera() } }
-                            .buttonStyle(.bordered)
-                            .tint(Palette.accent)
+                            .buttonStyle(.pillSecondary)
                     case .denied:
                         Text(
                             "wattracker does not have access to the camera. To scan instead of "
                             + "typing, open Settings > Privacy & Security > Camera and turn "
                             + "wattracker on."
                         )
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(Palette.muted)
                         Button("Open Settings") { model.openSettings() }
-                            .buttonStyle(.bordered)
-                            .tint(Palette.accent)
+                            .buttonStyle(.pillSecondary)
                     case .unavailable:
                         Text("This device has no camera available, so type the code instead.")
-                            .font(.caption)
+                            .font(.manrope(.sm))
                             .foregroundStyle(Palette.muted)
                     }
                 }
@@ -247,7 +240,7 @@ struct PairingScreen: View {
                     "Local pairing uses the HTTPS address and connector token from the "
                         + "desktop web settings. The token is stored only in this device's Keychain."
                 )
-                .font(.caption)
+                .font(.manrope(.sm))
                 .foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -260,12 +253,12 @@ struct PairingScreen: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font(.manrope(.sm, .semibold))
                 .foregroundStyle(Palette.muted)
             content()
             if let note {
                 Text(note)
-                    .font(.caption2)
+                    .font(.manrope(.xs))
                     .foregroundStyle(Palette.muted)
             }
         }

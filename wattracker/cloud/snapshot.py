@@ -6,9 +6,12 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import sqlite3
+import threading
 import zlib
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +50,8 @@ MAX_STREAM_PUBLISH_DECODED = 4 * 1024 * 1024
 # CloudConfig request ceiling. Object validation alone is not enough: dozens
 # of valid 512 KiB objects can still form an invalid request.
 MAX_SYNC_REQUEST_BYTES = 8 * 1024 * 1024
+# Compressed results of per-ride stream calculations, kept between builds.
+RIDE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _AUTO_BATCH_ID_PLACEHOLDER = "snapshot-" + ("0" * 64)
 
 _DANGEROUS_KEYS = {
@@ -212,6 +217,125 @@ def _has_plottable_stream(values: Any) -> bool:
     )
 
 
+class _RideCache:
+    """Byte-bounded results of pure stream calculations, shared by builds.
+
+    A build visits every ride in order, so plain LRU eviction would discard
+    each entry just before it is needed again once the history outgrows the
+    bound. Entries the current build has used are therefore never evicted:
+    when only those remain, a new result is simply not kept.
+    """
+
+    # Covers a key (one digest, a name and at most one number) and bookkeeping.
+    _ENTRY_OVERHEAD = 512
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, tuple[bytes, int]] = OrderedDict()
+        self._bytes = 0
+        self._build = 0
+
+    def begin_build(self) -> int:
+        with self._lock:
+            self._build += 1
+            return self._build
+
+    def get(self, key: tuple, build: int) -> Optional[bytes]:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries[key] = (entry[0], build)
+            self._entries.move_to_end(key)
+            return entry[0]
+
+    def put(self, key: tuple, payload: bytes, build: int) -> None:
+        size = len(payload) + self._ENTRY_OVERHEAD
+        with self._lock:
+            if key in self._entries:
+                return
+            while self._entries and self._bytes + size > self.max_bytes:
+                oldest = next(iter(self._entries))
+                old_payload, last_build = self._entries[oldest]
+                if last_build >= build:
+                    return
+                del self._entries[oldest]
+                self._bytes -= len(old_payload) + self._ENTRY_OVERHEAD
+            if self._bytes + size > self.max_bytes:
+                return
+            self._entries[key] = (payload, build)
+            self._bytes += size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+
+_ride_cache = _RideCache(RIDE_CACHE_MAX_BYTES)
+
+
+class _RideStreams:
+    """One ride's streams, decoded only when a calculation needs them.
+
+    ``derive`` keeps results between builds. Its key is one digest of the
+    stored blob and the active correction ranges, plus every other input the
+    calculation takes, so it may only be given pure functions of those. All
+    database-dependent parts of a payload (summary, FTP and weight as of the
+    ride, sources, workout links) are read afresh by each build instead.
+    """
+
+    def __init__(
+        self, blob: Any, ranges: Sequence[tuple[int, int]], build: int,
+    ) -> None:
+        self._blob = blob
+        self._ranges = tuple(ranges)
+        self._build = build
+        self._decoded: Any = None
+        # One fixed-size digest, so the cache can account for its keys however
+        # many corrections a ride has. The blob's own digest is fixed-length
+        # and the ranges are integer pairs, so the encoding is unambiguous.
+        self._digest = (
+            hashlib.sha256(
+                hashlib.sha256(blob).digest() + repr(self._ranges).encode("ascii")
+            ).digest()
+            if isinstance(blob, bytes) else None
+        )
+
+    def decoded(self) -> Any:
+        if self._decoded is None:
+            self._decoded = _decode_streams(self._blob, self._ranges)
+        return self._decoded
+
+    def mapping(self) -> Mapping[str, Any]:
+        value = self.decoded()
+        return value if isinstance(value, Mapping) else {}
+
+    def publishable(self) -> Mapping[str, Any]:
+        """Streams for publication, retrying oversized rides at a wider bound."""
+        value = self.mapping() or _decode_streams(
+            self._blob, self._ranges, max_decoded=MAX_STREAM_PUBLISH_DECODED,
+        )
+        return value if isinstance(value, Mapping) else {}
+
+    def derive(
+        self, name: str, compute: Callable[..., Any], *inputs: Any,
+    ) -> Any:
+        """Return ``compute(self, *inputs)``, reusing an identical result."""
+        if self._digest is None:
+            return compute(self, *inputs)
+        key = (self._digest, name, *inputs)
+        payload = _ride_cache.get(key, self._build)
+        if payload is not None:
+            return pickle.loads(zlib.decompress(payload))
+        value = compute(self, *inputs)
+        _ride_cache.put(
+            key, zlib.compress(pickle.dumps(value, protocol=5), 1), self._build,
+        )
+        return value
+
+
 def _activity_rows(
     conn: sqlite3.Connection, user_id: int, settings: Mapping[str, Any],
     *, decode: bool, chronological: bool,
@@ -228,6 +352,7 @@ def _activity_rows(
     ranges = {}
     if decode and ids and _correction_schema_available(conn):
         ranges = db._correction_ranges(conn, user_id, ids)
+    build = _ride_cache.begin_build()
     records = []
     for row in rows:
         if not _visible_activity(row, settings):
@@ -246,16 +371,13 @@ def _activity_rows(
             else:
                 summary["rpe"] = target.current
         summary["id"] = int(row["id"])
-        streams = (
-            _decode_streams(row["streams"], ranges.get(int(row["id"]), []))
-            if decode and "streams" in row.keys()
-            else {}
-        )
         records.append({
             "row": row,
             "summary": summary,
-            "streams": streams,
-            "stream_ranges": ranges.get(int(row["id"]), []),
+            "streams": _RideStreams(
+                row["streams"] if decode and "streams" in row.keys() else None,
+                ranges.get(activity_id, ()), build,
+            ),
         })
     return records
 
@@ -443,17 +565,26 @@ def _load_points(
     return compute_load(daily_tss_series(daily))
 
 
-def _merge_mmp(target: dict[int, float], power: Any) -> None:
+def _ride_mmp(streams: _RideStreams) -> Optional[dict[int, float]]:
+    """One ride's power curve, or ``None`` when it has no power stream."""
+    power = streams.mapping().get("power")
     if not isinstance(power, Sequence) or isinstance(power, (str, bytes, bytearray)):
-        return
+        return None
     clean = []
     for value in power:
         number = _finite(value)
         clean.append(number if number is not None else 0.0)
     if not clean:
-        return
-    for duration, watts in mean_maximal_power([clean], MMP_DURATIONS).items():
-        target[duration] = max(target.get(duration, 0.0), float(watts))
+        return None
+    return {
+        duration: float(watts)
+        for duration, watts in mean_maximal_power([clean], MMP_DURATIONS).items()
+    }
+
+
+def _merge_mmp(target: dict[int, float], mmp: Mapping[int, float]) -> None:
+    for duration, watts in mmp.items():
+        target[duration] = max(target.get(duration, 0.0), watts)
 
 
 def _points(mmp: Mapping[int, float]) -> list[dict]:
@@ -470,25 +601,20 @@ def _curve_data(
     measured: dict[int, float] = {}
     last_ride: dict[int, float] = {}
     latest_when: Optional[_dt.datetime] = None
-    latest_power: Any = None
     recent_since = utc_now() - _dt.timedelta(days=90)
     for record in records:
-        streams = record.get("streams")
-        power = streams.get("power") if isinstance(streams, Mapping) else None
-        _merge_mmp(all_time, power)
+        mmp = record["streams"].derive("mmp", _ride_mmp)
+        if mmp is None:
+            continue
+        _merge_mmp(all_time, mmp)
         when = parse_naive(record["row"]["start_time"])
-        if when is not None and when >= recent_since:
-            _merge_mmp(measured, power)
-        if (
-            when is not None
-            and isinstance(power, Sequence)
-            and not isinstance(power, (str, bytes, bytearray))
-            and power
-            and (latest_when is None or when > latest_when)
-        ):
+        if when is None:
+            continue
+        if when >= recent_since:
+            _merge_mmp(measured, mmp)
+        if latest_when is None or when > latest_when:
             latest_when = when
-            latest_power = power
-    _merge_mmp(last_ride, latest_power)
+            last_ride = mmp
     try:
         cp, wprime = fit_cp_wprime(measured)
     except ValueError:
@@ -514,6 +640,16 @@ def _curve_data(
     )
 
 
+def _ride_decoupling(streams: _RideStreams) -> Optional[float]:
+    source = streams.mapping()
+    try:
+        return aerobic_decoupling(
+            source.get("power") or [], source.get("heartrate") or []
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _training_state(
     records: Sequence[Mapping[str, Any]], settings: Mapping[str, Any],
     profile: Mapping[str, Any], ftp: Mapping[str, Any],
@@ -529,15 +665,7 @@ def _training_state(
         wprime = _finite(profile.get("wprime"))
     decoupling = None
     for record in reversed(records):
-        streams = record.get("streams")
-        if not isinstance(streams, Mapping):
-            continue
-        try:
-            decoupling = aerobic_decoupling(
-                streams.get("power") or [], streams.get("heartrate") or []
-            )
-        except (TypeError, ValueError, OverflowError):
-            decoupling = None
+        decoupling = record["streams"].derive("decoupling", _ride_decoupling)
         if decoupling is not None:
             break
     return CloudObject(
@@ -926,28 +1054,47 @@ def _activity_ftp(
     return {"available": bool(value), "value": value, "source": source}
 
 
+def _ride_power_zones(streams: _RideStreams, anchor: Optional[float]) -> dict:
+    source = streams.mapping()
+    return zones.time_in_zones(
+        source.get("power") or [], source.get("time") or [],
+        anchor, zones.POWER_ZONES, "power",
+    )
+
+
+def _ride_hr_zones(streams: _RideStreams, anchor: Optional[float]) -> dict:
+    source = streams.mapping()
+    return zones.time_in_zones(
+        source.get("heartrate") or [], source.get("time") or [],
+        anchor, zones.HR_ZONES, "heart-rate",
+    )
+
+
 def _zone_summary(
-    conn: sqlite3.Connection,
-    user_id: int,
-    summary: Mapping[str, Any],
-    streams: Mapping[str, Any],
-    settings: Mapping[str, Any],
-    ftp: Mapping[str, Any],
-    hr: Mapping[str, Any],
+    streams: _RideStreams, ftp: Mapping[str, Any], hr: Mapping[str, Any],
 ) -> dict:
-    power = zones.time_in_zones(
-        streams.get("power") or [], streams.get("time") or [],
-        ftp.get("value"), zones.POWER_ZONES, "power",
-    )
-    heart_rate = zones.time_in_zones(
-        streams.get("heartrate") or [], streams.get("time") or [],
-        hr.get("value"), zones.HR_ZONES, "heart-rate",
-    )
+    power = streams.derive("power-zones", _ride_power_zones, ftp.get("value"))
+    heart_rate = streams.derive("hr-zones", _ride_hr_zones, hr.get("value"))
     power["anchor"] = ftp.get("value")
     power["source"] = ftp.get("source")
     heart_rate["anchor"] = hr.get("value")
     heart_rate["source"] = hr.get("source")
     return {"power": power, "heart_rate": heart_rate}
+
+
+def _ride_stream_data(streams: _RideStreams) -> Optional[dict]:
+    """The downsampled chart streams, or ``None`` when nothing can be plotted."""
+    source = streams.publishable()
+    if not any(
+        _has_plottable_stream(source.get(key)) for key in _PLOTTABLE_STREAM_KEYS
+    ):
+        return None
+    return _safe_data({
+        key: _downsample(source.get(key) or [])
+        for key in ("time", "power", "heartrate", "cadence", "altitude")
+        if isinstance(source.get(key), Sequence)
+        and not isinstance(source.get(key), (str, bytes, bytearray))
+    })
 
 
 def _activity_detail(
@@ -961,9 +1108,7 @@ def _activity_detail(
     include_streams: bool,
 ) -> tuple[CloudObject, Optional[CloudObject]]:
     summary = record["summary"]
-    streams = record.get("streams")
-    if not isinstance(streams, Mapping):
-        streams = {}
+    streams = record["streams"]
     activity_ftp = _activity_ftp(conn, user_id, summary, settings)
     weight = _weight_resolution(
         conn, user_id, _local_date(summary.get("start_time"), settings)
@@ -974,9 +1119,7 @@ def _activity_detail(
         "weight_kg": weight["weight_kg"] if weight else None,
         "weight_source": weight["source"] if weight else None,
         "weight_date": weight["date"] if weight else None,
-        "zones": _zone_summary(
-            conn, user_id, summary, streams, settings, activity_ftp, hr
-        ),
+        "zones": _zone_summary(streams, activity_ftp, hr),
     }
     detail_object = CloudObject(
         object_id=f"activity-detail-{int(summary['id'])}",
@@ -984,33 +1127,15 @@ def _activity_detail(
         revision=max(1, int(summary["id"])),
         data=_safe_data(detail),
     )
-    stream_source = streams
-    if include_streams and not stream_source:
-        row = record.get("row")
-        if row is not None and "streams" in row.keys():
-            stream_source = _decode_streams(
-                row["streams"], record.get("stream_ranges", []),
-                max_decoded=MAX_STREAM_PUBLISH_DECODED,
-            )
-    if not isinstance(stream_source, Mapping):
-        stream_source = {}
     stream_object = None
-    if stream_source and any(
-        _has_plottable_stream(stream_source.get(key))
-        for key in _PLOTTABLE_STREAM_KEYS
-    ):
-        stream_data = {
-            key: _downsample(stream_source.get(key) or [])
-            for key in ("time", "power", "heartrate", "cadence", "altitude")
-            if isinstance(stream_source.get(key), Sequence)
-            and not isinstance(stream_source.get(key), (str, bytes, bytearray))
-        }
+    if include_streams:
+        stream_data = streams.derive("chart-streams", _ride_stream_data)
         if stream_data:
             stream_object = CloudObject(
                 object_id=f"stream-{int(summary['id'])}",
                 kind="stream",
                 revision=max(1, int(summary["id"])),
-                data=_safe_data({"streams": stream_data}),
+                data={"streams": stream_data},
             )
     return detail_object, stream_object
 
@@ -1194,13 +1319,29 @@ def snapshot_objects(
     activity/detail/stream families without ever returning more than ``limit``
     objects. ``include_derived=False`` retains the legacy activity-only view.
     """
-    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
-        raise ValueError("user_id must be positive")
     if limit < 1 or limit > MAX_BATCH_OBJECTS:
         raise ValueError("limit is out of bounds")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset is out of bounds")
+    objects = _all_snapshot_objects(
+        path, user_id, include_streams=include_streams,
+        include_derived=include_derived, derived_first=derived_first,
+    )
+    return objects[offset : offset + limit]
+
+
+def _all_snapshot_objects(
+    path: str | os.PathLike[str], user_id: int, *,
+    include_streams: bool, include_derived: bool, derived_first: bool = False,
+) -> list[CloudObject]:
+    """Build the complete deterministic snapshot from one consistent read."""
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
+        raise ValueError("user_id must be positive")
     with readonly_connection(path) as conn:
+        # One read transaction, so an import landing mid-build cannot pair one
+        # ride's summary with its duplicate's detail. WAL readers do not block
+        # writers; closing the connection ends the transaction.
+        conn.execute("BEGIN")
         tables = _tables(conn)
         derived_enabled = bool(
             include_derived and {"users", "user_settings", "rider_profile"} & tables
@@ -1227,9 +1368,10 @@ def snapshot_objects(
         publish_records = reversed(records) if derived_enabled else records
         for record in publish_records:
             data = dict(record["summary"])
-            streams = record.get("streams")
-            if include_streams and not derived_enabled and streams:
-                data["streams"] = streams
+            if include_streams and not derived_enabled:
+                streams = record["streams"].decoded()
+                if streams:
+                    data["streams"] = streams
             safe_data = _safe_data(data)
             try:
                 activity_object = CloudObject(
@@ -1261,7 +1403,7 @@ def snapshot_objects(
             objects = derived_objects + activity_objects + detail_objects
         else:
             objects = activity_objects + detail_objects + derived_objects
-        return objects[offset : offset + limit]
+        return objects
 
 
 def snapshot_digest(objects: list[CloudObject]) -> str:
@@ -1364,27 +1506,6 @@ def _batch_identifier(
         sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return "snapshot-" + hashlib.sha256(material).hexdigest()
-
-
-def _all_snapshot_objects(
-    path: str | os.PathLike[str], user_id: int, *,
-    include_streams: bool, include_derived: bool, derived_first: bool = False,
-) -> list[CloudObject]:
-    """Read the complete deterministic snapshot through bounded pages."""
-    objects: list[CloudObject] = []
-    offset = 0
-    while True:
-        page = snapshot_objects(
-            path, user_id, limit=MAX_BATCH_OBJECTS,
-            include_streams=include_streams,
-            include_derived=include_derived,
-            derived_first=derived_first,
-            offset=offset,
-        )
-        if not page:
-            return objects
-        objects.extend(page)
-        offset += len(page)
 
 
 def _pending_to_batch(row: sqlite3.Row) -> SyncBatch:
@@ -2046,22 +2167,14 @@ def snapshot_publish_pages(
 
     if max_pages < 1:
         raise ValueError("max_pages must be positive")
+    if limit < 1 or limit > MAX_BATCH_OBJECTS:
+        raise ValueError("limit is out of bounds")
+    objects = _all_snapshot_objects(
+        path, user_id, include_streams=include_streams,
+        include_derived=include_derived,
+    )
     batches: list[SyncBatch] = []
-    offset = 0
-    while True:
-        page = snapshot_objects(
-            path, user_id, limit=limit, include_streams=include_streams,
-            include_derived=include_derived, offset=offset,
-        )
-        # Exhausted. Reached either by a short page -- the common case, and
-        # cheap because it costs no further read -- or by a snapshot whose
-        # size is an exact multiple of ``limit``, which needs this empty read
-        # to distinguish "the last page happened to be full" from "there is
-        # more". That distinction is why the bound below is checked against a
-        # page that actually has objects in it: a snapshot of exactly
-        # ``max_pages`` full pages is a complete snapshot, not a runaway one.
-        if not page:
-            return batches
+    for offset in range(0, len(objects), limit):
         if len(batches) == max_pages:
             raise SnapshotError(
                 f"snapshot for user {user_id} exceeds {max_pages} pages "
@@ -2070,11 +2183,9 @@ def snapshot_publish_pages(
         batches.append(SyncBatch(
             batch_id=f"{batch_id}-{len(batches) + 1}",
             revision=revision + len(batches),
-            objects=tuple(page),
+            objects=tuple(objects[offset : offset + limit]),
         ))
-        offset += len(page)
-        if len(page) < limit:
-            return batches
+    return batches
 
 
 def profile_batch(

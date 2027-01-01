@@ -188,6 +188,13 @@ class _DesktopCloudSyncUnavailable:
     def request_sync(self, user_id):
         del user_id
 
+    def sync_unfinished(self):
+        return frozenset()
+
+    def sync_failed(self, user_ids):
+        del user_ids
+        return False
+
     def start(self):
         return None
 
@@ -4765,6 +4772,7 @@ def create_app() -> FastAPI:
 
     def _settings_ctx(request: Request, uid: int, saved: bool,
                       cred_message: Optional[str] = None,
+                      cred_note: Optional[str] = None,
                       backup_message: Optional[str] = None,
                       dir_message: Optional[str] = None,
                       calendar_message: Optional[str] = None,
@@ -4913,6 +4921,7 @@ def create_app() -> FastAPI:
             zwift_creds_saved=credstore.credentials_saved(uid),
             zwift_cred_backend=credstore.storage_backend(),
             cred_message=cred_message,
+            cred_note=cred_note,
             backups=backup.list_backups(),
             backup_message=backup_message,
             dir_message=dir_message,
@@ -5441,11 +5450,26 @@ def create_app() -> FastAPI:
                 api_key=key_val or None,
                 clear_model=clear_model,
             )
-        # Zwift account credentials: only saved when both fields are supplied;
-        # the password is never redisplayed. Saving re-arms authenticated
-        # race fetching after a previous login failure.
+        # Zwift account credentials: optional, and only saved when both fields
+        # are supplied; the password is never redisplayed. Saving re-arms
+        # authenticated race fetching after a previous login failure.
+        #
+        # The page prefills the stored email but never the password, so a save
+        # that has nothing to do with Zwift posts the stored email and a blank
+        # password. That is "keep", not a half-typed login: reporting it as a
+        # rejection told the rider on every save that something was refused
+        # until they retyped their Zwift password (#601). A half-typed login
+        # that IS new is mentioned, but as a note rather than an alert, because
+        # an optional login left incomplete is not a failed save.
         cred_message = None
-        if zwift_email.strip() and zwift_password:
+        cred_note = None
+        new_email = zwift_email.strip()
+        if new_email and zwift_password and "@" not in new_email:
+            # The field is type=text so that it cannot block the whole form in
+            # the browser; the shape check lives here instead.
+            cred_message = ("Zwift credentials NOT saved - the Zwift email "
+                            "must be an email address.")
+        elif new_email and zwift_password:
             try:
                 backend = credstore.save_zwift_credentials(
                     uid, zwift_email, zwift_password
@@ -5458,12 +5482,17 @@ def create_app() -> FastAPI:
             else:
                 db.clear_race_auth_failure(uid)
                 cred_message = f"Zwift credentials saved ({backend})."
-        elif zwift_email.strip() or zwift_password:
-            cred_message = ("Zwift credentials NOT saved - both email and "
-                            "password are needed.")
+        elif zwift_password or (
+            new_email
+            and new_email != (db.get_user_settings(uid).get("zwift_email") or "")
+        ):
+            cred_note = ("Zwift credentials NOT saved - both email and "
+                         "password are needed. A Zwift account is optional; "
+                         "the other settings do not depend on it.")
         return templates.TemplateResponse(
             request, "settings.html",
             _settings_ctx(request, uid, not refusal, cred_message=cred_message,
+                          cred_note=cred_note,
                           dir_message="; ".join(dir_msgs) or None,
                           ftp_message=ftp_message,
                           ftp_confirm_required=ftp_confirm_required,
@@ -7288,8 +7317,23 @@ def create_app() -> FastAPI:
         return JSONResponse(pipeline.curve_points(_uid(request)))
 
     @app.get("/api/activities")
-    def api_activities(request: Request):
-        return JSONResponse(db.list_activities(_uid(request)))
+    def api_activities(
+        request: Request,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ):
+        if limit is None and offset is None:
+            return JSONResponse(db.list_activities(_uid(request)))
+        if limit is not None and (limit < 1 or limit > 1000):
+            return JSONResponse({"error": "limit must be between 1 and 1000"}, status_code=400)
+        if offset is not None and offset < 0:
+            return JSONResponse({"error": "offset must be >= 0"}, status_code=400)
+        page_offset = offset or 0
+        page_limit = limit if limit is not None else 1000
+        return JSONResponse(
+            db.list_activities(_uid(request), limit=page_limit, offset=page_offset),
+            headers={"X-Activities-Paged": "1"},
+        )
 
     @app.get("/api/ftp")
     def api_ftp(request: Request, months: Optional[float] = None):

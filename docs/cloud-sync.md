@@ -54,6 +54,9 @@ contract is:
 
 ### One-time operator bootstrap
 
+Before every invitation, [check that the installation list has
+room](disaster-recovery.md#check-for-room-first).
+
 The operator runs `python -m wattracker.cloud.admin invite`. The tool reads
 `WATTRACKER_CLOUD_OPERATOR_TOKEN` or the `wattracker.cloud` OS keychain entry
 `operator-token`; it never accepts the token as an argument. Set the read
@@ -78,6 +81,10 @@ cold start takes about 20 seconds. If the service does not respond within 30
 seconds, it reports that it may be scaling up from zero and should be retried;
 it does not retry automatically. Other transport failures remain the generic
 `cloud admin request failed` message.
+
+When the deployment is restricted to Cloudflare
+([cloudflare-front-door.md](cloudflare-front-door.md)), the endpoint must be the
+custom domain. The Azure hostname answers `403`, and the CLI says so.
 
 The operator gives the printed, one-time invitation to the rider. The rider
 pastes it into the desktop cloud settings with the printed read endpoint. The
@@ -1091,7 +1098,8 @@ require_persistent_security=True)` refuses a non-durable quota manager at boot,
 the same way it refuses an in-memory auth backend. The process-local manager
 remains for tests and local development.
 
-The unauthenticated admission guard is a process-local load shaper for each
+The admission guard runs only after a request has authenticated, so it does
+not limit anonymous traffic. It is a process-local load shaper for each
 replica; it is not a durable gateway rate policy. Durable daily counters apply
 after the request has passed the relevant authentication boundary, and
 exact-origin CORS constrains browsers but does not constrain non-browser
