@@ -78,6 +78,9 @@ class BleState:
         self.attempt = 0
         self.began = 0.0  # when the connect that made ``conn`` arrived
         self._outdated: Optional[asyncio.Future] = None
+        # How often the server has turned ERG off. Doing so calls off turning
+        # it on, if that is still under way.
+        self.disarmed = 0
         # Connections nobody wanted by the time they were made. They wait here
         # for the next time the radio is let go of: a trainer cannot be told to
         # stop on one connection without stopping the ride on another.
@@ -414,10 +417,17 @@ def build_ble_handlers(
         if trainer is None:
             return {"available": False, "enabled": False,
                     "error": "No FTMS trainer is connected."}
+        if not enabled:
+            state.disarmed += 1
+        began = (state.attempt, state.disarmed)
+
+        def cancelled() -> bool:
+            return began != (state.attempt, state.disarmed)
+
         try:
             if enabled:
                 if watts is None:
-                    await trainer.async_enable_erg()
+                    await trainer.async_enable_erg(cancelled=cancelled)
                 elif force_rearm or not getattr(trainer, "erg_enabled", False):
                     # enable_erg(target) rather than a bare set: after a pause
                     # some trainers drop out of ERG entirely, and re-arming is
@@ -427,15 +437,27 @@ def build_ble_handlers(
                     # than this end guessing, which used to mean three FTMS
                     # writes (0x00, 0x07, 0x05) on every 1 Hz tick where local
                     # mode issued one.
-                    await trainer.async_enable_erg(int(watts))
+                    await trainer.async_enable_erg(
+                        int(watts), cancelled=cancelled
+                    )
                 else:
                     set_target = getattr(trainer, "async_set_target_power", None)
                     if callable(set_target):
-                        await set_target(int(watts))
+                        await set_target(int(watts), cancelled=cancelled)
                     else:
-                        await trainer.async_enable_erg(int(watts))
+                        await trainer.async_enable_erg(
+                            int(watts), cancelled=cancelled
+                        )
             else:
                 await trainer.async_stop()
+        except asyncio.CancelledError:
+            if not cancelled():
+                raise
+            return {
+                "available": bool(getattr(trainer, "erg_available", True)),
+                "enabled": False,
+                "error": "The command was called off.",
+            }
         except Exception as exc:
             return {
                 "available": bool(getattr(trainer, "erg_available", True)),

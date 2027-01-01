@@ -45,6 +45,10 @@ CONNECT_RETRY_DELAY_S = 0.25
 # so within seconds, but the system may first ask the rider to allow pairing. A
 # connector stops sooner, at its own RADIO_LIMIT_S.
 PREPARE_LIMIT_S = 55.0
+# How long a connect that was called off waits for the trainer to stop, if it
+# was told anything, and then for each device to disconnect.
+STOP_LIMIT_S = 2.0
+DISCONNECT_LIMIT_S = 5.0
 SCAN_ATTEMPTS = 2
 
 
@@ -536,9 +540,12 @@ class BleakTrainer(Trainer):
             )
             self._notify_started = True
 
-    async def _procedure(self, payload: bytes, what: str) -> dict:
+    async def _procedure(
+        self, payload: bytes, what: str,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> dict:
         async with self._procedure_lock:
-            return await self._procedure_locked(payload, what)
+            return await self._procedure_locked(payload, what, cancelled)
 
     async def _procedure_locked(
         self, payload: bytes, what: str,
@@ -654,10 +661,12 @@ class BleakTrainer(Trainer):
                 raise
             self._erg_enabled = True
 
-    async def async_set_target_power(self, watts: int) -> None:
+    async def async_set_target_power(
+        self, watts: int, cancelled: Optional[Callable[[], bool]] = None
+    ) -> None:
         try:
             await self._procedure(
-                encode_set_target_power(watts), "set target power"
+                encode_set_target_power(watts), "set target power", cancelled
             )
         except Exception:
             self._erg_enabled = False
@@ -838,6 +847,7 @@ async def connect_sensors(
            "hr_source": None,
            "clients": [], "clients_by_address": clients, "bindings": {},
            "names": {}, "errors": [], "unprepared": []}
+    trainers = []
     power_sources = []
     power_names = []
     cadence_sources = []
@@ -894,6 +904,7 @@ async def connect_sensors(
                 try:
                     if role == "trainer":
                         trainer = BleakTrainer(client)
+                        trainers.append(trainer)
                         if prepare:
                             await trainer.prepare(cancelled)
                         else:
@@ -943,11 +954,10 @@ async def connect_sensors(
                     log.warning(message)
                     out["errors"].append(message)
     except BaseException:
+        for trainer in trainers:
+            await _see_through(trainer.async_stop(), STOP_LIMIT_S)
         for client in reversed(out["clients"]):
-            try:
-                await client.disconnect()
-            except BaseException:
-                pass
+            await _see_through(client.disconnect(), DISCONNECT_LIMIT_S)
         raise
 
     # A successful transport connection is useful only when at least one role
@@ -985,6 +995,26 @@ async def connect_sensors(
         if out["power_source"] is None:
             out["power_source"] = out["cadence_source"]
     return out
+
+
+async def _see_through(work, limit_s: float) -> None:
+    """Finish ``work``, for so long at most, whatever comes of it.
+
+    For letting go on the way out of an exception, so it raises nothing. Not
+    even a cancellation ends it early: that can still be on its way when
+    ``cancelled()`` has already ended what it was meant for.
+    """
+    loop = asyncio.get_running_loop()
+    task, deadline = asyncio.ensure_future(work), loop.time() + limit_s
+    while not task.done() and loop.time() < deadline:
+        try:
+            await asyncio.wait({task}, timeout=deadline - loop.time())
+        except asyncio.CancelledError:
+            pass
+    if not task.done():
+        task.cancel()
+    elif not task.cancelled():
+        task.exception()  # nobody is left to hear of it
 
 
 def _setup_failure(role: str, name: str, address: str, reason) -> str:

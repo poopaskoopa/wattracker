@@ -25,6 +25,7 @@ from wattracker import connectorhub, db, transfergate  # noqa: E402
 from wattracker import server as servermod  # noqa: E402
 from wattracker.backend import remote_ble  # noqa: E402
 from wattracker.ble import devices  # noqa: E402
+from wattracker.ingest import importer  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
@@ -72,6 +73,7 @@ class Gatt:
         self.ops, self.targets, self.log = [], [], []
         self.results = {}
         self.hold = {}  # "connect", "notify" or an op, whose answer is held
+        self.on_write = None
 
     def client(self, address):
         gatt = self
@@ -80,7 +82,9 @@ class Gatt:
             services = None
 
             async def _held(self, what):
-                if address == TRAINER and what in gatt.hold:
+                if address != TRAINER:
+                    what = (address, what)
+                if what in gatt.hold:
                     await gatt.hold[what]()
 
             async def connect(self):
@@ -88,6 +92,7 @@ class Gatt:
                 gatt.log.append(("connect", address))
 
             async def disconnect(self):
+                await self._held("disconnect")
                 gatt.log.append(("disconnect", address))
 
             async def start_notify(self, char, callback):
@@ -97,9 +102,13 @@ class Gatt:
             async def write_gatt_char(self, char, data, response=False):
                 op = data[0]
                 gatt.ops.append(op)
-                gatt.log.append(("write", op))
                 if op == TARGET:
                     gatt.targets.append(int.from_bytes(data[1:3], "little"))
+                    gatt.log.append(("write", op, gatt.targets[-1]))
+                else:
+                    gatt.log.append(("write", op))
+                if gatt.on_write is not None:
+                    gatt.on_write(op)
                 asyncio.ensure_future(self._answer(char, op))
 
             async def _answer(self, char, op):
@@ -184,6 +193,7 @@ class Setup:
         gatt.hold.clear()
         gatt.results.clear()
         gatt.ops.clear()
+        gatt.targets.clear()
         with self.ride() as ws:
             told = _receive_until(
                 ws, lambda m: m["status"] in ("connected", "error"), "an answer")
@@ -360,6 +370,266 @@ def test_closing_the_page_while_control_is_requested_does_not_start(
             hold.go.set()
             _until(lambda: gatt.log[-1:] == _LET_GO, "the disconnect")
         assert gatt.ops == [CONTROL, STOP]
+
+
+# ------------------------------------------------- around the first target
+def _in_turns(turns, call):
+    """``call`` after so many turns of the running event loop."""
+    if turns:
+        asyncio.get_running_loop().call_soon(_in_turns, turns - 1, call)
+    else:
+        call()
+
+
+def _stop_in_turns(gatt, op, turns):
+    """Have the ride page stop ``turns`` after ``op`` is next written."""
+    def written(sent):
+        if sent == op:
+            gatt.on_write = None
+            _in_turns(turns, lambda: gatt.page._keep({"action": "stop"}))
+
+    gatt.on_write = written
+
+
+@pytest.fixture()
+def page(monkeypatch, gatt):
+    """Makes ``gatt.page`` the last ride's, and logs when it was stopped."""
+    class Page(servermod._RidePage):
+        def __init__(self, websocket):
+            super().__init__(websocket)
+            gatt.page = self
+
+        def _keep(self, message):
+            if message == {"action": "stop"}:
+                gatt.log.append(("stopped",))
+            super()._keep(message)
+
+    monkeypatch.setattr(servermod, "_RidePage", Page)
+
+
+@pytest.fixture()
+def saved(monkeypatch):
+    """The activities handed to be saved, one entry each."""
+    calls, save = [], importer.save_ride_record
+
+    def save_ride_record(**kwargs):
+        calls.append(kwargs)
+        return save(**kwargs)
+
+    monkeypatch.setattr(importer, "save_ride_record", save_ride_record)
+    return calls
+
+
+def _only_let_go_after(log, end):
+    """Nothing but a zero target and a stop is written after ``end``."""
+    before, after = log[:log.index(end)], log[log.index(end) + 1:]
+    writes = [entry for entry in after if entry[0] == "write"]
+    assert all(
+        entry in (("write", TARGET, 0), ("write", STOP)) for entry in writes
+    ), log
+    assert writes[-1:] == [("write", STOP)], log
+    return before, after
+
+
+def test_stop_at_any_moment_after_the_start_lets_no_target_out(
+    installation, gatt, page, saved
+):
+    targeted = []
+    with installation("local") as setup:
+        for turns in range(60):
+            gatt.log.clear()
+            _stop_in_turns(gatt, START, turns)
+            with setup.ride() as ws:
+                told = [m["status"] for m in _drain_until_close(ws)]
+            before, _after = _only_let_go_after(gatt.log, ("stopped",))
+            targeted.append(any(entry[:2] == ("write", TARGET) for entry in before))
+            if not targeted[-1]:
+                assert told[-1] == "not_started", (turns, told)
+            setup.is_released()
+        setup.rides_normally(gatt)
+    assert targeted == sorted(targeted) and set(targeted) == {False, True}
+    assert saved == []
+
+
+# ------------------------------------------------------------ during a ride
+@pytest.fixture()
+def pedals(monkeypatch, gatt):
+    """A rider on the power meter, at ``gatt.watts``, in quick seconds."""
+    gatt.watts = 200
+    monkeypatch.setattr(
+        devices.BleakPowerSource, "latest_power", lambda self: gatt.watts)
+    monkeypatch.setattr(blemod, "SAMPLE_INTERVAL_S", 0.01)
+
+
+def _wait_for(ws, **wanted):
+    return _receive_until(
+        ws, lambda m: all(m.get(k) == v for k, v in wanted.items()), str(wanted))
+
+
+def _ride_and_turn_erg_off(ws, kind):
+    _wait_for(ws, status="connected")
+    if kind == "connector":  # where it starts out off
+        ws.send_json({"action": "set_erg", "enabled": True})
+        _wait_for(ws, status="erg", enabled=True)
+    _wait_for(ws, status="running")
+    ws.send_json({"action": "set_erg", "enabled": False})
+    _wait_for(ws, status="erg", enabled=False)
+
+
+@both
+def test_stop_while_erg_is_turned_on_again_does_not_start_the_trainer(
+    installation, gatt, page, pedals, saved, kind
+):
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_and_turn_erg_off(ws, kind)
+            assert gatt.ops[-1] == STOP
+            gatt.hold[CONTROL] = hold = Hold()
+            ws.send_json({"action": "set_erg", "enabled": True})
+            assert hold.reached.wait(WAIT)
+            ws.send_json({"action": "stop"})
+            time.sleep(0.15)
+            hold.go.set()
+            told = _drain_until_close(ws)
+        _only_let_go_after(gatt.log, ("stopped",))
+        assert told[-1]["status"] == "finished" and told[-1]["activity_id"]
+        assert len(saved) == 1
+        setup.is_released()
+        gatt.watts = 0
+        setup.rides_normally(gatt)
+
+
+@both
+def test_stop_while_a_paused_ride_resumes_does_not_start_the_trainer(
+    installation, gatt, page, pedals, saved, kind
+):
+    """ERG is on here, and is armed again as the rider pedals on."""
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _wait_for(ws, status="connected")
+            if kind == "connector":
+                ws.send_json({"action": "set_erg", "enabled": True})
+            _wait_for(ws, status="running", erg_enabled=True)
+            gatt.watts = 0
+            _wait_for(ws, status="paused")
+            gatt.hold[CONTROL] = hold = Hold()
+            gatt.watts = 200
+            assert hold.reached.wait(WAIT)
+            ws.send_json({"action": "stop"})
+            time.sleep(0.15)
+            hold.go.set()
+            told = _drain_until_close(ws)
+        _only_let_go_after(gatt.log, ("stopped",))
+        assert told[-1]["status"] == "finished" and told[-1]["activity_id"]
+        assert len(saved) == 1
+        setup.is_released()
+
+
+def test_a_connector_is_not_asked_for_what_is_called_off():
+    async def scenario():
+        asked = []
+
+        async def call(method, params):
+            asked.append(params["watts"])
+            return {"enabled": True}
+
+        trainer = remote_ble.RemoteTrainer(lambda: SimpleNamespace(call=call))
+        await trainer.async_enable_erg(150, cancelled=lambda: False)
+        await trainer.async_set_target_power(160, cancelled=lambda: False)
+        for command in (trainer.async_enable_erg, trainer.async_set_target_power):
+            with pytest.raises(asyncio.CancelledError):
+                await command(170, cancelled=lambda: True)
+        assert asked == [150, 160]
+
+    asyncio.run(scenario())
+
+
+@both
+def test_stopping_with_erg_off_does_not_turn_it_on(
+    installation, gatt, page, pedals, saved, kind
+):
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_and_turn_erg_off(ws, kind)
+            ws.send_json({"action": "stop"})
+            told = _drain_until_close(ws)
+        _only_let_go_after(gatt.log, ("stopped",))
+        assert told[-1]["status"] == "finished" and len(saved) == 1
+
+
+@pytest.mark.parametrize("rearmed_by", ["the rider", "pedalling again"])
+def test_stop_at_any_moment_of_a_rearm_ends_and_saves_the_ride(
+    installation, gatt, page, pedals, saved, rearmed_by
+):
+    with installation("local") as setup:
+        for turns in range(40):
+            gatt.log.clear()
+            gatt.watts = 200
+            with setup.ride(WITH_PEDALS) as ws:
+                if rearmed_by == "the rider":
+                    _ride_and_turn_erg_off(ws, "local")
+                    _stop_in_turns(gatt, CONTROL, turns)
+                    ws.send_json({"action": "set_erg", "enabled": True})
+                else:
+                    _wait_for(ws, status="running")
+                    gatt.watts = 0
+                    _wait_for(ws, status="paused")
+                    _stop_in_turns(gatt, CONTROL, turns)
+                    gatt.watts = 200
+                told = _drain_until_close(ws)
+            _only_let_go_after(gatt.log, ("stopped",))
+            assert told[-1]["status"] == "finished", (turns, told[-1])
+            assert len(saved) == turns + 1
+            setup.is_released()
+
+
+@both
+def test_closing_the_page_while_erg_is_turned_on_again_saves_the_ride(
+    installation, gatt, pedals, saved, kind
+):
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_and_turn_erg_off(ws, kind)
+            gatt.hold[CONTROL] = hold = Hold()
+            written = len(gatt.ops)
+            ws.send_json({"action": "set_erg", "enabled": True})
+            assert hold.reached.wait(WAIT)
+            ws.close()
+            time.sleep(0.15)
+            hold.go.set()
+            _until(lambda: not transfergate.is_recording(setup.uid)
+                   and gatt.log[-1][0] == "disconnect", "the release")
+        assert START not in gatt.ops[written:] and gatt.ops[-1] == STOP
+        _until(lambda: len(saved) == 1, "the ride saved")
+
+
+@both
+def test_erg_and_pauses_work_in_a_ride_that_saves_one_activity(
+    installation, gatt, pedals, saved, kind
+):
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_and_turn_erg_off(ws, kind)
+            began = len(gatt.ops)
+            ws.send_json({"action": "set_erg", "enabled": True})
+            _wait_for(ws, status="erg", enabled=True)
+            assert gatt.ops[began:began + 3] == [CONTROL, START, TARGET]
+            gatt.watts = 0
+            _wait_for(ws, status="paused")
+            began = len(gatt.ops)
+            gatt.watts = 200
+            _wait_for(ws, status="running", erg_enabled=True)
+            _until(lambda: TARGET in gatt.ops[began:], "a target")
+            assert CONTROL in gatt.ops[began:] and START in gatt.ops[began:]
+            assert gatt.targets[-1] > 0
+            ws.send_json({"action": "stop"})
+            told = _drain_until_close(ws)
+        assert told[-1]["status"] == "finished" and told[-1]["activity_id"]
+        assert gatt.ops[-1] == STOP
+        assert len(saved) == 1
+        assert [a["id"] for a in db.list_activities(setup.uid)] == [
+            told[-1]["activity_id"]]
+        setup.is_released()
 
 
 def test_whatever_cancels_a_ride_tells_its_work_first():
@@ -547,6 +817,59 @@ def test_no_command_follows_a_cancellation_nothing_delivered(gatt, when, sent):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stop", ["answered", "unanswered", "fails"])
+def test_a_connect_called_off_after_the_start_stops_the_trainer(
+    gatt, monkeypatch, stop
+):
+    """Here while the next sensor connects. What ended it is still what it says."""
+    monkeypatch.setattr(devices, "STOP_LIMIT_S", 0.05)
+    gatt.hold[(PEDALS, "connect")] = hold = Hold()
+    if stop == "unanswered":
+        gatt.hold[STOP] = Hold()
+
+    def written(op):
+        if op == STOP and stop == "fails":
+            raise OSError("the link is gone")
+
+    gatt.on_write = written
+
+    async def scenario():
+        connecting = asyncio.create_task(
+            devices.connect_sensors(selected=_SELECTED))
+        while not hold.reached.is_set():
+            await asyncio.sleep(0.002)
+        assert gatt.ops == [CONTROL, START]
+        began = asyncio.get_running_loop().time()
+        connecting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+        assert asyncio.get_running_loop().time() - began < 0.5
+        assert gatt.ops == [CONTROL, START, STOP]
+        assert gatt.log[-1:] == _LET_GO
+        gatt.hold.get(STOP, hold).go.set()
+
+    asyncio.run(scenario())
+
+
+def test_a_second_cancellation_does_not_interrupt_the_disconnect(gatt):
+    """One can be on its way when ``cancelled`` has already ended the connect."""
+    gatt.hold["disconnect"] = hold = Hold()
+
+    async def scenario():
+        connecting = asyncio.create_task(devices.connect_sensors(
+            selected={"trainer": [TRAINER]}, cancelled=lambda: True))
+        while not hold.reached.is_set():
+            await asyncio.sleep(0.002)
+        connecting.cancel()
+        await asyncio.sleep(0.02)
+        hold.go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+        assert gatt.log == [("connect", TRAINER)] + _LET_GO
+
+    asyncio.run(scenario())
+
+
 def test_a_trainer_that_hangs_is_given_up_on(gatt, monkeypatch):
     monkeypatch.setattr(devices, "PREPARE_LIMIT_S", 0.05)
     gatt.hold["notify"] = Hold()
@@ -698,6 +1021,87 @@ def test_preparing_that_outlives_its_end_commands_nothing(
         assert state.riding and gatt.ops == []
         await handlers["ble.prepare"]()  # the next ride is its own
         assert gatt.ops == [CONTROL, START]
+
+    _handlers(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("ending", ["release", "link lost", "new connect"])
+def test_a_connect_that_prepares_always_stops_what_it_commanded(
+    tmp_path, monkeypatch, gatt, ending
+):
+    """As an older server asks for it, and ended at any moment."""
+    async def scenario(state, handlers):
+        started = []
+        for turns in range(60):
+            gatt.log.clear()
+            end = asyncio.Event()
+
+            def ended():
+                gatt.log.append(("ended",))
+                end.set()
+
+            def written(op):
+                if op == CONTROL:
+                    gatt.on_write = None
+                    _in_turns(turns, ended)
+
+            gatt.on_write = written
+            connecting = asyncio.create_task(handlers["ble.connect"](**_BEGIN))
+            await end.wait()
+            if ending == "release":
+                await handlers["ble.release"]()
+            elif ending == "link lost":
+                await state.detach()
+            else:
+                await handlers["ble.connect"](prepare=False, **_BEGIN)
+            await asyncio.gather(connecting, return_exceptions=True)
+            await handlers["ble.release"]()
+            writes = [
+                entry[1] for entry in gatt.log[:gatt.log.index(_LET_GO[0])]
+                if entry[0] == "write"]
+            assert writes in ([CONTROL, STOP], [CONTROL, START, STOP]), gatt.log
+            started.append(START in writes)
+            assert state.conn is None and not state.radio.locked()
+        assert set(started) == {False, True}
+
+    _handlers(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("ending", ["off", "release"])
+def test_turning_erg_off_calls_off_turning_it_on(
+    tmp_path, monkeypatch, gatt, ending
+):
+    async def scenario(state, handlers):
+        targeted = []
+        for turns in range(40):
+            await handlers["ble.connect"](prepare=False, **_BEGIN)
+            await handlers["ble.prepare"]()
+            await handlers["ble.set_erg"](enabled=False)
+            gatt.log.clear()
+            end = asyncio.Event()
+            gatt.on_write = lambda op: (
+                op == CONTROL and _in_turns(turns, end.set))
+            arming = asyncio.create_task(
+                handlers["ble.set_erg"](enabled=True, watts=150))
+            await end.wait()
+            gatt.on_write = None
+            gatt.log.append(("ended",))
+            if ending == "off":
+                off = await handlers["ble.set_erg"](enabled=False)
+                assert off["error"] is None and off["enabled"] is False
+            else:
+                await handlers["ble.release"]()
+            told = await arming
+            before, _after = _only_let_go_after(gatt.log, ("ended",))
+            targeted.append(("write", TARGET, 150) in before)
+            if not targeted[-1]:
+                assert told["error"] and told["enabled"] is False
+            if ending == "off":  # and it can be turned on again
+                gatt.ops.clear()
+                told = await handlers["ble.set_erg"](enabled=True, watts=150)
+                assert told["error"] is None and told["enabled"] is True
+                assert gatt.ops == [CONTROL, START, TARGET]
+        assert set(targeted) == {False, True}
 
     _handlers(tmp_path, monkeypatch, scenario)
 

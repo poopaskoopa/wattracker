@@ -26,9 +26,10 @@ reproduced here rather than left to chance:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..ble.devices import BLE_VALUE_STALE_S
 from ..rpc import ConnectorUnavailable
@@ -172,30 +173,46 @@ class RemoteTrainer:
     async def _command(
         self, enabled: bool, watts: Optional[int] = None,
         force_rearm: bool = False,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> None:
-        result = await self._session.call(
-            "ble.set_erg",
-            {"enabled": bool(enabled),
-             "watts": None if watts is None else int(watts),
-             "force_rearm": bool(force_rearm)},
-        ) or {}
+        if cancelled is not None and cancelled():
+            raise asyncio.CancelledError
+        try:
+            result = await self._session.call(
+                "ble.set_erg",
+                {"enabled": bool(enabled),
+                 "watts": None if watts is None else int(watts),
+                 "force_rearm": bool(force_rearm)},
+            ) or {}
+        except asyncio.CancelledError:
+            self._enabled = False  # as far as anybody here knows
+            raise
         self._available = bool(result.get("available", True))
         self._enabled = bool(result.get("enabled", enabled))
         self.last_error = result.get("error")
 
-    async def async_enable_erg(self, target_watts: Optional[int] = None) -> None:
+    async def async_enable_erg(
+        self, target_watts: Optional[int] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
         # Arming, not adjusting: FTMS Request Control + Start + target.
-        await self._command(True, target_watts, force_rearm=True)
+        await self._command(
+            True, target_watts, force_rearm=True, cancelled=cancelled
+        )
 
     async def prepare(self) -> None:
         await self.async_enable_erg()
 
-    async def async_set_target_power(self, watts: int) -> None:
+    async def async_set_target_power(
+        self, watts: int, cancelled: Optional[Callable[[], bool]] = None
+    ) -> None:
         # The cheap path - one 0x05 write. ``_set_connection_erg`` already
         # decides when a bare target is enough and when a re-arm is genuinely
         # needed; collapsing both onto the same RPC (as this used to) erased
         # that distinction and cost three FTMS writes on every 1 Hz tick.
-        await self._command(True, watts, force_rearm=False)
+        await self._command(
+            True, watts, force_rearm=False, cancelled=cancelled
+        )
 
     async def async_stop(self) -> None:
         await self._command(False)

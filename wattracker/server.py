@@ -16,7 +16,7 @@ import time as _time
 import urllib.parse as _url
 import zipfile
 from contextlib import asynccontextmanager, closing
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi import WebSocketDisconnect
@@ -6291,6 +6291,11 @@ def create_app() -> FastAPI:
             async_set_target = getattr(trainer, "async_set_target_power", None)
             if not driven:
                 pass
+            elif (
+                isinstance(trainer, remote_ble.RemoteTrainer)
+                and not trainer.erg_enabled
+            ):
+                pass  # a target would have the connector start it again
             elif callable(async_set_target):
                 await async_set_target(0)
             else:
@@ -6327,7 +6332,9 @@ def create_app() -> FastAPI:
         enabled: bool,
         target_watts: int,
         force_rearm: bool = False,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> tuple:
+        """Once ``cancelled()`` is true this starts no trainer and sets no target."""
         trainer = conn.get("trainer")
         available, current = _connection_erg_state(conn)
         if not available:
@@ -6339,11 +6346,11 @@ def create_app() -> FastAPI:
                 )
                 async_enable = getattr(trainer, "async_enable_erg", None)
                 if current and not force_rearm and callable(async_set_target):
-                    await async_set_target(target_watts)
+                    await async_set_target(target_watts, cancelled=cancelled)
                 elif current and not force_rearm:
                     trainer.set_target_power(target_watts)
                 elif callable(async_enable):
-                    await async_enable(target_watts)
+                    await async_enable(target_watts, cancelled=cancelled)
                 else:
                     trainer.start_erg()
                     trainer.set_target_power(target_watts)
@@ -6752,6 +6759,16 @@ def create_app() -> FastAPI:
 
                 page.check()  # nothing has begun, and no await follows
 
+                async def _command_erg(*args, **kwargs) -> tuple:
+                    """``_set_connection_erg``, unless the page is over.
+
+                    Then it raises as ``page.check`` does, and the trainer gets
+                    nothing more but what the cleanup below sends.
+                    """
+                    return await page.unless_over(_set_connection_erg(
+                        conn, *args, cancelled=page.is_over, **kwargs
+                    ))
+
                 async def _handle_action(message) -> Optional[str]:
                     nonlocal controller, erg_failures
                     if isinstance(message, BaseException):
@@ -6844,9 +6861,12 @@ def create_app() -> FastAPI:
                             if workout_payload.get("profile")
                             else 0
                         )
-                        available_now, enabled_now, error = (
-                            await _set_connection_erg(conn, enabled, target)
-                        )
+                        try:
+                            available_now, enabled_now, error = (
+                                await _command_erg(enabled, target)
+                            )
+                        except (_PageClosed, _RideStopped):
+                            return None  # queued too, and ends the ride
                         # An explicit toggle is the rider asking for a fresh
                         # start, so it clears the consecutive-failure count that
                         # may have switched ERG off in the first place.
@@ -6918,9 +6938,7 @@ def create_app() -> FastAPI:
                         initial_erg_available,
                         initial_erg_enabled,
                         initial_erg_error,
-                    ) = await _set_connection_erg(
-                        conn, True, controller.current_target
-                    )
+                    ) = await _command_erg(True, controller.current_target)
                     controller.erg_available = initial_erg_available
                     if initial_erg_error:
                         # Same reasoning as the per-tick block below: one failed
@@ -7058,8 +7076,7 @@ def create_app() -> FastAPI:
                                 command_available,
                                 command_enabled,
                                 command_error,
-                            ) = await _set_connection_erg(
-                                conn,
+                            ) = await _command_erg(
                                 True,
                                 controller.current_target,
                                 force_rearm=(
@@ -7069,6 +7086,8 @@ def create_app() -> FastAPI:
                                         and controller.status == "running")
                                 ),
                             )
+                        except (_PageClosed, _RideStopped):
+                            continue  # queued too, and ends the ride
                         except ConnectorUnavailable:
                             # Transport failure — skip this tick's ERG command
                             # so the next iteration's _connector_live check

@@ -1682,7 +1682,7 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
         erg_available = True
         erg_enabled = True
 
-        async def async_set_target_power(self, watts):
+        async def async_set_target_power(self, watts, cancelled=None):
             events.append(("target", watts))
 
         async def async_stop(self):

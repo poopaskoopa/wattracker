@@ -94,11 +94,11 @@ class _Trainer:
         self.erg_available = True
         self.erg_enabled = False
 
-    async def async_enable_erg(self, watts=None):
+    async def async_enable_erg(self, watts=None, cancelled=None):
         self.calls.append(("enable", watts))
         self.erg_enabled = True
 
-    async def async_set_target_power(self, watts):
+    async def async_set_target_power(self, watts, cancelled=None):
         self.calls.append(("set", watts))
 
     async def async_stop(self):
@@ -1194,7 +1194,8 @@ def test_an_unattended_ride_ends_itself_once_the_rider_stops(
         assert rig.state.conn is not None, "still pedalling: keep recording"
         rig.pedals.power = 0
         for _ in range(200):
-            if rig.state.conn is None:
+            # Not ``conn``, which is gone a moment before the trainer is told.
+            if ("disable", None) in rig.trainer.calls:
                 break
             await asyncio.sleep(0.005)
 

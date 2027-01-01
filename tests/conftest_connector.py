@@ -122,11 +122,11 @@ class FakeRadio:
         return self.hr
 
     # -- the trainer -------------------------------------------------------
-    async def async_enable_erg(self, watts=None):
+    async def async_enable_erg(self, watts=None, cancelled=None):
         self.erg_enabled = True
         self.targets.append(watts)
 
-    async def async_set_target_power(self, watts):
+    async def async_set_target_power(self, watts, cancelled=None):
         self.targets.append(watts)
 
     async def async_stop(self):
