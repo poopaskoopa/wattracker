@@ -43,8 +43,9 @@ The lockdown is best-effort and never crashes the app: if `icacls` is missing or
 fails (e.g. a filesystem that does not support ACLs), startup continues, mirroring
 the existing chmod-can-fail contract. A warning says once per file, for as long as the
 app runs, that other people who use the computer may be able to read it. It goes where
-the app's other warnings go: the console, or `connector.log` for the connector. The
-packaged desktop window has neither. The `icacls` error itself is logged at debug.
+the app's other warnings go: the console, or `connector.log` for the connector. A
+refusal on the connector's own folder or its first log file comes before that log is
+set up, so it reaches the console only. The packaged desktop window has neither. The `icacls` error itself is logged at debug.
 
 Each restriction starts several `icacls` processes: four for a path that is
 already clean, three to five for one that other accounts can reach, and two for
