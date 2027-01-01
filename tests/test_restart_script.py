@@ -8,6 +8,7 @@ running the real server. So no test here lets it see or signal a real process:
 * PATH holds only a few harmless tools, so no external kill is reachable;
 * the fake PIDs are above every platform's maximum, so even a stub that failed
   to load could not reach a process;
+* /proc is a directory of the test's own;
 * HOME, the repository root, the PID file and the port belong to the test.
 """
 import os
@@ -92,15 +93,20 @@ kill() {
     new-command) echo "/usr/bin/vim notes.txt" >"$dir/command" ;;
     new-start) echo later >"$dir/lstart"; rm "$dir/on-$signal" ;;
     reuse) echo "/usr/bin/vim notes.txt" >"$dir/command"; echo later >"$dir/lstart" ;;
-    *) rm -rf "$dir" ;;
+    *) rm -rf "$dir" "$FAKE/proc/$pid" ;;
   esac
 }
 sleep() { :; }
 # log() calls date, which places a PID swap between identifying and signalling
 date() {
   local dir
+  echo log >>"$FAKE/logs"
   for dir in "$FAKE"/procs/*; do
-    [ ! -e "$dir/reused-on-log" ] || echo "/usr/bin/vim notes.txt" >"$dir/command"
+    [ -e "$dir/reused-at-log" ] || continue
+    [ "$(grep -c log "$FAKE/logs")" = "$(cat "$dir/reused-at-log")" ] || continue
+    echo later >"$dir/lstart"
+    rm -f "$dir/on-TERM"
+    if [ -e "$dir/reused-by-vim" ]; then echo "/usr/bin/vim notes.txt" >"$dir/command"; fi
   done
   echo 00:00:00
 }
@@ -117,7 +123,8 @@ class Box:
         self.root = tmp_path / "repo"
         (self.root / "scripts").mkdir(parents=True)
         self.script = self.root / "scripts" / "restart.sh"
-        shutil.copy2(SCRIPT, self.script)
+        text = SCRIPT.read_text()
+        self.script.write_text(text.replace("/proc/", f"{self.fake}/proc/"))
         python = self.root / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.write_text("#!/bin/sh\nexit 1\n")
@@ -145,7 +152,7 @@ class Box:
             "WATTRACKER_START_TIMEOUT": "2",
         }
 
-    def process(self, pid, command, *flags, ppid=1, program="python3.12",
+    def process(self, pid, command, *flags, ppid=1, program="python3.12", argv=None,
                 on_term=None, on_kill=None):
         directory = self.fake / "procs" / str(pid)
         directory.mkdir()
@@ -153,6 +160,10 @@ class Box:
         (directory / "lstart").write_text("Fri Jan  1 09:00:00 2027\n")
         (directory / "ucomm").write_text(f"{program}\n")
         (directory / "ppid").write_text(f"{ppid}\n")
+        if argv:  # Linux keeps the real arguments
+            cmdline = self.fake / "proc" / str(pid) / "cmdline"
+            cmdline.parent.mkdir(parents=True)
+            cmdline.write_bytes("".join(f"{arg}\0" for arg in argv).encode())
         for flag in flags:
             (directory / flag).touch()
         if on_term:
@@ -207,8 +218,6 @@ SERVERS = [
     f"{FRAMEWORK} -m wattracker",
     "python -m wattracker",
     ".venv/bin/python -m wattracker",
-    "/Users/rider/My Repos/wat tracker/.venv/bin/python -m wattracker",
-    "/Users/r/My - Repos/wt/.venv/bin/python -m wattracker",
     "/usr/bin/python3.12d -m wattracker",
     "/usr/local/bin/python3-intel64 -m wattracker",
     f"{VENV}/python -u -X dev -W ignore -m wattracker",
@@ -221,7 +230,6 @@ SERVERS = [
     f"{VENV}/python {VENV}/uvicorn --port 8000 wattracker.server:app --reload",
     f"{VENV}/python -m uvicorn wattracker.server:app --host 0.0.0.0",
     "/Applications/wattracker.app/Contents/MacOS/wattracker",
-    "/Applications/Wattracker 2.app/Contents/MacOS/wattracker --headless",
     "/opt/wattracker/wattracker",
     "dist/wattracker/wattracker --headless",
     "./wattracker --headless",
@@ -248,6 +256,7 @@ FOREIGN = [
     # These only quote a server's command line.
     (f"/bin/zsh -c cd /tmp && {VENV}/python -m wattracker", "zsh"),
     (f"/usr/bin/vim {VENV}/python -m wattracker", "vim"),
+    ("/usr/bin/vim notes/python -m wattracker", "vim"),
     ("grep -r -- -m wattracker docs", "grep"),
     ("/usr/bin/codesign -v /Applications/wattracker.app/Contents/MacOS/wattracker",
      "codesign"),
@@ -255,6 +264,21 @@ FOREIGN = [
 
 # These may be servers, but the script cannot tell, so they block it.
 UNCONFIRMED = [
+    # Another program's argument names the server's file. Read as one path with
+    # spaces, each of these would be a launch of the server.
+    ("/usr/bin/python3 /usr/local/bin/black .venv/bin/wattracker", "python3"),
+    ("/usr/bin/python3 /usr/bin/pytest examples/bin/wattracker", "python3"),
+    ("/usr/bin/python3 -u /usr/bin/pytest examples/bin/uvicorn wattracker.server:app",
+     "python3"),
+    (f"{VENV}/python scripts/watch.py .venv/bin/python -m wattracker", "python3.12"),
+    (f"{VENV}/python scripts/watch.py dist/wattracker/wattracker", "python3.12"),
+    (f"{VENV}/python -m uvicorn other.server:app --name wattracker.server:app",
+     "python3.12"),
+    # Real servers, if the file is there. These are not, so nothing shows it.
+    ("/Users/rider/My Repos/wat tracker/.venv/bin/python -m wattracker", "python3.12"),
+    ("/Users/r/My - Repos/wt/.venv/bin/python -m wattracker", "python3.12"),
+    (f"{VENV}/python /Users/r/My Repos/.venv/bin/wattracker", "python3.12"),
+    ("/Applications/Wattracker 2.app/Contents/MacOS/wattracker --headless", "wattracker"),
     (f"{VENV}/python -W ignore:foo bar -m wattracker", "python3.12"),
     ("/Users/r/My -old Repos/.venv/bin/python -m wattracker", "python3.12"),
     ("/Users/r/My -old Repos/.venv/bin/python -Im wattracker", ""),
@@ -263,7 +287,6 @@ UNCONFIRMED = [
     (f"{VENV}/python -c print(1) -m wattracker", "python3.12"),
     # reads as a server, but the kernel says it is another program
     (f"{VENV}/python -m wattracker", "pypy3.10"),
-    ("/usr/bin/vim notes/python -m wattracker", "vim"),
     # quoted, but nothing rules it out
     (f"/bin/zsh -c cd /tmp && {VENV}/python -m wattracker", ""),
 ]
@@ -287,6 +310,85 @@ def test_every_way_of_launching_the_server_is_stopped(box, command, source):
     assert code == 0 and "stopped cleanly" in output, output
     assert box.signals == [f"TERM {PID}"]
     assert not box.pid_file.exists()
+
+
+# Placeholders are files that the test creates, below a directory without spaces.
+SPACED = [
+    ["{}/My Repos/wat tracker/.venv/bin/python", "-m", "wattracker"],
+    ["{}/My - Repos/wt/.venv/bin/python", "-m", "wattracker"],
+    ["{}/My -old Repos/.venv/bin/python3.12", "-u", "-m", "wattracker", "--headless"],
+    ["{}/My Repos/.venv/bin/python", "{}/My Repos/.venv/bin/wattracker", "--headless"],
+    ["{}/venv/bin/python", "-X", "dev", "{}/My - Repos/.venv/bin/wattracker"],
+    ["{}/My Repos/.venv/bin/python", "{}/My Repos/.venv/bin/uvicorn", "--port", "8000",
+     "wattracker.server:app"],
+    ["{}/Wattracker 2.app/Contents/MacOS/wattracker", "--headless"],
+    ["{}/My Apps/wattracker/wattracker"],
+]
+
+
+@pytest.mark.parametrize("argv", SPACED)
+@pytest.mark.parametrize("source", ["listening", "pid-file", "pgrep"])
+@pytest.mark.parametrize("proof", ["disk", "proc"])
+def test_a_server_in_a_directory_with_spaces_is_stopped(box, tmp_path, argv, source, proof):
+    argv = [arg.replace("{}", str(tmp_path)) for arg in argv]
+    if proof == "disk":
+        for arg in argv:
+            if arg.startswith("/"):
+                Path(arg).parent.mkdir(parents=True, exist_ok=True)
+                Path(arg).touch()
+    box.process(PID, " ".join(argv), *([source] if source != "pid-file" else []),
+                argv=argv if proof == "proc" else None)
+    if source == "pid-file":
+        box.pid_file.write_text(f"{PID}\n")
+    code, output = box.run("status")
+    assert code == 0 and running(output), output
+    code, output = box.run("restart")
+    assert code == 0 and "stopped cleanly" in output, output
+    assert box.signals == [f"TERM {PID}"]
+    assert box.launched
+
+
+@pytest.mark.parametrize("argv", [
+    ["{}/bin/python3", "{}/bin/black", ".venv/bin/wattracker"],
+    ["{}/bin/python3", "{}/bin/pytest", "examples/bin/wattracker"],
+    ["{}/bin/python", "scripts/watch.py", ".venv/bin/python", "-m", "wattracker"],
+    ["{}/My Repos/bin/python", "{}/My Repos/bin/black", ".venv/bin/wattracker"],
+])
+@pytest.mark.parametrize("source", ["listening", "pid-file"])
+@pytest.mark.parametrize("proof", ["disk", "proc"])
+def test_a_program_given_the_servers_path_is_not_the_server(box, tmp_path, argv, source, proof):
+    argv = [arg.replace("{}", str(tmp_path)) for arg in argv]
+    for arg in argv:
+        if arg.startswith("/"):
+            Path(arg).parent.mkdir(parents=True, exist_ok=True)
+            Path(arg).touch()
+    box.process(PID, " ".join(argv), *([source] if source != "pid-file" else []),
+                argv=argv if proof == "proc" else None)
+    if source == "pid-file":
+        box.pid_file.write_text(f"{PID}\n")
+    for action in ("stop", "restart", "start", "status"):
+        code, output = box.run(action)
+        assert code == 1 and "running (PID" not in output, output
+        assert box.signals == []
+        assert not box.launched
+
+
+def test_real_arguments_outrank_the_text(box):
+    # One argument that only looks like three.
+    box.process(PID, f"{VENV}/python -m wattracker", "listening",
+                argv=[f"{VENV}/python -m wattracker"])
+    code, output = box.run("restart")
+    assert code == 1 and box.signals == [], output
+
+
+def test_a_worker_is_recognised_by_its_real_arguments(box):
+    argv = [f"{VENV}/python", "-m", "uvicorn", "wattracker.server:app", "--reload"]
+    box.process(PID, " ".join(argv), argv=argv)
+    argv = [f"{VENV}/python", "-c", "from multiprocessing.spawn import spawn_main; "
+            "spawn_main(tracker_fd=5)", "--multiprocessing-fork"]
+    box.process(OTHER, " ".join(argv), "listening", ppid=PID, argv=argv)
+    code, output = box.run("status")
+    assert code == 0 and f"PID(s): {OTHER}" in output, output
 
 
 @pytest.mark.parametrize("command, program", FOREIGN + UNCONFIRMED)
@@ -448,13 +550,26 @@ def test_a_pid_reused_after_sigterm_is_not_killed(box, change):
     assert box.alive(PID)
 
 
-def test_a_pid_reused_before_sigterm_is_not_signalled(box):
-    box.process(PID, SERVERS[0], "reused-on-log")
-    box.pid_file.write_text(f"{PID}\n")
+# stop() logs when it stops, when that timed out, and when it kills.
+@pytest.mark.parametrize("log, signals", [(1, []), (2, ["TERM"]), (3, ["TERM"])])
+def test_a_pid_reused_while_logging_is_not_signalled(box, log, signals):
+    box.process(PID, SERVERS[0], "listening", "reused-by-vim", on_term="ignore")
+    (box.fake / "procs" / str(PID) / "reused-at-log").write_text(str(log))
+    code, output = box.run("restart")
+    assert box.signals == [f"{name} {PID}" for name in signals], output
+    assert code == 1 and f"held by PID {PID}: /usr/bin/vim" in output, output
+    assert box.alive(PID) and not box.launched
+
+
+@pytest.mark.parametrize("log, signals", [(1, 1), (2, 2), (3, 2)])
+def test_a_pid_reused_by_a_server_while_logging_is_not_killed(box, log, signals):
+    box.process(PID, SERVERS[0], "listening", on_term="ignore")
+    (box.fake / "procs" / str(PID) / "reused-at-log").write_text(str(log))
     code, output = box.run("stop")
-    assert f"stopping PID(s): {PID}" in output, output
-    assert box.signals == [], output
-    assert code == 0 and box.alive(PID), output
+    assert code == 0, output
+    assert box.signals == [f"TERM {PID}"] * signals, output
+    # Before the first SIGTERM, the change costs no timeout.
+    assert ("stopped cleanly" in output) is (log == 1), output
 
 
 def test_a_pid_reused_by_another_server_gets_its_own_sigterm(box):
@@ -465,19 +580,13 @@ def test_a_pid_reused_by_another_server_gets_its_own_sigterm(box):
     assert box.signals == [f"TERM {PID}", f"TERM {PID}"], output
 
 
-def test_a_server_whose_start_time_jitters_still_gets_sigterm(box):
-    box.process(PID, SERVERS[0], "listening", "jitter")
-    code, output = box.run("restart")
-    assert code == 0 and "stopped cleanly" in output, output
-    assert box.signals == [f"TERM {PID}"]
-    assert box.launched
-
-
-def test_a_stuck_server_whose_start_time_jitters_is_an_error_not_a_kill(box):
-    box.process(PID, SERVERS[0], "listening", "jitter", on_term="ignore")
+@pytest.mark.parametrize("on_term", [None, "ignore"])
+def test_a_server_whose_start_time_never_settles_is_an_error(box, on_term):
+    # Nothing can show that the PID was not reused, so it gets no signal.
+    box.process(PID, SERVERS[0], "listening", "jitter", on_term=on_term)
     code, output = box.run("restart")
     assert code == 1 and "still alive" in output, output
-    assert set(box.signals) == {f"TERM {PID}"}
+    assert box.signals == []
     assert not box.launched
 
 

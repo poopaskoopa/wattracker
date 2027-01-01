@@ -49,28 +49,67 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 # nowhere in the command line. Constrain the interpreter by basename instead,
 # as start.sh's process_command_is_wattracker does.
 #
-# DIR is an optional leading directory. An absolute one may contain spaces, and
-# a dash standing alone, but not " -x" or " /": those start another argument, so
-# a shell or editor whose arguments mention the command is not taken for it.
-DIR='(/(([^/ ]| +[^/ -]| +- +[^/ -])*/)*|[^ /-][^ ]*/)?'
+# These patterns read a launch in which no argument contains a space: the command
+# line is split into arguments, so the script must be the interpreter's own. A
+# path elsewhere in the arguments of another program never counts. launch_of
+# prepares the text.
+DIR='([^ ]*/)?'
 # Anything may follow the digit: python3.12d, python3-intel64.
 PYTHON_RE="^${DIR}[Pp]ython(w|[0-9][^/ ]*)?"
 # Interpreter options before -m or a script. -c ends them: what follows is code.
 OPTIONS_RE='( -[XW] ?[^ ]+| --check-hash-based-pycs [^ ]+| -[^-cmXW ]+)*'
 MODULE_RE="${PYTHON_RE}${OPTIONS_RE} -[^-cmXW ]*m ?wattracker(\.__main__)?( |\$)"
 CONSOLE_RE="${PYTHON_RE}${OPTIONS_RE} ${DIR}bin/wattracker( |\$)"
-UVICORN_RE="${PYTHON_RE}${OPTIONS_RE} (-m ?|${DIR})uvicorn( .*)? wattracker\.server:app( |\$)"
-PACKAGED_RE="^(${DIR}(([^/ ]| +[^/ -])+\.app/Contents/MacOS|wattracker)|\.)/wattracker( |\$)"
+UVICORN_RE="${PYTHON_RE}${OPTIONS_RE} (-m ?|${DIR})uvicorn( -[^ ]+( [^- ][^ ]*)?)* wattracker\.server:app( |\$)"
+PACKAGED_RE="^(${DIR}([^/ ]+\.app/Contents/MacOS|wattracker)|\.)/wattracker( |\$)"
 # `uvicorn --reload` and `--workers` serve from children that hold the socket.
-WORKER_RE="${PYTHON_RE}${OPTIONS_RE} -c from multiprocessing\.[a-z_]+ import "
-# The same launches, wherever they appear in the text. ps joins arguments with
-# plain spaces, so an unusual path or option can defeat the patterns above.
+# launch_of may have replaced the spaces in the code after -c.
+WORKER_RE="${PYTHON_RE}${OPTIONS_RE} -c from[ _]multiprocessing\.[a-z_]+[ _]import[ _]"
+# The same launches, wherever they appear in the text, for those that the
+# patterns above cannot confirm.
 RESEMBLES_RE=" -[^- ]*m ?wattracker(\.__main__)?( |\$)| wattracker\.server:app( |\$)|(bin|MacOS|wattracker)/wattracker( |\$)"
 
 # -ww: a narrow terminal must not cut the command line short.
 command_of() { ps -ww -p "$1" -o command= 2>/dev/null || true; }
 
-command_is_wattracker_server() {
+# Print $1 with the spaces in its leading path replaced, if that path is a file.
+# The shortest match wins: a running program's own path normally exists, so its
+# arguments are never read as part of it.
+join_leading_path() {
+  local text="$1" rest="${1:0:1024}" path="" word
+  case "$text" in /*) ;; *) printf '%s' "$text"; return ;; esac
+  while :; do
+    word="${rest%% *}"
+    path="$path$word"
+    if [ -f "$path" ]; then
+      printf '%s' "${path// /_}${text:${#path}}"
+      return
+    fi
+    [ "$rest" != "$word" ] || break
+    rest="${rest#* }"
+    path="$path "
+  done
+  printf '%s' "$text"
+}
+
+# Print the command line with the spaces inside arguments replaced, so that the
+# remaining spaces separate arguments. ps loses that distinction. Linux has the
+# real arguments in /proc; macOS has no tool for them, so there the interpreter
+# and the script are looked up on disk. A path that is not found keeps its
+# spaces, matches nothing, and leaves the process unconfirmed.
+launch_of() {
+  local text prefix
+  text="$({ tr ' \n\000' '__ ' <"/proc/$1/cmdline"; } 2>/dev/null || true)"
+  if [ -n "$text" ]; then printf '%s' "${text% }"; return; fi
+  text="$(join_leading_path "$(command_of "$1")")"
+  if [[ "$text" =~ ${PYTHON_RE}${OPTIONS_RE}\  ]]; then
+    prefix="${BASH_REMATCH[0]}"
+    text="$prefix$(join_leading_path "${text:${#prefix}}")"
+  fi
+  printf '%s' "$text"
+}
+
+launch_is_wattracker_server() {
   [[ "$1" =~ $MODULE_RE || "$1" =~ $CONSOLE_RE ||
      "$1" =~ $UVICORN_RE || "$1" =~ $PACKAGED_RE ]]
 }
@@ -92,16 +131,16 @@ is_candidate() {
 }
 
 process_is_wattracker_server() {
-  local pid="$1" command_line parent
+  local pid="$1" launch parent
   is_candidate "$pid" || return 1
-  command_line="$(command_of "$pid")"
-  if command_is_wattracker_server "$command_line"; then
+  launch="$(launch_of "$pid")"
+  if launch_is_wattracker_server "$launch"; then
     program_fits "$pid"
     return
   fi
-  [[ "$command_line" =~ $WORKER_RE ]] || return 1
+  [[ "$launch" =~ $WORKER_RE ]] || return 1
   parent="$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ' || true)"
-  [ -n "$parent" ] && command_is_wattracker_server "$(command_of "$parent")"
+  [ -n "$parent" ] && launch_is_wattracker_server "$(launch_of "$parent")"
 }
 
 # kill -0 also fails for another user's live process, so ask ps as well.
@@ -113,8 +152,9 @@ process_exists() {
 # beside a stale server can wipe the database, so doubt counts as yes:
 #   - ps shows no command line;
 #   - the command line is a server's but the program is not python or the app;
-#   - the command line only resembles a server's, and the program does not rule
-#     it out. A shell or editor that quotes such a command is ruled out here: it
+#   - the command line only resembles a server's, for example because a path with
+#     spaces could not be told from several arguments, and the program does not
+#     rule it out. A shell or editor that quotes such a command is ruled out here: it
 #     holds no database, and blocking on every open terminal that mentions the
 #     command would teach people to bypass this script.
 process_may_be_wattracker_server() {
@@ -122,7 +162,7 @@ process_may_be_wattracker_server() {
   is_candidate "$pid" || return 1
   if process_is_wattracker_server "$pid"; then return 1; fi
   command_line="$(command_of "$pid")"
-  if [ -n "$command_line" ] && ! command_is_wattracker_server "$command_line"; then
+  if [ -n "$command_line" ] && ! launch_is_wattracker_server "$(launch_of "$pid")"; then
     [[ "$command_line" =~ $RESEMBLES_RE ]] && program_fits "$pid" || return 1
   fi
   process_exists "$pid"
@@ -265,14 +305,27 @@ living_pids() {
 
 still_running() { [ -n "$(living_pids | tr -d ' ')" ]; }
 
-# SIGTERM for every target that has not had one.
+# In both functions the mark is compared right before the signal, after any
+# logging. The race is narrow, not closed: a shell cannot check and signal a PID
+# in one step.
+
+# SIGTERM for every target that has not had one. If the mark has changed but the
+# PID still identifies as a server, mark it afresh and compare again. A start
+# time that never reads the same twice gets no signal, and stop() fails.
 terminate_targets() {
-  local i=0
+  local i=0 attempt mark
   while [ "$i" -lt "${#TARGET_PIDS[@]}" ]; do
-    if [ "${TARGET_SENT[$i]}" = 0 ] && target_is_alive "$i"; then
-      kill -TERM "${TARGET_PIDS[$i]}" 2>/dev/null || true
-      TARGET_SENT[$i]=1
-    fi
+    for attempt in 1 2 3; do
+      if [ "${TARGET_SENT[$i]}" = 1 ]; then break; fi
+      if target_is_unchanged "$i"; then
+        kill -TERM "${TARGET_PIDS[$i]}" 2>/dev/null || true
+        TARGET_SENT[$i]=1
+        break
+      fi
+      mark="$(process_mark "${TARGET_PIDS[$i]}")"
+      process_is_wattracker_server "${TARGET_PIDS[$i]}" || break
+      TARGET_MARKS[$i]="$mark"
+    done
     i=$((i + 1))
   done
 }
@@ -283,7 +336,9 @@ kill_targets() {
   while [ "$i" -lt "${#TARGET_PIDS[@]}" ]; do
     if [ "${TARGET_SENT[$i]}" = 1 ] && target_is_unchanged "$i"; then
       log "sending SIGKILL to: ${TARGET_PIDS[$i]}"
-      kill -KILL "${TARGET_PIDS[$i]}" 2>/dev/null || true
+      if target_is_unchanged "$i"; then
+        kill -KILL "${TARGET_PIDS[$i]}" 2>/dev/null || true
+      fi
     fi
     i=$((i + 1))
   done
