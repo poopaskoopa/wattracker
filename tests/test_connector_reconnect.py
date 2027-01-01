@@ -39,7 +39,7 @@ from wattracker.rpc import ConnectorUnavailable  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
-from wattracker_connector.buffer import RideBuffer  # noqa: E402
+from wattracker_connector.buffer import RideBuffer, RideStore  # noqa: E402
 
 from conftest import _receive_until  # noqa: E402
 
@@ -198,7 +198,7 @@ class _Rig:
         self.trainer = trainer or _Trainer()
         self.devices = _FakeBleDevices(self.pedals, self.trainer)
         self.state = BleState(
-            buffer=RideBuffer(str(tmp_path / "ride-buffer.jsonl"))
+            store=RideStore(str(tmp_path))
         )
         self.handlers = build_ble_handlers(self.state, self._send_event)
         self.session = None
@@ -575,7 +575,12 @@ def test_a_ride_nobody_claims_is_released_rather_than_held_forever(
         "wattracker_connector.client.upload_pending",
         lambda *a, **k: uploads.append(a),
     )
-    _run(connector._abandon_unclaimed_ride())
+
+    async def abandon():
+        await connector._abandon_unclaimed_ride()
+        await asyncio.gather(*connector._uploads)
+
+    _run(abandon())
 
     assert rig.trainer.calls == [("disable", None)]
     assert rig.state.conn is None

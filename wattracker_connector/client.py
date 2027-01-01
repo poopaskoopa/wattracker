@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import os
 import random
 from typing import Callable, Dict, Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -19,7 +20,7 @@ from wattracker import rpc
 
 from . import watcher
 from .ble_handlers import BleState, build_ble_handlers
-from .buffer import upload_pending
+from .buffer import TryLater, upload_pending
 from .handlers import ConnectorConfig, build_handlers
 
 log = logging.getLogger(__name__)
@@ -91,6 +92,8 @@ class ConnectorStatus:
         # Filled in only when stopping was not the rider's own doing, with
         # something they can act on. None after a quit.
         self.stopped_reason: Optional[str] = None
+        # The last thing that happened to a ride and the rider has to know.
+        self.notice: Optional[str] = None
 
 
 def websocket_url(server_url: str) -> str:
@@ -146,6 +149,9 @@ class Connector:
         # resolves the live peer at call time - the peer is replaced on every
         # reconnect, and a captured one would go stale.
         self.ble = BleState()
+        self.ble.on_free = self._start_ride_uploads
+        self._uploading = asyncio.Lock()
+        self._uploads: "set[asyncio.Task]" = set()
         self._handlers.update(build_ble_handlers(self.ble, self._send_event))
         if extra_handlers:
             self._handlers.update(extra_handlers)
@@ -171,10 +177,10 @@ class Connector:
         # Set when the folder has changed and the server has not been told
         # yet. Survives a disconnect: the change happened whether or not there
         # was a socket to report it on, and the flush is the second thing the
-        # next connection does, right behind the buffered ride.
+        # next connection does, right behind the buffered rides.
         #
         # Deliberately weaker than the buffered ride, and worth being precise
-        # about because the two sit one line apart. The ride is a JSONL file on
+        # about because the two sit one line apart. A ride is a JSONL file on
         # disk, discarded only on a definite HTTP answer, so it survives this
         # process dying. This flag is a bool in memory, cleared on a
         # fire-and-forget send_event that nothing acknowledges. So it
@@ -386,6 +392,8 @@ class Connector:
         finally:
             self._loop = None
             await _cancel(watch)
+            for task in list(self._uploads):
+                await _cancel(task)
         # Leaving the loop is definitive - Ctrl-C, the tray quitting, or being
         # displaced by another connector - not a reconnect. So the radio goes
         # back even if a ride was in progress: nothing is going to pick it up.
@@ -462,11 +470,11 @@ class Connector:
                     timespec="seconds"
                 )
                 log.info("connected")
-                # First thing after every connect, before serving anything: a
-                # ride buffered while we were away is the most perishable
-                # thing this process holds, and there is no reason to make it
-                # wait behind a scan.
-                await self._flush_buffered_ride()
+                # First thing after every connect: a ride buffered while we
+                # were away is the most perishable thing this process holds.
+                # Beside the session, not before it: several rides take a
+                # while, and the server may be waiting to start one.
+                self._start_ride_uploads()
                 # Then anything the folder gained while we were away. A ride
                 # ridden during a server restart is noticed by the watcher at
                 # the time and reported here, which is what makes a connector
@@ -508,31 +516,52 @@ class Connector:
         running, with no page to stop it from.
         """
         await asyncio.sleep(CLAIM_TIMEOUT_S)
-        if not self.ble.riding or self.ble.claimed:
-            return
-        log.warning(
-            "no server picked the ride up within %.0fs; releasing the trainer "
-            "and uploading what was recorded", CLAIM_TIMEOUT_S,
-        )
-        await self.ble.teardown()
-        await self._flush_buffered_ride()
+        if self.ble.riding:
+            if self.ble.claimed:
+                return
+            log.warning(
+                "no server picked the ride up within %.0fs; releasing the "
+                "trainer and uploading what was recorded", CLAIM_TIMEOUT_S,
+            )
+            await self.ble.teardown()
+        self._start_ride_uploads()
+
+    def _start_ride_uploads(self) -> None:
+        task = asyncio.create_task(self._flush_buffered_ride())
+        self._uploads.add(task)
+        task.add_done_callback(self._uploads.discard)
 
     async def _flush_buffered_ride(self) -> None:
-        """Upload a ride recorded while the server was unreachable."""
-        if self.ble.riding:
-            # The ride is still being ridden. Uploading now would store half a
-            # workout as a finished activity, and - because the buffer is
-            # discarded on a successful upload - throw away the half still to
-            # come. It goes up when the ride actually ends.
-            return
-        try:
-            await asyncio.to_thread(
-                upload_pending, self.server_url, self.token, self.ble.buffer
-            )
-        except Exception:
-            # Never let this stop the session starting - the buffer keeps the
-            # ride and the next reconnect tries again.
-            log.warning("could not upload the buffered ride", exc_info=True)
+        """Upload every ride that waits for it, oldest first.
+
+        Not while one is being ridden: that one is only half recorded, and the
+        others can wait until the rider is off the bike. Whatever ends the
+        ride calls this again. An upload already under way when a ride starts
+        goes on, which the ride does not notice: it has a connection, a thread
+        and a file of its own.
+        """
+        async with self._uploading:
+            target = (self.server_url, self.token)
+            for ride in await asyncio.to_thread(self.ble.store.rides):
+                if self.ble.riding or self.ble.radio.locked():
+                    return
+                if target != (self.server_url, self.token):
+                    return  # paired anew, and the next connection does it
+                try:
+                    await asyncio.to_thread(upload_pending, *target, ride)
+                except TryLater:
+                    return
+                except Exception:
+                    # It keeps its file, and the next reconnect tries again.
+                    log.warning("could not upload a buffered ride",
+                                exc_info=True)
+                if ride.rejected:
+                    self.status.notice = (
+                        "A ride could not be uploaded and was kept in the "
+                        f"config folder instead: {ride.rejected}."
+                    )
+                if self._peer is None and os.path.exists(ride.path):
+                    return  # the link is gone, and would fail the others too
 
     # ------------------------------------------------- watching the folder
     def _start_activity_watch(self) -> Optional[asyncio.Task]:

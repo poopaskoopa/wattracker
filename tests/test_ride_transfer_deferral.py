@@ -36,7 +36,7 @@ from wattracker.server import create_app  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector import client as clientmod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
-from wattracker_connector.buffer import RideBuffer  # noqa: E402
+from wattracker_connector.buffer import RideStore  # noqa: E402
 from wattracker_connector.handlers import ConnectorConfig, build_handlers  # noqa: E402
 
 from conftest import _drain_until_close, _receive_until  # noqa: E402
@@ -1750,7 +1750,7 @@ class SimulatedConnector:
 
     def __init__(self, uid, folder, tmp_path):
         self.uid = uid
-        self.state = BleState(buffer=RideBuffer(str(tmp_path / "b.jsonl")))
+        self.state = BleState(store=RideStore(str(tmp_path)))
         self.handlers = build_handlers(
             ConnectorConfig(activities_dir=str(folder)))
         self.handlers.update(build_ble_handlers(self.state, self._send_event))
@@ -1992,7 +1992,7 @@ def _at_the_connector(tmp_path, monkeypatch, scenario):
     async def main():
         radio = _SlowRadio()
         monkeypatch.setattr(blemod, "bledevices", radio)
-        state = BleState(buffer=RideBuffer(str(tmp_path / "b.jsonl")))
+        state = BleState(store=RideStore(str(tmp_path)))
 
         async def send_event(event, **fields):
             pass

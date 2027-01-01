@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional
 
 from wattracker.ble import devices as bledevices
 
-from .buffer import RideBuffer
+from .buffer import RideBuffer, RideStore
 
 log = logging.getLogger(__name__)
 
@@ -54,17 +54,30 @@ _NO_ANSWER = (
     "Bluetooth did not answer. Try again in a moment, and if this keeps "
     "happening, restart the connector."
 )
+_NO_COPY = (
+    "The connector could not keep its own copy of this ride{why}. The ride is "
+    "saved as usual, but seconds ridden while the connector is offline will be "
+    "missing."
+)
 
 
 class BleState:
     """The one live BLE connection this connector is holding, if any."""
 
-    def __init__(self, buffer: Optional[RideBuffer] = None) -> None:
+    def __init__(self, store: Optional[RideStore] = None) -> None:
         self.conn: Optional[dict] = None
         self.sampler: Optional[asyncio.Task] = None
         # Every sample is written here as well as sent, so a dropped link -
         # or a killed process - costs seconds of a ride rather than all of it.
-        self.buffer = buffer or RideBuffer()
+        # Each ride has its own; this is the current one's, or the last one's.
+        self.store = store or RideStore()
+        self.buffer = self.store.new_ride()
+        # Earlier rides a server was driving to their end. It saves those
+        # itself, and says so with its next release; until then they are kept,
+        # but not uploaded, which would store them twice.
+        self.driven: List[RideBuffer] = []
+        # Called when the radio has become free, and rides may be uploaded.
+        self.on_free: Callable[[], None] = lambda: None
         # The ride the server started and has not yet ended, if any. It
         # deliberately outlives the socket: see ``detach``.
         self.ride: Optional[dict] = None
@@ -93,6 +106,15 @@ class BleState:
     @property
     def riding(self) -> bool:
         return self.ride is not None
+
+    @contextlib.asynccontextmanager
+    async def turn(self):
+        """Have ``radio``, and afterwards see to the rides that wait for it."""
+        try:
+            async with self.radio:
+                yield
+        finally:
+            self.on_free()
 
     def outdate(self) -> int:
         """Call off a connect or scan under way. The number of the new attempt.
@@ -161,7 +183,7 @@ class BleState:
         return task
 
     async def _drop_unwanted(self) -> None:
-        async with self.radio:
+        async with self.turn():
             if self.conn is None:
                 await self._let_go()
 
@@ -202,9 +224,16 @@ class BleState:
         that is already stored. It would not even dedupe: the hash is over
         (start, duration), and a controller's duration excludes the seconds
         the rider was paused, so the same ride would land as a second row.
+
+        A ride that ended without a server driving it is not the one meant
+        here, and waits for its upload.
         """
+        ended = [self.buffer] if self.riding else []
         await self._teardown()
-        self.buffer.discard()
+        ended += self.driven
+        self.driven = []
+        for buffer in ended:
+            buffer.discard()
 
     async def teardown(self) -> None:
         """Release the radio completely. Safe to call when nothing is held.
@@ -212,20 +241,30 @@ class BleState:
         Order matters: stop sampling first, then stop the trainer, then drop
         the connections. A sampler still polling a half-disconnected device
         logs a great deal of noise for no purpose.
+
+        No server is there to say what it saved, so whatever is recorded here
+        is to be uploaded: storing a ride twice beats losing it.
         """
         self.outdate()
         await self._teardown()
+        driven, self.driven = self.driven, []
+        for buffer in driven:
+            buffer.let_go()
 
     async def _teardown(self) -> None:
         """``teardown`` for a request that has outdated earlier ones itself."""
+        # First, as a catch-up may come in between: this ride is over.
+        buffer, driven = self.buffer, self.riding and self.claimed
+        self.ride = None
+        self.claimed = False
         if self.sampler is not None:
             self.sampler.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self.sampler
             self.sampler = None
-        self.buffer.finish()
-        self.ride = None
-        self.claimed = False
+        buffer.finish(hold=driven)
+        if driven:
+            self.driven.append(buffer)
         await self._let_go()
 
     async def _let_go(self) -> None:
@@ -308,7 +347,7 @@ def build_ble_handlers(
         # previous ride will starve or corrupt it.
         began = asyncio.get_running_loop().time()
         attempt = state.outdate()
-        async with state.radio:
+        async with state.turn():
             await state._teardown()
             if attempt != state.attempt:
                 raise RuntimeError("the scan was cancelled")
@@ -347,7 +386,7 @@ def build_ble_handlers(
             options["cancelled"] = lambda: attempt != state.attempt
         else:
             options["prepare"] = False
-        async with state.radio:
+        async with state.turn():
             if attempt == state.attempt:
                 await state._teardown()
             if attempt != state.attempt:
@@ -360,7 +399,16 @@ def build_ble_handlers(
             )
             state.conn, state.began = conn, began
             if started_at:
-                state.buffer.start(started_at, name, ftp, workout_id)
+                state.buffer = state.store.new_ride()
+                room = state.store.has_room()
+                if room:
+                    state.buffer.start(started_at, name, ftp, workout_id)
+                if not state.buffer.recording:
+                    warning = _NO_COPY.format(
+                        why="" if room else
+                        ": too many earlier ones are waiting to be uploaded")
+                    log.error("%s", warning)
+                    conn.setdefault("errors", []).append(warning)
                 state.ride = {
                     "started_at": started_at, "name": name, "ftp": float(ftp),
                     "workout_id": workout_id,
@@ -377,7 +425,7 @@ def build_ble_handlers(
         began, so nothing recorded so far is kept.
         """
         conn, attempt = state.conn, state.attempt
-        async with state.radio:
+        async with state.turn():
             if conn is None or conn is not state.conn or attempt != state.attempt:
                 raise RuntimeError("the connection was cancelled")
             try:
@@ -522,10 +570,11 @@ def build_ble_handlers(
         one that will not disconnect is not waited for (``LET_GO_LIMIT_S``).
         """
         state.outdate()
-        async with state.radio:
+        async with state.turn():
             if discard_buffer:
                 await state.end_ride()
             else:
+                state.claimed = False
                 await state._teardown()
         return {"released": True}
 
