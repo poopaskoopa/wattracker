@@ -279,6 +279,25 @@ permanent poll against a deployment switched off to stop it spending. No client
 change was needed for any of this: the iOS session already classified 503 as
 throttling rather than as a revoked credential, and still does.
 
+A fault in the credential, context, enrollment, pairing or replay storage gives
+that same 503 on every route, enrollment and pairing included, and so does a
+scope guard held by another process, or a process with no room for another
+reader context. A context refresh in particular answers 503 and not 404,
+because two 404s make a phone remove itself. The container log names the error
+type.
+
+The write behind a 503 may still have committed. Repeating it with a new nonce
+is safe, but a pairing code or invitation may already be spent, and then the
+repeat answers 404 and a new one is needed.
+
+The SDK also repeats a write itself after Azure answers 5xx, and if the first
+copy had committed, the repeat conflicts with it. Each row therefore carries a
+random `Attempt` value from its last write, and a conflict is read back: only
+the call that wrote that value treats the write as its own. A row without the
+value, from an older version, is always somebody else's. A missing table counts
+as a fault, not as a missing row. A wipe that fails after it started answers 503
+without `Retry-After`, because the writer credential is deleted first.
+
 Because refresh consumes replay nonces, the read plane now claims them
 durably. It writes those claims to the `CloudAuth` table its managed identity
 already writes; it still never touches `CloudReplay`, for which it holds no
