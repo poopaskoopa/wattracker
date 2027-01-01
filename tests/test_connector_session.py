@@ -555,18 +555,18 @@ def test_a_connector_session_cannot_wipe_cloud_data(client, monkeypatch):
         )
         response = window.post(
             "/settings/cloud/wipe",
-            data={"confirmation": "DELETE ALL CLOUD DATA"},
+            data={"confirmation": "DELETE ALL CLOUD DATA", "installation": "shown"},
         )
 
         assert response.status_code == 403
         assert calls == []
     control = client.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data={"confirmation": "DELETE ALL CLOUD DATA", "installation": "shown"},
         follow_redirects=False,
     )
     assert control.status_code == 303
-    assert calls == [(uid,)]
+    assert calls == [(uid, "shown")]
 
 
 def test_a_connector_session_still_saves_folders_with_the_llm_form_echoed(client):

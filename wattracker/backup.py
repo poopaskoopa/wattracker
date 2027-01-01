@@ -116,6 +116,8 @@ def snapshot(
     fd, temp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".tmp", dir=folder)
     os.close(fd)
     try:
+        # Closing the last connection checkpoints the live file; see db.connect.
+        src.execute("PRAGMA checkpoint_fullfsync=ON")
         dst = sqlite3.connect(temp)
         try:
             src.backup(dst, progress=progress)

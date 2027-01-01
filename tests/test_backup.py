@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 
-from wattracker import backup, db
+from wattracker import backup, db, restore_backup
 from wattracker.config import db_path
 from wattracker.timeutil import utc_now
 
@@ -37,6 +37,36 @@ def test_create_backup_copies_live_data():
     finally:
         conn.close()
     assert row[0] == "alice"
+
+
+@pytest.mark.parametrize("copy", ["create_backup", "snapshot", "restore"])
+def test_backup_source_checkpoints_durably(monkeypatch, copy):
+    """Closing the last connection checkpoints the live file; see db.connect."""
+    db.init_db()
+    chosen = backup.create_backup("daily") if copy == "restore" else None
+    connect, seen = sqlite3.connect, []
+
+    class Source(sqlite3.Connection):
+        def backup(self, target, **options):
+            name = self.execute("PRAGMA database_list").fetchone()[2]
+            if os.path.samefile(name, db_path()):
+                seen.append(self.execute("PRAGMA checkpoint_fullfsync").fetchone()[0])
+            super().backup(target, **options)
+
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *args, **kw: connect(*args, factory=Source, **kw),
+    )
+    if copy == "create_backup":
+        backup.create_backup("manual")
+    elif copy == "snapshot":
+        with closing(sqlite3.connect(db_path())) as src:
+            backup.snapshot(src, db_path(), "manual")
+    else:
+        index = [b["path"] for b in backup.list_backups()].index(chosen) + 1
+        assert restore_backup.main(
+            ["--restore", str(index)], server_check=lambda: (False, ""),
+        ) == 0
+    assert seen == [1]
 
 
 def test_create_backup_rejects_unknown_reason():

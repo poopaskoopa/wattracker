@@ -135,8 +135,24 @@ class CloudCredentialStore:
 
     def load_writer(self, user_id: Optional[int] = None) -> Optional[SyncCredentials]:
         raw = self.backend.get(self._writer_account(user_id))
+        return self._parse_writer(raw) if raw else None
+
+    def stored_writer_id(self, user_id: Optional[int] = None) -> Optional[str]:
+        """The stored writer's credential id, or None if there is no usable one.
+
+        Raises only when the backend cannot be read, so callers can tell an
+        unknown answer from a missing or damaged record.
+        """
+        raw = self.backend.get(self._writer_account(user_id))
         if not raw:
             return None
+        try:
+            return self._parse_writer(raw).credential_id
+        except CloudCredentialUnavailable:
+            return None
+
+    @staticmethod
+    def _parse_writer(raw: str) -> SyncCredentials:
         try:
             payload = json.loads(raw)
             return SyncCredentials(
