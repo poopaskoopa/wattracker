@@ -369,6 +369,9 @@ class DesktopCloudSync:
         self._installation_locks: dict[int, threading.Lock] = {}
         self._installation_waiters: Counter[int] = Counter()
         self._deferred_syncs: set[int] = set()
+        # How many pairing codes each rider has minted in this run.  Changed
+        # only while holding that rider's installation lock.
+        self._pairing_sequences: Counter[int] = Counter()
         # A second lock per rider makes the endpoints, the stored writer, the
         # device cache and the pending batch change, and be read by ``status``,
         # as one.  It is held only for that, never during a network call, so
@@ -1072,6 +1075,10 @@ class DesktopCloudSync:
                 # Lets the caller show the code only while this writer is
                 # enrolled; it pairs a phone with this installation alone.
                 pairing["installation"] = client.credentials.credential_id
+                # The lock makes this the order in which the cloud minted them,
+                # whatever order the callers then get to run in.
+                self._pairing_sequences[user_id] += 1
+                pairing["sequence"] = self._pairing_sequences[user_id]
                 return pairing
             except CloudInstallationIncomplete:
                 raise

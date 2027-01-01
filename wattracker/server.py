@@ -4754,9 +4754,21 @@ def create_app() -> FastAPI:
     def _replace_pairing(
         uid: int, expected: Optional[dict], pairing: Optional[dict],
     ) -> bool:
-        """Store ``pairing``, or drop on None, if ``expected`` is still cached."""
+        """Store ``pairing``, or drop on None, if ``expected`` is still cached.
+
+        False means to look again.  A code that the same installation minted
+        after ``pairing`` is kept, and there is then nothing left to store.
+        """
         with app.state.cloud_pairings_lock:
-            if app.state.cloud_pairings.get(uid) is not expected:
+            cached = app.state.cloud_pairings.get(uid)
+            if (
+                cached is not None
+                and pairing is not None
+                and cached["installation"] == pairing["installation"]
+                and cached["sequence"] > pairing["sequence"]
+            ):
+                return True
+            if cached is not expected:
                 return False
             app.state.cloud_pairings.pop(uid, None)
             if pairing is not None:
@@ -5113,6 +5125,7 @@ def create_app() -> FastAPI:
                     "code": code,
                     "expires_at": float(expires_at),
                     "installation": installation,
+                    "sequence": result["sequence"],
                     # How a wipe names the same installation.
                     "installation_reference": cloud_sync.get("installation_reference"),
                 }):

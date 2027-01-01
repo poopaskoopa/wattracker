@@ -1,4 +1,5 @@
 """Re-enrolling a desktop must republish everything into the new cloud scope."""
+import json
 import re
 import sqlite3
 import threading
@@ -1083,7 +1084,7 @@ class Settings:
     def cache_pairing(self, user_id, writer):
         self.app.state.cloud_pairings[user_id] = pairing = {
             "code": "123456", "expires_at": time.time() + 900,
-            "installation": writer.credential_id,
+            "installation": writer.credential_id, "sequence": 0,
         }
         return pairing
 
@@ -1229,6 +1230,101 @@ def test_late_cleanup_keeps_the_new_installations_pairing_code(
     # Its own wipe does remove it, before any page is rendered.
     settings.submit(settings.form())
     assert pairings == {}
+
+
+@pytest.mark.parametrize("paused", ["before-first-read", "before-storing"])
+def test_late_pairing_response_keeps_the_newer_code(settings, monkeypatch, paused):
+    """A mints and is paused; B mints and is cached; only then A goes on."""
+    desktop, user_id = settings.desktop, settings.user_id
+    pairings = settings.app.state.cloud_pairings
+    mint, status = desktop.mint_pairing_code, desktop.status
+    minted, late = [], []
+    reached, release = threading.Event(), threading.Event()
+
+    def pause(point):
+        if (
+            point == paused and late == [threading.get_ident()]
+            and not reached.is_set()
+        ):
+            reached.set()
+            assert release.wait(20)
+
+    def paused_mint(user_id):
+        # The test cloud's clock stands still in 1970.
+        result = {
+            **mint(user_id), "expires_at": float(int(time.time()) + 600 + len(minted)),
+        }
+        minted.append(result)
+        if len(minted) == 1:
+            late.append(threading.get_ident())
+        pause("before-first-read")
+        return result
+
+    def paused_status(user_id):
+        # The route reads the cached code, then the status, then stores.
+        result = status(user_id)
+        pause("before-storing")
+        return result
+
+    monkeypatch.setattr(desktop, "mint_pairing_code", paused_mint)
+    monkeypatch.setattr(desktop, "status", paused_status)
+
+    def pair():
+        return settings.web.post("/settings/cloud/pairing", follow_redirects=False)
+
+    def assert_shows(pairing):
+        code, expires_at = pairing["pairing_code"], pairing["expires_at"]
+        assert (pairings[user_id]["code"], pairings[user_id]["expires_at"]) == (
+            code, expires_at,
+        )
+        page = settings.page()
+        assert f'data-qr-payload="{code}"' in page
+        assert f'data-expires-at="{expires_at}"' in page
+
+    delayed, answer = _in_thread(pair)
+    try:
+        assert reached.wait(10)
+        pair()
+        newer = minted[1]
+        assert_shows(newer)
+    finally:
+        release.set()
+    delayed.join(10)
+
+    assert answer[0].status_code == 303
+    assert minted[0]["pairing_code"] != newer["pairing_code"]
+    assert "could not be generated" not in settings.page()
+    assert_shows(newer)
+    # A code generated after that still replaces it.
+    pair()
+    assert_shows(minted[2])
+
+
+def test_pairing_codes_are_numbered_in_the_order_the_cloud_minted_them(settings):
+    desktop, user_id, transport = settings.desktop, settings.user_id, settings.desktop.transport
+    order = []
+
+    def recorded(url, headers, body, method="POST"):
+        response = transport(url, headers, body, method)
+        if url.endswith("/devices/pairing-codes"):
+            order.append(json.loads(response[1])["pairing_code"])
+        return response
+
+    recorded.supports_method = True
+    desktop.transport = recorded
+    start = threading.Barrier(8)
+
+    def mint():
+        start.wait(10)
+        return [desktop.mint_pairing_code(user_id) for _ in range(5)]
+
+    runs = [_in_thread(mint) for _ in range(8)]
+    for thread, _ in runs:
+        thread.join(30)
+    results = [result for _, outcome in runs for result in outcome[0]]
+    assert len({result["sequence"] for result in results}) == 40
+    results.sort(key=lambda result: result["sequence"])
+    assert [result["pairing_code"] for result in results] == order
 
 
 class HeldCache(dict):

@@ -63,10 +63,11 @@ class FakeSync:
         self.installations[uid] = "second"
     def mint_pairing_code(self, uid):
         self.calls.append(("pairing", uid))
+        sequence = self.calls.count(("pairing", uid))
         minted_by = self.installations.get(uid, "first")
         self.during_pairing()
         return {"pairing_code": "123456", "expires_at": time.time() + 900,
-                "installation": minted_by}
+                "installation": minted_by, "sequence": sequence}
     def list_devices(self, uid):
         self.calls.append(("list", uid))
         return list(self.state["devices"])
@@ -635,7 +636,32 @@ def test_delayed_request_keeps_the_new_installations_code(client, delayed):
     _pair(web) if delayed == "pairing" else web.get("/settings")
     pairing, = web.app.state.cloud_pairings.values()
     assert pairing["installation"] == "second"
-    assert _shows_code(web)
+    page = web.get("/settings").text
+    assert "123456" in page
+    assert ("could not be generated" in page) is (delayed == "pairing")
+
+
+def test_delayed_pairing_response_keeps_a_newer_code_found_on_retry(client):
+    """Losing the cached code it expected makes the delayed request try again."""
+    web, sync = client
+    _pair(web)
+    pairings, newer = web.app.state.cloud_pairings, []
+
+    def generate_newer():
+        _pair(web)
+        newer.extend(pairings.values())
+
+    def drop_expected():
+        pairings.clear()
+        sync.after_status = generate_newer
+
+    sync.after_status = drop_expected
+    _pair(web)
+    assert [pairing["sequence"] for pairing in newer] == [3]
+    assert next(iter(pairings.values())) is newer[0]
+    page = web.get("/settings").text
+    assert f'data-expires-at="{newer[0]["expires_at"]}"' in page
+    assert "could not be generated" not in page
 
 
 def test_old_installations_late_code_does_not_displace_the_current_one(client):
