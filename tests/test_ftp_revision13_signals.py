@@ -451,7 +451,7 @@ def test_an_excluded_ride_does_not_unlock_the_recent_minimum():
     _assert_insufficient(_estimate(rides))
     est = _estimate(rides + [_r(3, 165, 180, 8)])
     _assert_insufficient(est)
-    assert "once 1 ride more than 12 bpm off is left out" in _hr(est).reason
+    assert "leaving out 1 recent ride with heart rate far from" in _hr(est).reason
 
 
 def test_baseline_compared_only_with_an_excluded_ride_does_not_count():
@@ -501,6 +501,72 @@ def test_reusing_baseline_blocks_does_not_add_confidence():
                 for days in ((1, 2), (1, 2, 3, 4, 5, 6)))
     want = pytest.approx(0.6 * 0.8 * 6 / 12)
     assert two.confidence == want and six.confidence == want
+
+
+# A baseline a line can be fitted through (132 to 133 bpm at 165 W), and one
+# it cannot.
+_SUPPORT_BASE = {
+    "fitted line": lambda: [_r(18, 140, 126), _r(19, 190, 140)],
+    "matched power": lambda: [_r(18, 165, 133)],
+}
+_both_paths = pytest.mark.parametrize("base", _SUPPORT_BASE.values(),
+                                      ids=_SUPPORT_BASE)
+
+
+@_both_paths
+@pytest.mark.parametrize("bpm", [
+    pytest.param(180, id="excluded high"), pytest.param(90, id="excluded low"),
+    pytest.param(143, id="anomalous")])
+def test_an_unusable_ride_does_not_unlock_the_recent_minimum(base, bpm):
+    """Repros: two blocks are too few, and an hour that is left out or only
+    counted at a discount took 240 W to 233 W by adding its own."""
+    rides = base() + [_one_block(1, 139), _one_block(2, 139)]
+    _assert_insufficient(_estimate(rides))
+    est = _estimate(rides + [_r(3, 165, bpm, 8)])
+    _assert_insufficient(est)
+    reason = _hr(est).reason
+    assert "leaving out 1 recent ride with heart rate far from" in reason
+    assert ("within 5 W" in reason) == (base is _SUPPORT_BASE["matched power"])
+
+
+def test_baseline_compared_only_with_an_anomalous_ride_does_not_count():
+    est = _estimate([_parts(18, (10, 165, 130)), _r(19, 171, 130)]
+                    + _harder(136, (1, 2)) + [_r(3, 171, 140, 8)])
+    _assert_insufficient(est)
+
+
+@_both_paths
+@pytest.mark.parametrize("extra", [
+    [], pytest.param([143], id="anomalous"), pytest.param([180], id="excluded")])
+def test_a_well_supported_week_still_drops(base, extra):
+    est = _estimate(base() + _harder(139, (1, 2))
+                    + [_r(3, 165, bpm, 8) for bpm in extra])
+    assert _hr(est).estimate < CURRENT and _hr(est).agreeing == 2
+    assert "higher" in _hr(est).reason
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
+@_both_paths
+@pytest.mark.parametrize("bpm", [143, 180], ids=["anomalous", "excluded"])
+def test_an_unusable_ride_only_lowers_confidence(base, bpm):
+    """Two blocks each on two clean rides: an anomalous hour's eleven more
+    doubled the confidence, although it is the less certain week."""
+    short = [_parts(d, (15, 165, 139), (10, 165, None), rpe=8) for d in (1, 2)]
+    alone = _hr(_estimate(base() + short))
+    est = _hr(_estimate(base() + short + [_r(3, 165, bpm, 8)]))
+    assert alone.agreeing == est.agreeing == 2
+    assert est.confidence == pytest.approx(alone.confidence * 2 / 3)
+
+
+@_both_paths
+def test_a_mostly_anomalous_week_says_so(base):
+    """Not "too little riding": there is plenty, and its heart rate is off."""
+    est = _estimate(base() + [_one_block(1, 139), _one_block(2, 139)]
+                    + _harder(143, (3, 4, 5)))
+    assert _hr(est).abstain == "anomalous"
+    assert "3 of 5 recent rides" in _hr(est).reason
+    assert "well above what their power predicts" in _hr(est).reason
+    _assert_held(est)
 
 
 def test_hr_reason_and_effect_direction_agree():

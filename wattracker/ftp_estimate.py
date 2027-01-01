@@ -529,8 +529,8 @@ def hr_efficiency_signal(
     usable line, recent blocks with no baseline block near their power are left
     out, and with too few left the signal abstains: power per heartbeat at
     different powers says which powers were ridden, not how fit the rider is.
-    Only the baseline blocks those comparisons used, and only the recent rides
-    still in after the exclusions, count toward the minimums and confidence.
+    Only recent rides that are neither left out nor anomalous, and the baseline
+    blocks they were compared with, count toward the minimums and confidence.
     """
     base = []                      # (power, hr, weight)
     recent_rides = []              # (age, [(p, hr)], decoupling or None)
@@ -566,12 +566,20 @@ def hr_efficiency_signal(
             return "excluded"
         return "anomalous" if resid > threshold else "clean"
 
-    def _too_little(left_out: str = "") -> Signal:
+    def _too_little(unused: int = 0) -> Signal:
+        without = (f", leaving out {unused} recent "
+                   f"ride{'s' if unused != 1 else ''} with heart rate far from "
+                   f"what the power predicts (heat, illness or a strap fault?)"
+                   if unused else "")
+        # A line is fitted through enough baseline, so only recent riding can
+        # fall short of it.
+        what = ("too little steady riding in the last 2 weeks to compare with "
+                "the 5 weeks before" if slope is not None else
+                f"too little steady riding within {HR_MATCH_TOLERANCE_W:.0f} W "
+                f"of the same power in both the last 2 weeks and the 5 weeks "
+                f"before to compare at matched power")
         return Signal("hr_efficiency", None, 0.0,
-                      f"Heart rate: too little steady riding within "
-                      f"{HR_MATCH_TOLERANCE_W:.0f} W of the same power in both "
-                      f"the last 2 weeks and the 5 weeks before to compare at "
-                      f"matched power{left_out}.", abstain="insufficient")
+                      f"Heart rate: {what}{without}.", abstain="insufficient")
 
     # Per recent ride: (age, blocks, dec, offset bpm, shift, status, indices of
     # the baseline blocks it was compared with)
@@ -632,14 +640,13 @@ def hr_efficiency_signal(
                       f"heart rate well above what their power predicts{off} "
                       f"(heat, illness or a strap fault?); heart rate is not "
                       f"used this week.", rides=total, abstain="anomalous")
-    n_base = _baseline_used(kept)
-    # A ride left out above no longer supports the comparison, nor do the
-    # baseline blocks only it was compared with.
-    if slope is None and not _enough_to_compare(
-            n_base, [len(r[1]) for r in kept]):
-        return _too_little(f" once {excluded} ride{'s' if excluded != 1 else ''}"
-                           f" more than {limit} off "
-                           f"{'are' if excluded != 1 else 'is'} left out")
+    # Only clean rides support the comparison: one left out or discounted above
+    # adds nothing to the minimums or confidence, nor do the baseline blocks
+    # only it was compared with.
+    supporting = [r for r in kept if r[5] == "clean"]
+    n_base = _baseline_used(supporting)
+    if not _enough_to_compare(n_base, [len(r[1]) for r in supporting]):
+        return _too_little(total - clean)
 
     def _discount(r) -> float:
         return HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0
@@ -672,7 +679,7 @@ def hr_efficiency_signal(
     # is the weaker comparison.
     conf_scale = (1.0 if slope is not None else 0.8) * clean / float(total)
     shift = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, shift))
-    n_recent = sum(len(r[1]) for r in kept)
+    n_recent = sum(len(r[1]) for r in supporting)
     conf = 0.6 * conf_scale * min(1.0, n_recent / 12.0) * min(1.0, n_base / 12.0)
 
     notes = ""
