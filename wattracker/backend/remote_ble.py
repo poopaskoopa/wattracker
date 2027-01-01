@@ -27,9 +27,10 @@ reproduced here rather than left to chance:
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 from ..ble.devices import BLE_VALUE_STALE_S
 from ..rpc import ConnectorUnavailable
@@ -264,10 +265,13 @@ class RemoteConnection(dict):
         self.sink = sink
         self._attached = None
         # The first second of the ride that is missing here, if one is, and
-        # what has been fetched of the gap but not been taken yet.
+        # the ``(power, cadence, hr)`` that were fetched of the gap. They stay
+        # in there until they are in the ride.
         self._missing: Optional[int] = None
-        self._fetched: List[tuple] = []
+        self.fetched: Deque[tuple] = collections.deque()
         self._catching_up: Optional[asyncio.Task] = None
+        # Whether the ride went on without some of them. Never cleared.
+        self._holed = False
         # Set while the trainer is connected but not under control: the
         # monotonic time by which ``prepare_trainer`` has to be done.
         self.prepare_by: Optional[float] = None
@@ -290,12 +294,29 @@ class RemoteConnection(dict):
         """Whether seconds of the ride have gone by that are not here.
 
         From the moment the link drops, however briefly, until all of them
-        have been fetched, or ``ride_on_without`` them.
+        have been fetched, or ``ride_on_without`` them. That is not to say
+        that they are in the ride: see ``behind``.
         """
         return (
             self._missing is not None
             or self.resolve_session() is not self._attached
         )
+
+    @property
+    def behind(self) -> bool:
+        """Whether there are seconds to come that are not in the ride yet."""
+        return (
+            self.missed_samples or bool(self.fetched)
+            or self._catching_up is not None
+        )
+
+    @property
+    def whole(self) -> bool:
+        """Whether the ride here has all that the connector recorded of it.
+
+        The one thing to go by before its copy may be deleted.
+        """
+        return not self.behind and not self._holed
 
     @property
     def keeps_every_ride(self) -> bool:
@@ -341,6 +362,14 @@ class RemoteConnection(dict):
         task, self._catching_up = self._catching_up, None
         return task.result()
 
+    def take_answer(self) -> None:
+        """``caught_up``, if it is done, for a ride that ends either way."""
+        if self._catching_up is not None and self._catching_up.done():
+            try:
+                self.caught_up()
+            except ConnectorUnavailable as exc:
+                log.warning("could not fetch the missed ride samples: %s", exc)
+
     def stop_catching_up(self) -> None:
         task, self._catching_up = self._catching_up, None
         if task is not None:
@@ -348,15 +377,11 @@ class RemoteConnection(dict):
             task.add_done_callback(
                 lambda done: done.cancelled() or done.exception())
 
-    def take_fetched(self) -> List[tuple]:
-        """Missed seconds, ``(power, cadence, hr)``, each of them only once."""
-        rows, self._fetched = self._fetched, []
-        return rows
-
     def ride_on_without(self) -> None:
         """Leave the gap. The next one is only as long as its own outage."""
         self.stop_catching_up()
         self._missing = None
+        self._holed = True
 
 
 async def bluetooth_available(session) -> "tuple[bool, str]":
@@ -577,13 +602,13 @@ async def _fetch_missed(conn: RemoteConnection) -> bool:
             if isinstance(row, (list, tuple)) and len(row) == 3
         ]
         if not result.get("active"):
-            conn._fetched += rows
+            conn.fetched.extend(rows)
             return False
         count = result.get("count")
         if not isinstance(count, int) or not since <= count <= since + len(rows):
             await asyncio.sleep(_CATCH_UP_AGAIN_S)
             continue
-        conn._fetched += rows
+        conn.fetched.extend(rows)
         conn._missing = since + len(rows)
         log.info("resumed a ride through the connector: replaying %d "
                  "sample(s) from %d", len(rows), since)

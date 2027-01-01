@@ -63,6 +63,10 @@ class CountingRadio(FakeRadio):
         self.stops += 1
         await super().async_stop()
 
+    async def async_disable_erg(self):  # a stop as well
+        self.stops += 1
+        await super().async_disable_erg()
+
 
 class Http:
     """Takes the connector's uploads to the server, or gives another answer."""
@@ -995,6 +999,226 @@ def test_a_second_that_came_just_before_the_link_went_is_not_lost(
     assert rig.http.seen == []
 
 
+_ENDINGS = ["stop", "close", "revoked", "error", "offline for good",
+            "inactivity", "workout over", "replay"]
+_CATCH_UPS = ["none", "asked", "answered", "half fetched", "half replayed",
+              "failed", "timed out"]
+
+
+@pytest.mark.parametrize("older_connector", [False, True])
+@pytest.mark.parametrize("catch_up", _CATCH_UPS)
+@pytest.mark.parametrize("end", _ENDINGS)
+def test_however_a_ride_ends_all_of_it_is_stored_somewhere(
+    rig, monkeypatch, end, catch_up, older_connector
+):
+    pc, radio = rig.pc, blemod.bledevices
+    pc.older = older_connector
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 1.5)
+    monkeypatch.setattr(servermod, "CATCH_UP_WAIT_S", 0.5)
+    monkeypatch.setattr(remote_ble, "_CATCH_UP_AGAIN_S", 0.01)
+    by_itself = end in ("inactivity", "workout over", "replay")
+
+    rides, conns, reached = [], [], threading.Event()
+
+    class Controller(servermod.RideController):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            rides.append(self)
+
+        def tick(self, *args, **kwargs):
+            if conns and len(conns[-1].fetched) == 10:
+                if catch_up == "half replayed":
+                    conns[-1].fetched[0] = ("no number", None, None)
+                    reached.set()
+                    raise ValueError
+            return super().tick(*args, **kwargs)
+
+    monkeypatch.setattr(servermod, "RideController", Controller)
+    real_catch_up = remote_ble.RemoteConnection.catch_up
+
+    def noted(self):
+        conns.append(self)
+        return real_catch_up(self)
+
+    monkeypatch.setattr(remote_ble.RemoteConnection, "catch_up", noted)
+    real, asked = pc.connector._handlers["ble.catchup"], []
+
+    async def catchup(since=0):
+        asked.append(since)
+        answer = await real(since=since)
+        if catch_up == "failed":
+            reached.set()
+            raise RuntimeError("no")
+        if catch_up in ("asked", "timed out") or (
+            catch_up == "half fetched" and len(asked) > 1
+        ):
+            if catch_up != "timed out":
+                reached.set()
+            await asyncio.sleep(WAIT)
+        if catch_up == "half fetched":
+            count = pc.state.buffer.count
+            while pc.state.buffer.count < count + 5:
+                await asyncio.sleep(0.005)
+        return answer
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    if catch_up == "answered":
+        real_wait = servermod._RidePage.wait_for
+
+        async def hold_back(self, task, timeout):
+            await asyncio.wait({task}, timeout=timeout)
+            reached.set()
+            if by_itself:
+                return await real_wait(self, task, timeout)
+            await asyncio.sleep(0.01)
+            return False
+
+        monkeypatch.setattr(servermod._RidePage, "wait_for", hold_back)
+
+    def stop_pedalling():
+        if end != "inactivity":
+            rides[-1].status = "cooldown"
+        radio.latest_power = lambda: 0
+
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        missed = set()
+        if catch_up != "none" or end == "replay":
+            pc.cut()
+            count = pc.state.buffer.count
+            _offline(ws)
+            _until(lambda: pc.state.buffer.count > count + 20, "offline seconds")
+            missed = set(range(count + 1, count + 20))
+            if end == "replay":
+                # The ride is over by the time the link is back; or is it?
+                more = pc.state.buffer.count
+                stop_pedalling()
+                _until(lambda: pc.state.buffer.count > more + 20, "a rest")
+                power = radio.power
+                del radio.latest_power
+                _until(lambda: radio.power > power + 20, "riding on")
+                missed |= set(range(power + 1, power + 20))
+            pc.dial()
+            if catch_up == "timed out" or end == "replay":
+                if catch_up == "timed out":
+                    _back(ws)
+            else:
+                assert reached.wait(WAIT)
+        stops, began = radio.stops, time.monotonic()
+        if end == "stop":
+            ws.send_json({"action": "stop"})
+        elif end == "close":
+            ws.close()
+        elif end == "revoked":
+            monkeypatch.setattr(
+                servermod, "_connector_session_still_paired", lambda _ws: False)
+        elif end == "error":
+            def fail(_ws):
+                raise RuntimeError("anything")
+            monkeypatch.setattr(
+                servermod, "_connector_session_still_paired", fail)
+        elif end == "offline for good":
+            monkeypatch.setattr(servermod, "CONNECTOR_OFFLINE_TIMEOUT_S", 0.05)
+            pc.cut()
+        elif end == "inactivity":
+            monkeypatch.setattr(servermod, "RIDE_INACTIVITY_TIMEOUT_S", 20)
+            stop_pedalling()
+        elif end == "workout over" or rides[-1].status != "finished":
+            stop_pedalling()
+        if end in ("stop", "close", "revoked", "error"):
+            _until(lambda: radio.stops > stops, "the trainer's stop")
+            assert time.monotonic() - began < 1, "the trainer had to wait"
+        if end != "offline for good":
+            _until(lambda: not pc.state.riding, "the release")
+    if end == "offline for good":
+        pc.dial()
+    _until(lambda: not pc.state.riding, "the release")
+    _until(lambda: radio.stops, "the trainer's stop")
+
+    def stored():
+        return _copies(rig) and any(
+            missed <= set(power) for _at, power, _counts in _copies(rig))
+
+    if not stored():  # then the connector must still have it, and send it
+        pc.cut()
+        pc.dial()
+    _until(stored, "the whole ride")
+    pc.settled()
+    copies = _copies(rig)
+    assert missed <= set(copies[0][1])
+    assert [counts for _at, _power, counts in copies].count(True) == 1
+    # Nobody goes on asking once the ride is over.
+    assert all(conn._catching_up is None for conn in conns)
+
+
+def test_the_request_for_missed_seconds_ends_with_the_ride(rig, monkeypatch):
+    monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 0.1)
+    pc, tasks = rig.pc, []
+    real = remote_ble.RemoteConnection.catch_up
+
+    def noted(self):
+        tasks.append(real(self))
+        return tasks[-1]
+
+    monkeypatch.setattr(remote_ble.RemoteConnection, "catch_up", noted)
+
+    async def refuse(since=0):
+        raise RuntimeError("no")
+
+    pc.connector._handlers["ble.catchup"] = refuse
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        _offline_for(rig, ws)
+        pc.dial()
+        _until(lambda: tasks, "the request")
+        ws.close()
+        _until(lambda: not pc.state.riding, "the release")
+    assert all(task.done() for task in tasks)
+
+
+def test_every_reconnect_gets_the_full_time_to_catch_up(rig, monkeypatch):
+    monkeypatch.setattr(servermod, "CATCH_UP_WAIT_S", 0.6)
+    pc = rig.pc
+    real, asked = pc.connector._handlers["ble.catchup"], []
+
+    async def catchup(since=0):
+        asked.append(since)
+        await asyncio.sleep(WAIT if len(asked) < 3 else 0.3)
+        return await real(since=since)
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        missed = _offline_for(rig, ws)
+        for times in (1, 2):
+            pc.dial()
+            _until(lambda: len(asked) == times, "the request")
+            time.sleep(0.4)
+            pc.cut()
+        pc.dial()
+        assert _back(ws)["replayed"] >= len(missed)
+        _stop(ws)
+    pc.settled()
+    [(_start, power, _counts)] = _copies(rig)
+    assert missed <= set(power)
+
+
+def test_a_rating_finds_the_copy_that_counts(rig):
+    when = importer.parse_naive(EARLIER)
+    part, whole = (
+        importer.save_ride_record(
+            rig.uid, when, seconds, {"power": [200] * seconds}, "Endurance",
+            200.0, None, EARLIER, partial=partial)[0]
+        for seconds, partial in ((50, True), (100, False)))
+    answer = rig.client.post(f"/api/activity/{part}/rpe", json={"rpe": 7})
+    assert answer.status_code == 200 and answer.json()["rpe"] == 7
+    assert db.get_activity(rig.uid, whole)["rpe"] == 7
+
+
 @pytest.mark.parametrize("noticed", [True, False])
 @pytest.mark.parametrize("end", ["stop", "close", "revoked"])
 def test_no_ending_waits_for_the_missed_seconds(
@@ -1081,6 +1305,7 @@ def test_a_ride_without_the_radio_ends_without_touching_the_next(
         start = pc.state.ride["started_at"]
         with _page(rig) as second:
             _running(second)
+            stops = blemod.bledevices.stops
             monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
             time.sleep(0.2)  # now both are in that wait
             pc.cut()
@@ -1089,7 +1314,7 @@ def test_a_ride_without_the_radio_ends_without_touching_the_next(
             first.send_json({"action": "stop"})
             _receive_until(
                 first, lambda m: m.get("status") == "finished", "its end")
-            assert blemod.bledevices.stops == 0 and pc.state.riding
+            assert blemod.bledevices.stops == stops and pc.state.riding
             assert len(asked) <= 1  # by the one that goes on
             _stop(second)
     _until(lambda: start in _stored(rig), "the first ride")

@@ -122,6 +122,7 @@ class RideController:
         manage_trainer_commands: bool = True,
         cadence_source=None,
         ride_id: Optional[str] = None,
+        is_whole: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.session = session
         self.ftp = float(ftp)
@@ -176,7 +177,9 @@ class RideController:
         self.saved_record: Optional[dict] = None
         # What a connector knows this ride by, if one records it too.
         self.ride_id = ride_id
-        # Whether this copy may lack seconds that are in the connector's.
+        # Whether this copy may lack seconds that are in the connector's. Only
+        # ``_save`` decides, as every ride ends there, however it does.
+        self._is_whole = is_whole
         self.partial = False
         # Whether the ride is stored. ``activity_id`` may be None even so.
         self.saved = False
@@ -565,6 +568,7 @@ class RideController:
         from .. import db
         from ..ingest import importer
 
+        self.partial = self._is_whole is not None and not self._is_whole()
         self.activity_id, self.saved_record = importer.save_ride_record(
             user_id=self.user_id,
             started_at=self.started_at or utc_now(),

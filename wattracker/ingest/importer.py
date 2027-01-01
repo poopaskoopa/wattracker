@@ -729,6 +729,21 @@ def link_duplicate_activity(user_id: int, activity_id: int) -> Optional[int]:
     return _link_pair(user_id, activity, other)
 
 
+def _counted_copy(
+    user_id: int, activity_id: int, path: Optional[str] = None
+) -> int:
+    """The activity that counts of a ride recorded in-app and stored twice.
+
+    Two in-app rides are only ever linked by ``_link_other_copy``.
+    """
+    activity = db.get_activity(user_id, activity_id, path=path) or {}
+    other_id = activity.get("duplicate_of")
+    if other_id is None or not is_in_app_activity(activity.get("filename")):
+        return activity_id
+    other = db.get_activity(user_id, other_id, path=path) or {}
+    return other_id if is_in_app_activity(other.get("filename")) else activity_id
+
+
 def _link_other_copy(
     user_id: int, activity_id: int, ride_id: str, partial: bool
 ) -> None:
@@ -1586,10 +1601,16 @@ def rate_ride(
     a verified workout); this only reads the training FTP and the pending FTP
     suggestion either side of it, so the caller can tell the rider whether the
     rating moved their FTP, filed a suggestion, or was banked as evidence.
+
+    The ride page names the copy it was told of as the ride ended. If the
+    connector's has been linked over it since, that one gets the rating.
     """
     ftp_before = _training_ftp_watts(user_id, path)
     suggestion_before = db.pending_ftp_suggestion(user_id, path=path)
-    target = set_ride_rpe(user_id, activity_id, rpe, path=path)
+    target = set_ride_rpe(
+        user_id, _counted_copy(user_id, activity_id, path=path), rpe,
+        path=path,
+    )
     outcome = {
         "id": activity_id,
         "rpe": target.current,
