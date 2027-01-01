@@ -1092,17 +1092,16 @@ def _restrict_before_open(target: str, create: bool) -> bool:
     A new one is created here, empty, so that it is restricted before it has any
     content. Returns whether -wal and -shm must be restricted as well: they
     inherit the right ACL only in a folder that the app has restricted, and any
-    other folder is left as it is. They are not tried while the database itself
-    is refused.
+    other folder is left as it is. A refusal on the database does not matter
+    here, as Windows may still allow it on them.
     """
     if create:
         try:
             os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         except OSError:
             pass  # usually there already; otherwise SQLite reports the problem
-    return _restrict_db_files(target, ("",)) and not _is_restricted(
-        os.path.dirname(target)
-    )
+    _restrict_db_files(target, ("",))
+    return not _is_restricted(os.path.dirname(target))
 
 
 def connect(

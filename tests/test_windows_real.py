@@ -92,6 +92,21 @@ def test_a_child_created_afterwards_is_owner_only(tmp_path):
     assert not _names_the_path(child)
 
 
+def test_restricting_a_folder_reaches_the_files_that_inherit_from_it(tmp_path):
+    """-wal and -shm can be there already when the folder's first attempt fails
+    and a later one succeeds."""
+    target = str(tmp_path / "target")
+    os.makedirs(target)
+    _icacls(target, "/grant", f"{USERS_SID}:(OI)(CI)(R)")
+    child = os.path.join(target, "wattracker.db-wal")
+    open(child, "a").close()
+    assert _names_the_path(child), "setup failed: nothing was inherited"
+
+    config._restrict(target, 0o700)
+
+    assert not _names_the_path(child)
+
+
 def test_a_clean_path_is_not_reset(tmp_path):
     """The regression the probe gate exists to prevent.
 
@@ -283,6 +298,50 @@ def test_a_relocated_database_is_restricted_in_a_shared_folder(
         assert not os.path.exists(path + "-wal")
         _check_live_database(path)
 
+    assert _icacls(str(folder)).stdout == folder_acl
+
+
+def test_the_sidecars_are_restricted_although_the_database_is_refused(
+    tmp_path, monkeypatch
+):
+    """Only the calls for the database fail; the others are real."""
+    from wattracker import db
+
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    _icacls(str(folder), "/grant", f"{USERS_SID}:(OI)(CI)(M)")
+    folder_acl = _icacls(str(folder)).stdout
+    path = str(folder / "wt.db")
+    monkeypatch.setenv("WATTRACKER_DB", path)
+    run, granted = subprocess.run, []
+
+    def refuse_the_database(argv, *args, **kwargs):
+        if kwargs.get("check") and argv[1] == path:
+            raise subprocess.CalledProcessError(5, argv)
+        if "/grant:r" in argv:
+            granted.append(argv[1])
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(config.subprocess, "run", refuse_the_database)
+
+    def connect_and_look():
+        del granted[:]
+        conn = db.connect()
+        try:
+            assert _names_the_path(path), "setup failed: nothing was refused"
+            for suffix in ("-wal", "-shm"):
+                assert not _names_the_path(path + suffix), suffix
+        finally:
+            conn.close()
+        return list(granted)
+
+    both = [path + "-wal", path + "-shm"]
+    assert connect_and_look() == both
+    assert connect_and_look() == []
+    for _ in range(2):
+        for name in both:
+            os.remove(name)
+        assert connect_and_look() == both
     assert _icacls(str(folder)).stdout == folder_acl
 
 

@@ -1414,21 +1414,36 @@ def test_orphan_sidecar_is_kept_whatever_the_db_name(
     assert _contents(backup.backups_dir()) == backups_before
 
 
-@pytest.mark.parametrize("names", [("-wal",), ("-wal", "-shm")])
-def test_windows_an_empty_wal_without_a_db_does_not_stop_the_restore(
-    names, monkeypatch, capsys
-):
-    """Windows keeps a DB that is open in place, so nobody can be using these."""
+def _leave_empty_wal(names):
+    """What a closed DB in a folder of its own can leave behind on Windows."""
     chosen = _remove_live_db()
     for suffix in names:
         with open(db_path() + suffix, "wb") as f:
             f.write(b"" if suffix == "-wal" else bytes(32768))
-    assert _restore(chosen) == 1  # elsewhere a program may have the old DB open
+    return chosen
+
+
+EMPTY_WAL = pytest.mark.parametrize("names", [("-wal",), ("-wal", "-shm")])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps an open DB in place")
+@EMPTY_WAL
+def test_an_empty_wal_without_a_db_stops_the_restore(names, capsys):
+    """A program may still have the deleted DB open."""
+    chosen = _leave_empty_wal(names)
+    assert _restore(chosen) == 1
     assert capsys.readouterr().err == _sidecars_found(
         *(os.path.basename(db_path() + suffix) for suffix in names)
     )
 
+
+@EMPTY_WAL
+def test_windows_an_empty_wal_without_a_db_does_not_stop_the_restore(
+    names, monkeypatch
+):
+    """Windows keeps a DB that is open in place, so nobody can be using these."""
     monkeypatch.setattr(os, "name", "nt")
+    chosen = _leave_empty_wal(names)
     assert _restore(chosen) == 0
     _assert_sound(db_path())
     assert _usernames(db_path()) == {"original"}
@@ -1451,15 +1466,73 @@ def test_windows_any_other_leftover_still_stops_the_restore(
     )
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
-def test_windows_an_empty_wal_must_be_a_regular_file(monkeypatch, capsys):
+def _make_folder(path):
+    os.mkdir(path)  # on Windows its size is 0
+
+
+def _make_fifo(path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("needs a FIFO")
+    os.mkfifo(path)  # its size is 0 everywhere
+
+
+def _make_broken_link(path):
+    if sys.platform == "win32":
+        pytest.skip("symlinks need privileges")
+    os.symlink(path + ".missing", path)
+
+
+@pytest.mark.parametrize("make", [_make_folder, _make_fifo, _make_broken_link])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_windows_an_empty_wal_and_its_shm_must_be_regular_files(
+    suffix, make, monkeypatch, capsys
+):
     monkeypatch.setattr(os, "name", "nt")
-    chosen = _remove_live_db()
-    side = db_path() + "-wal"
-    os.mkfifo(side)  # its size is 0, as is that of a folder on Windows
+    chosen = _leave_empty_wal(("-wal",) if suffix == "-shm" else ())
+    side = db_path() + suffix
+    make(side)
+    kind = os.lstat(side).st_mode
+    names = _data_dir_files()
+    backups = _contents(backup.backups_dir())
     assert _restore(chosen) == 1
-    assert capsys.readouterr().err == _sidecars_found(os.path.basename(side))
-    assert not os.path.exists(db_path())
+    found = ["-wal"] if suffix == "-wal" else ["-wal", "-shm"]
+    assert capsys.readouterr().err == _sidecars_found(
+        *(os.path.basename(db_path() + name) for name in found)
+    )
+    assert _data_dir_files() == names
+    assert os.lstat(side).st_mode == kind
+    assert _contents(backup.backups_dir()) == backups
+
+
+@pytest.mark.parametrize("failures", [1, 9], ids=["once", "always"])
+def test_windows_an_shm_that_cannot_be_inspected_stops_the_restore(
+    failures, monkeypatch, capsys
+):
+    """Also when a second look succeeds: the first one decided."""
+    monkeypatch.setattr(os, "name", "nt")
+    chosen = _leave_empty_wal(("-wal", "-shm"))
+    live = os.path.realpath(db_path())
+    before = _contents(os.path.dirname(live))
+    real_lstat, left = os.lstat, [failures]
+
+    def lstat(path, *args, **kwargs):
+        if path == live + "-shm" and left[0]:
+            left[0] -= 1
+            raise PermissionError("simulated")
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_backup.os, "lstat", lstat)
+        assert _restore(chosen) == 1
+    err = capsys.readouterr().err
+    if failures > 1:
+        assert err == _sidecar_refusal(
+            "could not check for files left over from a database: simulated"
+        )
+    else:
+        name = os.path.basename(live)
+        assert err == _sidecars_found(f"{name}-wal", f"{name}-shm")
+    assert _contents(os.path.dirname(live)) == before
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
@@ -1603,9 +1676,12 @@ def test_db_created_while_the_copy_is_prepared_is_kept(
         if creator != "stays open":
             _end_creator(child, creator)
         if creator == "closes":
-            assert _data_dir_files() - data_before <= {
-                os.path.basename(db_path()), *_temp_names()
-            }
+            name = os.path.basename(db_path())
+            expected = {name, *_temp_names()}
+            if os.name == "nt" and os.path.exists(db_path() + "-wal"):
+                assert os.path.getsize(db_path() + "-wal") == 0
+                expected |= {name + "-wal", name + "-shm"}
+            assert _data_dir_files() - data_before <= expected
 
     with monkeypatch.context() as patch:
         _during(patch, owner, name, when, create)

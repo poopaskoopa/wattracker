@@ -36,7 +36,9 @@ from contextlib import closing
 import pytest
 
 from wattracker import config
-from wattracker import db as _db  # noqa: F401  (not first while os.name is patched)
+from wattracker import db as _db  # here, so not first while os.name is patched
+
+_read_only_uri = _db.read_only_uri  # one test replaces it
 
 #: Stand-in for a real Windows %SystemRoot%. Set explicitly in the tests rather
 #: than relied on from the environment, because the machines this suite runs on
@@ -1228,7 +1230,7 @@ def test_windows_recreated_sidecars_are_restricted_on_connect(
 def test_windows_a_refused_relocated_file_is_retried_on_connect(
     nt_relocated, monkeypatch, wait, refused
 ):
-    """The sidecars are not tried while the database itself is refused."""
+    """Only that one: the other two are restricted once, at the first connect."""
     from wattracker import db
 
     path = f"{nt_relocated}{refused}"
@@ -1241,8 +1243,7 @@ def test_windows_a_refused_relocated_file_is_retried_on_connect(
 
     calls = _capture_run(monkeypatch, stdout=out)
     db.connect().close()
-    everything = _files(nt_relocated)
-    assert _targets(calls) == (everything if refused else [path])
+    assert _targets(calls) == _files(nt_relocated)
     db.connect().close()
     assert _targets(calls) == [path]
     for _ in range(3):
@@ -1255,8 +1256,69 @@ def test_windows_a_refused_relocated_file_is_retried_on_connect(
     failing[0] = False
     wait()
     db.connect().close()
-    assert _targets(calls) == ([path] if refused else everything)
+    assert _targets(calls) == [path]
     db.connect().close()
+    assert calls == []
+
+
+def test_windows_sidecars_are_restricted_although_the_database_is_refused(
+    nt_relocated, monkeypatch, wait
+):
+    """Before they have content, and again when they are new, even while the
+    database waits for its next attempt. The folder is left alone."""
+    from wattracker import db
+
+    sizes = []
+
+    def out(argv):
+        if argv[1] == str(nt_relocated):
+            raise subprocess.CalledProcessError(5, argv)
+        if "/grant:r" in argv and argv[1].endswith("-wal"):
+            sizes.append(os.path.getsize(argv[1]))
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    db.init_db()
+    assert _targets(calls) == [*_files(nt_relocated), str(nt_relocated)]
+    for _ in range(3):
+        conn = db.connect()
+        try:
+            assert calls == []
+            _write(conn)
+            assert os.path.getsize(f"{nt_relocated}-wal") > 0
+        finally:
+            conn.close()
+    assert sizes == [0]
+
+    for turn in range(2):
+        for suffix in ("-wal", "-shm"):  # the old inodes stay in use
+            os.rename(f"{nt_relocated}{suffix}", f"{nt_relocated}{suffix}.{turn}")
+        conn = db.connect()
+        try:
+            assert _targets(calls) == _files(nt_relocated)[1:]
+            _write(conn)
+        finally:
+            conn.close()
+        db.connect().close()
+        assert calls == []
+    assert sizes == [0, 0, 0]
+
+
+def test_windows_a_volume_that_refuses_everything_is_tried_twice_per_file(
+    nt_relocated, monkeypatch, wait
+):
+    from wattracker import db
+
+    def refuse(argv):
+        raise subprocess.CalledProcessError(5, argv)
+
+    calls = _capture_run(monkeypatch, stdout=refuse)
+    for _ in range(2):
+        db.connect().close()
+        assert _targets(calls) == _files(nt_relocated)
+    for _ in range(3):
+        db.connect().close()
+        db.init_db()
     assert calls == []
 
 
@@ -1356,7 +1418,8 @@ def test_windows_closing_leaves_the_wal_to_a_connection_that_reads_it(
 
 def _users(path):
     """How many users the database file holds on its own."""
-    with closing(sqlite3.connect(f"file:{path}?immutable=1", uri=True)) as conn:
+    uri = _read_only_uri(str(path)) + "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         return conn.execute("SELECT count(*) FROM users").fetchone()[0]
 
 
@@ -1697,19 +1760,20 @@ def test_windows_connecting_retries_while_the_data_dir_is_refused(
         return FINDSID_NO_MATCH
 
     calls = _capture_run(monkeypatch, stdout=out)
-    both = [str(nt_data_dir), str(nt_data_dir / "wattracker.db")]
+    everything = [str(nt_data_dir), *_files(nt_data_dir / "wattracker.db")]
     db.connect().close()
-    assert _targets(calls) == both
+    assert _targets(calls) == everything
     for _ in range(2):
         db.connect().close()
-        assert _targets(calls) == both
+        assert _targets(calls) == everything
         db.connect().close()
         assert calls == []
         wait()
 
     failing[0] = False
     db.connect().close()
-    assert _targets(calls) == both
+    # Restricting the folder reaches the sidecars too (see test_windows_real.py).
+    assert _targets(calls) == everything[:2]
 
 
 def test_windows_data_dir_spelling_does_not_hide_a_replaced_database(
@@ -1905,7 +1969,7 @@ def test_windows_a_write_does_not_wait_and_its_success_ends_the_wait(
     assert str(f) not in config._acl_refused
 
 
-def test_windows_a_hanging_icacls_is_tried_twice_for_any_number_of_threads(
+def test_windows_a_hanging_icacls_is_tried_twice_per_file_for_all_threads(
     nt_relocated, monkeypatch
 ):
     """The others wait for those attempts, and then do not make their own."""
@@ -1930,7 +1994,8 @@ def test_windows_a_hanging_icacls_is_tried_twice_for_any_number_of_threads(
     for thread in threads:
         thread.join()
 
-    assert len(db_calls) == 2 * 3  # a probe, a reset and a grant each
+    # Two attempts for each of three files: a probe, a reset and a grant.
+    assert len(db_calls) == 2 * 3 * 3
 
 
 def test_windows_a_later_failure_forgets_an_earlier_success(tmp_path, monkeypatch):

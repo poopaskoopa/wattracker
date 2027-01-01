@@ -60,7 +60,8 @@ refuses, and leaves everything as it was, when:
 * a ``-wal`` / ``-shm`` / ``-journal`` file is there. SQLite would apply it to the
   restored file, and it may be in use or hold the only copy of someone's data.
   The exception is Windows with an empty ``-wal``, which WatTracker itself leaves
-  beside a relocated DB, and the ``-shm`` that goes with it. The ``-wal`` holds
+  beside a relocated DB, and the ``-shm`` that goes with it, if that is an
+  ordinary file. The ``-wal`` holds
   nothing, and nobody is using the pair, because Windows does not let a DB that
   SQLite has open be deleted or moved away.
 * a DB has appeared since the start, whether or not it is still open. The temp
@@ -354,14 +355,24 @@ def _check_written(conn: sqlite3.Connection) -> None:
 
 
 def _unused_wal_left(live: str) -> bool:
-    """Whether ``live``, which is gone, left an empty -wal that nobody can use."""
+    """Whether ``live``, which is gone, left an empty -wal that nobody can use.
+
+    Only if the -shm is absent or an ordinary file too: SQLite could not open
+    the restored DB beside anything else.
+    """
     if os.name != "nt":
         return False  # a program may still have the deleted DB open
     try:
         wal = os.lstat(live + "-wal")
+        if not stat.S_ISREG(wal.st_mode) or wal.st_size:
+            return False
+        try:
+            shm = os.lstat(live + "-shm")
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(shm.st_mode)
     except OSError:
         return False
-    return stat.S_ISREG(wal.st_mode) and wal.st_size == 0
 
 
 def _check_no_sidecars(live: str) -> None:
