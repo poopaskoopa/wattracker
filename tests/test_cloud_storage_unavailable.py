@@ -23,10 +23,13 @@ from azure.core.exceptions import (
     ServiceRequestError,
     ServiceResponseError,
 )
+from azure.data.tables import TableErrorCode
 
 from wattracker.cloud.api import CloudConfig, CloudState, create_cloud_app
 from wattracker.cloud.edits import EDIT_QUEUE_KIND, edit_queue_key
 from wattracker.cloud.limits import (
+    DurableKillSwitch,
+    KillSwitchUnavailable,
     PUBLIC_UNAVAILABLE_DETAIL,
     PUBLIC_UNAVAILABLE_RETRY_AFTER,
 )
@@ -57,6 +60,12 @@ def _sdk_error(cls, status):
     ))
 
 
+def _missing_table():
+    error = _sdk_error(ResourceNotFoundError, 404)
+    error.error_code = TableErrorCode.TABLE_NOT_FOUND
+    return error
+
+
 class _Table:
     """Etag-guarded rows raising SDK errors, with one injectable fault."""
 
@@ -66,11 +75,25 @@ class _Table:
         self.fault = None
         self.hits = 0
         self.drop_etag = False
+        self.before_update = None
 
     def fail(self, op, kind, error, *, after=False):
         """Fail every ``op`` on rows of ``kind``; ``after`` commits it first."""
         self.fault = (op, kind, error, after)
         self.hits = 0
+        self.then = None
+
+    def resend(self, op, kind, then=None):
+        """Commit the next ``op`` once, then answer the SDK's second copy.
+
+        The SDK repeats a POST or PATCH after a 5xx, and the repeat conflicts
+        with the row the first copy wrote.  ``then`` runs between the two.
+        """
+        self.fail(op, kind, _sdk_error(*(
+            (ResourceExistsError, 409) if op == "create"
+            else (ResourceModifiedError, 412)
+        )), after=True)
+        self.then = then or (lambda: None)
 
     def _raise_if(self, op, row_key, *, after=False):
         if self.fault is None:
@@ -78,11 +101,18 @@ class _Table:
         fault_op, kind, error, fault_after = self.fault
         if (op, row_key.split(":")[0], after) == (fault_op, kind, fault_after):
             self.hits += 1
+            if self.then is not None:
+                self.fault = None
+                self.then()
             raise error
 
     def _put(self, entity):
+        # Updates and upserts merge: a column the writer omits is kept.
         self.version += 1
-        self.rows[entity["RowKey"]] = dict(entity, etag=str(self.version))
+        key = entity["RowKey"]
+        self.rows[key] = {
+            **self.rows.get(key, {}), **entity, "etag": str(self.version)
+        }
 
     def create_entity(self, entity):
         key = entity["RowKey"]
@@ -108,6 +138,9 @@ class _Table:
 
     def update_entity(self, entity, *, mode, etag, match_condition):
         key = entity["RowKey"]
+        if self.before_update is not None:
+            first, self.before_update = self.before_update, None
+            first()
         self._raise_if("update", key)
         if self.rows[key]["etag"] != etag:
             raise _sdk_error(ResourceModifiedError, 412)
@@ -314,7 +347,8 @@ def test_every_faulted_call_succeeds_while_storage_is_healthy(cloud, call):
     ServiceResponseError("connection reset"),
     _sdk_error(HttpResponseError, 503),
     _sdk_error(HttpResponseError, 403),
-], ids=["request", "response", "http-503", "http-403"])
+    _missing_table(),
+], ids=["request", "response", "http-503", "http-403", "no-table"])
 @pytest.mark.parametrize("call, op, kind", FAULTS)
 def test_a_storage_fault_is_503_with_retry_after(cloud, call, op, kind, error):
     cloud.table.fail(op, kind, error)
@@ -354,6 +388,14 @@ def test_a_failed_last_seen_write_still_refreshes(cloud):
     cloud.table.fail("upsert", "device-seen", ServiceRequestError("down"))
     assert cloud.refresh().status_code == 200
     assert cloud.table.hits
+
+
+def test_a_missing_table_is_not_a_missing_device(cloud):
+    cloud.table.fail("get", "device", _missing_table())
+    _assert_unavailable(cloud.refresh())
+    _assert_unavailable(cloud.refresh())
+    cloud.table.fault = None
+    assert cloud.refresh().status_code == 200
 
 
 def test_a_foreign_guard_refuses_a_refresh_with_503_until_it_expires(cloud):
@@ -472,38 +514,216 @@ def test_a_one_time_token_is_never_spent_twice(cloud, call, spent, made):
     assert cloud.table.count(made) == before
 
 
-def test_a_replay_claim_the_sdk_sent_twice_is_not_called_a_replay(cloud):
-    """The SDK retries a 5xx itself, so our own committed row can answer 409."""
-    cloud.table.fail("create", "nonce", _sdk_error(ResourceExistsError, 409), after=True)
-    assert cloud.refresh(nonce="sent-once").status_code == 200
+# ---------------------------------------------------------------------------
+# A write that committed, was sent again by the SDK, and met itself
+# ---------------------------------------------------------------------------
+
+KEY = "a" * 64
+
+
+@pytest.fixture()
+def raw():
+    table = _Table()
+    return AzureTableSecurityStateBackend(table), table
+
+
+def _plain_row(table, kind, value, *, consumed=False):
+    """A row as the version without the ``Attempt`` column writes it."""
+    table.upsert_entity({
+        "PartitionKey": "p", "RowKey": f"{kind}:{KEY}",
+        "Payload": json.dumps(value), "Consumed": consumed,
+    })
+
+
+@pytest.mark.parametrize("call, op, kind", [
+    ("refresh", "create", "nonce"),
+    ("refresh", "create", "context"),
+    ("refresh", "create", "context-index"),
+    ("refresh", "update", GUARD),
+    ("mint", "create", "device-pairing"),
+    ("invite", "create", "invitation"),
+    ("pair", "update", "device-pairing"),
+    ("pair", "create", "device"),
+    ("enroll", "update", "invitation"),
+    ("enroll", "create", "writer"),
+    ("annotate", "update", "device"),
+])
+def test_a_resent_write_still_succeeds(cloud, call, op, kind):
+    cloud.table.resend(op, kind)
+    response = getattr(cloud, call)()
     assert cloud.table.hits == 1
-    cloud.table.fault = None
-    assert cloud.refresh(nonce="sent-once").status_code == 404
-
-
-def test_a_claim_row_without_a_claim_value_is_a_replay():
-    """Rows written before the field existed belong to an earlier request."""
-    backend = AzureTableSecurityStateBackend(_Table())
-    backend.write("nonce", "a" * 64, {"expires_at": 1_600.0})
-    assert backend.claim_replay(
-        "nonce", "a" * 64, expires_at=1_700.0, now=1_000.0
-    ) is False
-
-
-def test_an_unreadable_claim_conflict_is_neither_accepted_nor_a_replay(cloud):
-    assert cloud.refresh(nonce="conflict").status_code == 200
-    cloud.table.fail("get", "nonce", ServiceRequestError("down"))
-    _assert_unavailable(cloud.refresh(nonce="conflict"))
-    assert cloud.table.hits == 1
+    assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("call, kind", [
     ("refresh", "context"), ("refresh", "context-index"), ("pair", "device"),
     ("enroll", "writer"), ("invite", "invitation"),
 ])
-def test_a_create_the_sdk_sent_twice_is_retryable(cloud, call, kind):
-    cloud.table.fail("create", kind, _sdk_error(ResourceExistsError, 409), after=True)
+def test_a_taken_random_id_is_retryable(cloud, monkeypatch, call, kind):
+    create = cloud.backend.create
+    monkeypatch.setattr(
+        cloud.backend, "create",
+        lambda row_kind, *args: row_kind != kind and create(row_kind, *args),
+    )
     _assert_unavailable(getattr(cloud, call)())
+
+
+@pytest.mark.parametrize("call, spent, made", [
+    ("pair", "device-pairing", "device"), ("enroll", "invitation", "writer"),
+])
+def test_a_resent_spend_buys_exactly_one_credential(cloud, call, spent, made):
+    before = cloud.table.count(made)
+    cloud.table.resend("update", spent)
+    assert getattr(cloud, call)().status_code == 200
+    assert getattr(cloud, call)().status_code == 404
+    assert cloud.table.count(made) == before + 1
+
+
+@pytest.mark.parametrize("call, op, kind", [
+    ("refresh", "create", "nonce"),
+    ("pair", "update", "device-pairing"),
+    ("enroll", "update", "invitation"),
+    ("enroll", "create", "writer"),
+])
+def test_an_unreadable_conflict_is_unavailable(cloud, call, op, kind):
+    """Neither our own write nor somebody else's: nobody can tell yet."""
+    table = cloud.table
+    table.resend(op, kind, then=lambda: table.fail(
+        "get", kind, ServiceRequestError("down")
+    ))
+    _assert_unavailable(getattr(cloud, call)())
+    assert table.hits
+
+
+def test_a_resent_replay_claim_is_accepted_once(cloud):
+    cloud.table.resend("create", "nonce")
+    assert cloud.refresh(nonce="sent-once").status_code == 200
+    assert cloud.refresh(nonce="sent-once").status_code == 404
+
+
+def _claim(backend, now=1_000.0):
+    return backend.claim_replay("nonce", KEY, expires_at=now + 600, now=now)
+
+
+@pytest.mark.parametrize("old_row", [True, False])
+def test_an_expired_claim_is_replaced_once(raw, old_row):
+    backend, table = raw
+    if old_row:
+        _plain_row(table, "nonce", {"expires_at": 1_000.0})
+    else:
+        assert _claim(backend, now=400.0)
+    table.resend("update", "nonce")
+    assert _claim(backend) is True
+    assert table.hits == 1
+    assert _claim(backend) is False
+
+
+@pytest.mark.parametrize("old_version", [True, False])
+def test_only_one_claimant_replaces_an_expired_claim(raw, old_version):
+    backend, table = raw
+    assert _claim(backend, now=400.0)
+    won = []
+    table.before_update = lambda: won.append(
+        _plain_row(table, "nonce", {"expires_at": 1_600.0}) is None
+        if old_version else _claim(backend)
+    )
+    assert _claim(backend) is False
+    assert won == [True]
+
+
+def test_an_unreadable_replacement_conflict_is_unavailable(raw):
+    backend, table = raw
+    _plain_row(table, "nonce", {"expires_at": 1_000.0})
+    table.resend("update", "nonce", then=lambda: table.fail(
+        "get", "nonce", ServiceRequestError("down")
+    ))
+    with pytest.raises(SecurityStateUnavailable):
+        _claim(backend)
+
+
+def test_a_live_claim_from_the_old_version_is_still_a_replay(raw):
+    backend, table = raw
+    _plain_row(table, "nonce", {"expires_at": 1_600.0})
+    assert _claim(backend) is False
+
+
+@pytest.mark.parametrize("old_version", [True, False])
+def test_a_token_somebody_else_spent_stays_spent(raw, old_version):
+    backend, table = raw
+    value = {"expires_at": 2_000.0}
+    assert backend.create("invitation", KEY, value)
+    won = []
+    table.before_update = lambda: won.append(
+        _plain_row(table, "invitation", value, consumed=True) is None
+        if old_version
+        else backend.consume("invitation", KEY, now=1_000.0) == value
+    )
+    assert backend.consume("invitation", KEY, now=1_000.0) is None
+    assert won == [True]
+
+
+@pytest.mark.parametrize("old_row", [True, False])
+def test_an_existing_row_is_not_taken_for_a_new_one(raw, old_row):
+    backend, table = raw
+    if old_row:
+        _plain_row(table, "writer", {"n": 1})
+    else:
+        assert backend.create("writer", KEY, {"n": 1})
+    assert backend.create("writer", KEY, {"n": 1}) is False
+
+
+def _charge(backend, amount, ceiling=10):
+    return backend.charge_counter(
+        "quota-counter", KEY, day="2027-01-01", amount=amount, ceiling=ceiling,
+        expires_at=2_000.0, now=1_000.0,
+    )
+
+
+@pytest.mark.parametrize("charged_before", [False, True])
+def test_a_resent_charge_counts_once(raw, charged_before):
+    """Counted twice, it would also refuse the charge that just fitted."""
+    backend, table = raw
+    if charged_before:
+        assert _charge(backend, 4) == 4
+    table.resend("update" if charged_before else "create", "quota-counter")
+    amount = 6 if charged_before else 10
+    assert _charge(backend, amount) == 10
+    assert table.hits == 1
+    assert backend.read("quota-counter", KEY)["value"] == 10
+    assert _charge(backend, 1) is None
+
+
+def test_a_charge_that_lost_the_race_is_added_to_the_winner(raw):
+    backend, table = raw
+    assert _charge(backend, 1) == 1
+    table.before_update = lambda: _charge(backend, 2)
+    assert _charge(backend, 4) == 7
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_resent_update_is_applied_once(raw, existing):
+    backend, table = raw
+
+    def add_one(value):
+        return {"n": (value or {"n": 0})["n"] + 1}
+
+    if existing:
+        _plain_row(table, "edit-queue", {"n": 1})
+    table.resend("update" if existing else "create", "edit-queue")
+    expected = {"n": 2 if existing else 1}
+    assert backend.update("edit-queue", KEY, add_one) == expected
+    assert backend.read("edit-queue", KEY) == expected
+    table.before_update = lambda: backend.update("edit-queue", KEY, add_one)
+    assert backend.update("edit-queue", KEY, add_one)["n"] == expected["n"] + 2
+
+
+def test_a_revocation_between_a_grant_and_its_resend_wins(cloud):
+    credentials, phone = cloud.state.credentials, cloud.phone.credential_id
+    cloud.table.resend("update", "device", then=lambda: credentials.revoke_device(phone))
+    assert cloud.annotate().status_code == 404
+    assert cloud.table.hits == 1
+    assert credentials.resolve_device(phone) is None
+    assert cloud.refresh().status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +768,21 @@ def test_every_backend_method_chains_the_sdk_error():
     with pytest.raises(SecurityStateUnavailable) as caught:
         backend.verify_access(writable=False)
     assert caught.value.__cause__ is down
+
+
+def test_a_missing_table_never_reads_as_an_absent_row(raw):
+    backend, table = raw
+    table.fail("get", "kill-switch", _missing_table())
+    # An absent kill-switch row means "enabled", so this must not read as one.
+    with pytest.raises(KillSwitchUnavailable):
+        DurableKillSwitch(backend).state()
+
+    def refuse(**_kwargs):
+        raise _missing_table()
+
+    table.query_entities = refuse
+    with pytest.raises(RuntimeError, match="security state table is missing"):
+        backend.verify_access(writable=False)
 
 
 def test_a_row_without_an_etag_is_unavailable_not_overwritten(cloud):

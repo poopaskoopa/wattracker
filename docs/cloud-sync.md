@@ -288,11 +288,14 @@ type.
 
 The write behind a 503 may still have committed. Repeating it with a new nonce
 is safe, but a pairing code or invitation may already be spent, and then the
-repeat answers 404 and a new one is needed. `/api/v1/devices/pair` and
-`/api/v1/enrollment/complete` can also answer that 404 the first time: if
-spending the code or invitation commits but Azure answers 5xx, the SDK sends it
-again, gets a 412, and the server cannot tell that from a code somebody else
-spent. No device or writer is created in that case. A wipe that fails after it started answers 503
+repeat answers 404 and a new one is needed.
+
+The SDK also repeats a write itself after Azure answers 5xx, and if the first
+copy had committed, the repeat conflicts with it. Each row therefore carries a
+random `Attempt` value from its last write, and a conflict is read back: only
+the call that wrote that value treats the write as its own. A row without the
+value, from an older version, is always somebody else's. A missing table counts
+as a fault, not as a missing row. A wipe that fails after it started answers 503
 without `Retry-After`, because the writer credential is deleted first.
 
 Because refresh consumes replay nonces, the read plane now claims them
