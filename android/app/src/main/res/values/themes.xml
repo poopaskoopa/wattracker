@@ -12,4 +12,13 @@
     <style name="Theme.WatTracker" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
     </style>
+
+    <!--
+        Launcher splash theme. On API 30, windowBackground renders the centered
+        mark until MainActivity swaps back to Theme.WatTracker in onCreate.
+        Overridden in values-v31 and values-v33 for the platform SplashScreen API.
+    -->
+    <style name="Theme.WatTracker.Starting" parent="Theme.WatTracker">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+    </style>
 </resources>

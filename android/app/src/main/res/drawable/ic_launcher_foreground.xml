@@ -1,30 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M31,63.928c0,0 6.4,-11 12.1,-13.1c7.2,-2.6 26,-1.4 26,-1.4l38.1,38.1L107,108.928l-32,-1L31,63.928z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="85.84757"
-                android:endY="92.4963"
-                android:startX="42.9492"
-                android:startY="49.59793"
-                android:type="linear">
-                <item
-                    android:color="#44000000"
-                    android:offset="0.0" />
-                <item
-                    android:color="#00000000"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <path
-        android:fillColor="#FFFFFF"
-        android:fillType="nonZero"
-        android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z"
-        android:strokeWidth="1"
-        android:strokeColor="#00000000" />
+    <!--
+        Product mark from web/static/favicon.svg and ios/WatTracker/AppIcon.source.html.
+        Scaled from the 64-unit viewBox into a centered 58dp box (teeth span 55.3dp),
+        staying inside the 66dp adaptive-icon safe zone and the Android 12+ splash mask.
+        The bolt keyline is cut out of the chainring via evenOdd so the gap stays transparent.
+    -->
+    <group
+        android:scaleX="0.90625"
+        android:scaleY="0.90625"
+        android:translateX="25"
+        android:translateY="25">
+
+        <!-- 12 chainring teeth -->
+        <path android:pathData="M31.40,1.50L32.60,1.50A1.4,1.4 0 0,1 34.00,2.90L34.00,7.10A1.4,1.4 0 0,1 32.60,8.50L31.40,8.50A1.4,1.4 0 0,1 30.00,7.10L30.00,2.90A1.4,1.4 0 0,1 31.40,1.50Z M46.73,5.29L47.77,5.89A1.4,1.4 0 0,1 48.28,7.80L46.18,11.44A1.4,1.4 0 0,1 44.27,11.95L43.23,11.35A1.4,1.4 0 0,1 42.72,9.44L44.82,5.80A1.4,1.4 0 0,1 46.73,5.29Z M58.11,16.23L58.71,17.27A1.4,1.4 0 0,1 58.20,19.18L54.56,21.28A1.4,1.4 0 0,1 52.65,20.77L52.05,19.73A1.4,1.4 0 0,1 52.56,17.82L56.20,15.72A1.4,1.4 0 0,1 58.11,16.23Z M62.50,31.40L62.50,32.60A1.4,1.4 0 0,1 61.10,34.00L56.90,34.00A1.4,1.4 0 0,1 55.50,32.60L55.50,31.40A1.4,1.4 0 0,1 56.90,30.00L61.10,30.00A1.4,1.4 0 0,1 62.50,31.40Z M58.71,46.73L58.11,47.77A1.4,1.4 0 0,1 56.20,48.28L52.56,46.18A1.4,1.4 0 0,1 52.05,44.27L52.65,43.23A1.4,1.4 0 0,1 54.56,42.72L58.20,44.82A1.4,1.4 0 0,1 58.71,46.73Z M47.77,58.11L46.73,58.71A1.4,1.4 0 0,1 44.82,58.20L42.72,54.56A1.4,1.4 0 0,1 43.23,52.65L44.27,52.05A1.4,1.4 0 0,1 46.18,52.56L48.28,56.20A1.4,1.4 0 0,1 47.77,58.11Z M32.60,62.50L31.40,62.50A1.4,1.4 0 0,1 30.00,61.10L30.00,56.90A1.4,1.4 0 0,1 31.40,55.50L32.60,55.50A1.4,1.4 0 0,1 34.00,56.90L34.00,61.10A1.4,1.4 0 0,1 32.60,62.50Z M17.27,58.71L16.23,58.11A1.4,1.4 0 0,1 15.72,56.20L17.82,52.56A1.4,1.4 0 0,1 19.73,52.05L20.77,52.65A1.4,1.4 0 0,1 21.28,54.56L19.18,58.20A1.4,1.4 0 0,1 17.27,58.71Z M5.89,47.77L5.29,46.73A1.4,1.4 0 0,1 5.80,44.82L9.44,42.72A1.4,1.4 0 0,1 11.35,43.23L11.95,44.27A1.4,1.4 0 0,1 11.44,46.18L7.80,48.28A1.4,1.4 0 0,1 5.89,47.77Z M1.50,32.60L1.50,31.40A1.4,1.4 0 0,1 2.90,30.00L7.10,30.00A1.4,1.4 0 0,1 8.50,31.40L8.50,32.60A1.4,1.4 0 0,1 7.10,34.00L2.90,34.00A1.4,1.4 0 0,1 1.50,32.60Z M5.29,17.27L5.89,16.23A1.4,1.4 0 0,1 7.80,15.72L11.44,17.82A1.4,1.4 0 0,1 11.95,19.73L11.35,20.77A1.4,1.4 0 0,1 9.44,21.28L5.80,19.18A1.4,1.4 0 0,1 5.29,17.27Z M16.23,5.89L17.27,5.29A1.4,1.4 0 0,1 19.18,5.80L21.28,9.44A1.4,1.4 0 0,1 20.77,11.35L19.73,11.95A1.4,1.4 0 0,1 17.82,11.44L15.72,7.80A1.4,1.4 0 0,1 16.23,5.89Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="32"
+                    android:endY="62.5"
+                    android:startX="32"
+                    android:startY="1.5"
+                    android:type="linear">
+                    <item
+                        android:color="#FFFFD34D"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#FFF2A900"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Chainring annulus with transparent bolt keyline cutout -->
+        <path
+            android:fillType="evenOdd"
+            android:pathData="M32,5A27,27 0 1,0 32,59A27,27 0 1,0 32,5Z M31.06,13.02L35.68,6.68A2.25,2.25 0 0,1 39.73,8.27L38.99,14.33A19,19 0 0,1 32.94,50.98L28.32,57.32A2.25,2.25 0 0,1 24.27,55.73L25.01,49.67A19,19 0 0,1 31.06,13.02Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="32"
+                    android:endY="64"
+                    android:startX="32"
+                    android:startY="0"
+                    android:type="linear">
+                    <item
+                        android:color="#FFFFD34D"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#FFF2A900"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Watt bolt -->
+        <path android:pathData="M37.5,8L17.5,35.5H29L26.5,56L46.5,28.5H35Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="32"
+                    android:endY="56"
+                    android:startX="32"
+                    android:startY="8"
+                    android:type="linear">
+                    <item
+                        android:color="#FFFFD34D"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#FFF2A900"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
 </vector>

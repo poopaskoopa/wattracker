@@ -1,6 +1,21 @@
 package com.wattracker.android.cloud
 
+import com.wattracker.android.json.JsonValue
+import com.wattracker.android.screens.activities.RideDetailViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -9,9 +24,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalClientTest {
 
@@ -718,5 +737,491 @@ class LocalClientTest {
             "the departed pairing's rows never enter the new one's cache",
             client.cached(CloudRoute.Calendar, CalendarMonth(2026, 5)),
         )
+    }
+
+    // MARK: - Review #590 (M26 + H23)
+
+    @Test
+    fun parallelColdReadsShareOneAuthentication() = runTest {
+        val mintCalls = AtomicInteger(0)
+        val firstMintEntered = CompletableDeferred<Unit>()
+        val releaseMint = CompletableDeferred<Unit>()
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                return when {
+                    request.url.endsWith("/api/connector/session") -> {
+                        if (mintCalls.incrementAndGet() == 1) {
+                            firstMintEntered.complete(Unit)
+                            releaseMint.await()
+                        }
+                        LocalResponse(200, """{"ticket":"t1"}""".toByteArray(), request.url)
+                    }
+                    request.url.contains("/connector/session") -> LocalResponse(
+                        status = 303,
+                        body = ByteArray(0),
+                        url = request.url,
+                        headers = mapOf(
+                            "Set-Cookie" to listOf("wattracker_session=shared-cookie; Path=/; HttpOnly"),
+                            "Location" to listOf("/"),
+                        ),
+                    )
+                    request.url.endsWith("/api/state") -> LocalResponse(200, "{}".toByteArray(), request.url)
+                    request.url.endsWith("/api/curve") -> LocalResponse(200, "{}".toByteArray(), request.url)
+                    else -> LocalResponse(200, "[]".toByteArray(), request.url)
+                }
+            }
+        }
+        val creds = LocalCredentials("http://10.0.2.2:8000", "tok")
+        val client = LocalClient(credentialsProvider = { creds }, transport = transport, isDebug = true)
+
+        val first = async { client.load(CloudRoute.Profile) }
+        firstMintEntered.await()
+        val second = async { client.load(CloudRoute.Curve) }
+        releaseMint.complete(Unit)
+
+        awaitAll(first, second)
+        assertEquals(1, mintCalls.get())
+    }
+
+    @Test
+    fun delayedOld401AroundRePairDoesNotWipeOrMarkNewPairingRemoved() = runTest {
+        var stored: LocalCredentials? = LocalCredentials("http://10.0.2.2:8000", "old-token")
+        var revokedCalled = false
+        val oldReadStarted = CompletableDeferred<Unit>()
+        val releaseOld401 = CompletableDeferred<Unit>()
+
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                return when {
+                    request.url.endsWith("/api/state") && request.headers["Cookie"] == "wattracker_session=old-cookie" -> {
+                        oldReadStarted.complete(Unit)
+                        releaseOld401.await()
+                        LocalResponse(401, ByteArray(0), request.url)
+                    }
+                    request.url.endsWith("/api/connector/session") && request.headers["Authorization"] == "Bearer old-token" ->
+                        LocalResponse(401, ByteArray(0), request.url)
+                    request.url.endsWith("/api/connector/session") && request.headers["Authorization"] == "Bearer new-token" ->
+                        LocalResponse(200, """{"ticket":"new-t"}""".toByteArray(), request.url)
+                    request.url.contains("/connector/session?token=new-t") -> LocalResponse(
+                        status = 303,
+                        body = ByteArray(0),
+                        url = request.url,
+                        headers = mapOf(
+                            "Set-Cookie" to listOf("wattracker_session=new-cookie; Path=/; HttpOnly"),
+                            "Location" to listOf("/"),
+                        ),
+                    )
+                    request.url.endsWith("/api/state") && request.headers["Cookie"] == "wattracker_session=new-cookie" ->
+                        LocalResponse(200, """{"ftp":280}""".toByteArray(), request.url)
+                    else -> LocalResponse(500, ByteArray(0), request.url)
+                }
+            }
+        }
+
+        val client = LocalClient(
+            credentialsProvider = { stored },
+            onRevoked = {
+                revokedCalled = true
+                stored = null
+            },
+            transport = transport,
+            isDebug = true,
+        )
+        client.setSessionCookieForTesting("wattracker_session=old-cookie", "http://10.0.2.2:8000")
+
+        val oldRead = async {
+            runCatching { client.load(CloudRoute.Profile) }
+        }
+        oldReadStarted.await()
+
+        // Re-pair while old read is suspended before returning 401.
+        client.pair("http://10.0.2.2:8000", "new-token") { stored = it }
+        releaseOld401.complete(Unit)
+
+        val oldResult = oldRead.await()
+        assertTrue(oldResult.exceptionOrNull() is LocalClientException.Unauthorized)
+        assertFalse(revokedCalled)
+        assertEquals("new-token", stored?.token)
+        assertEquals(CloudSession.DeviceState.paired, client.deviceState)
+
+        // New pairing's session cookie is still intact and usable.
+        client.load(CloudRoute.Profile)
+    }
+
+    @Test
+    fun delayed401AfterNullCredentialDoesNotTriggerRevocation() = runTest {
+        var stored: LocalCredentials? = LocalCredentials("http://10.0.2.2:8000", "old-token")
+        var revokedCalled = false
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                // Credential is already cleared before the 401 arrives.
+                stored = null
+                return LocalResponse(401, ByteArray(0), request.url)
+            }
+        }
+        val client = LocalClient(
+            credentialsProvider = { stored },
+            onRevoked = { revokedCalled = true },
+            transport = transport,
+            isDebug = true,
+        )
+        client.setSessionCookieForTesting("wattracker_session=old-cookie", "http://10.0.2.2:8000")
+
+        try {
+            client.load(CloudRoute.Profile)
+            fail("Expected Unauthorized")
+        } catch (_: LocalClientException.Unauthorized) {
+            // expected
+        }
+        assertFalse(revokedCalled)
+        assertEquals(CloudSession.DeviceState.unpaired, client.deviceState)
+    }
+
+    @Test
+    fun authenticatePicksWattrackerSessionWhenProxySetsCookieFirst() = runTest {
+        val transport = FakeLocalTransport().apply {
+            redeemResponse = LocalResponse(
+                status = 303,
+                body = ByteArray(0),
+                url = "http://10.0.2.2:8000/connector/session?token=test-ticket-123",
+                headers = mapOf(
+                    "Set-Cookie" to listOf(
+                        "proxy_affinity=edge-1; Path=/",
+                        "wattracker_session=real-session-token; Path=/; HttpOnly",
+                    ),
+                    "Location" to listOf("/"),
+                ),
+            )
+        }
+        val creds = LocalCredentials("http://10.0.2.2:8000", "tok")
+        val client = LocalClient(credentialsProvider = { creds }, transport = transport, isDebug = true)
+
+        val cookie = client.authenticate()
+        assertEquals("wattracker_session=real-session-token", cookie)
+    }
+
+    @Test
+    fun activityDetailAndStreamsShareSingleRideFetch() = runTest {
+        val rideFetches = AtomicInteger(0)
+        val firstFetchEntered = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        val body = """{"id":42,"title":"Tempo","streams":{"t":[0,1],"power":[200,210]}}""".toByteArray()
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                return when {
+                    request.url.endsWith("/api/activity/42") -> {
+                        if (rideFetches.incrementAndGet() == 1) {
+                            firstFetchEntered.complete(Unit)
+                            releaseFetch.await()
+                        }
+                        LocalResponse(200, body, request.url)
+                    }
+                    else -> LocalResponse(404, ByteArray(0), request.url)
+                }
+            }
+        }
+        val creds = LocalCredentials("http://10.0.2.2:8000", "tok")
+        val client = LocalClient(credentialsProvider = { creds }, transport = transport, isDebug = true)
+        client.setSessionCookieForTesting("wattracker_session=c1", "http://10.0.2.2:8000")
+
+        val detailJob = async { client.activityDetail(42) }
+        firstFetchEntered.await()
+        val streamsJob = async { client.activityStreams(42) }
+        releaseFetch.complete(Unit)
+
+        val detail = detailJob.await()
+        val streams = streamsJob.await()
+        assertEquals(1, rideFetches.get())
+        assertEquals(42.0, detail.id)
+        assertEquals(listOf(200.0, 210.0), streams.streams.power)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pullToRefreshWhileFirstRideFetchIsSuspendedRetriesAndSucceeds() = runTest(UnconfinedTestDispatcher()) {
+        val rideFetches = AtomicInteger(0)
+        val firstFetchEntered = CompletableDeferred<Unit>()
+        val firstFetchHold = CompletableDeferred<Unit>()
+        val allowFirstUnwind = CompletableDeferred<Unit>()
+        val refreshedBody =
+            """{"id":42,"avg_power":225,"streams":{"t":[0,1],"power":[220,230]}}""".toByteArray()
+
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                if (!request.url.endsWith("/api/activity/42")) {
+                    return LocalResponse(404, ByteArray(0), request.url)
+                }
+                val attempt = rideFetches.incrementAndGet()
+                if (attempt == 1) {
+                    firstFetchEntered.complete(Unit)
+                    try {
+                        firstFetchHold.await()
+                    } finally {
+                        // Hold unwind until pull-to-refresh has joined the first
+                        // fetch, matching a cancelled load still registered in
+                        // activityInFlight.
+                        withContext(NonCancellable) {
+                            allowFirstUnwind.await()
+                        }
+                    }
+                }
+                return LocalResponse(200, refreshedBody, request.url)
+            }
+        }
+
+        val creds = LocalCredentials("http://10.0.2.2:8000", "tok")
+        val client = LocalClient(credentialsProvider = { creds }, transport = transport, isDebug = true)
+        client.setSessionCookieForTesting("wattracker_session=c1", "http://10.0.2.2:8000")
+
+        val vmScope = CoroutineScope(SupervisorJob(coroutineContext[Job]) + UnconfinedTestDispatcher())
+        val vm = RideDetailViewModel(client, coroutineScope = vmScope)
+
+        // Start initial load; its fetch suspends in transport.
+        vm.load(42)
+        firstFetchEntered.await()
+
+        // Pull-to-refresh cancels load #1 while its fetch is still registered
+        // in activityInFlight and joins it before it unwinds.
+        vm.load(42, userInitiated = true)
+        assertEquals("refresh joined the still-registered first fetch before unwind", 1, rideFetches.get())
+
+        // Let the cancelled first fetch unwind; the active refresh waiters must
+        // retry and share a single fresh fetch instead of dying with CancellationException.
+        allowFirstUnwind.complete(Unit)
+
+        val state = vm.uiState.value
+        assertEquals(2, rideFetches.get())
+        assertFalse(state.isLoading)
+        assertFalse(state.isRefreshing)
+        assertNull(state.detailError)
+        assertNull(state.streamsError)
+        assertEquals(42.0, state.detail?.id)
+        assertEquals(225.0, state.detail?.avgPower)
+        assertEquals(listOf(220.0, 230.0), state.streams?.streams?.power)
+
+        vmScope.cancel()
+    }
+
+    @Test
+    fun httpLocalTransportAcceptsExactCapAndRejectsValidJsonJustAboveCap() = runBlocking(Dispatchers.IO) {
+        val cap = 512
+        val exactJson = """{"pad":"${"a".repeat(cap - 10)}"}"""
+        val justAboveJson = """{"pad":"${"a".repeat(cap - 9)}"}"""
+        assertEquals(cap, exactJson.toByteArray(Charsets.UTF_8).size)
+        assertEquals(cap + 1, justAboveJson.toByteArray(Charsets.UTF_8).size)
+
+        val server = ServerSocket(0, 2, InetAddress.getLoopbackAddress())
+        val port = server.localPort
+        val worker = Thread {
+            runCatching {
+                repeat(2) {
+                    server.accept().use { sock ->
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                        val requestLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val payload = if (requestLine.contains("/exact")) exactJson else justAboveJson
+                        val bytes = payload.toByteArray(Charsets.UTF_8)
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                        sock.getOutputStream().write(bytes)
+                        sock.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply { start() }
+
+        try {
+            val transport = HttpLocalTransport(maxResponseBytes = cap)
+
+            val exactResp = transport.send(LocalRequest("GET", "http://127.0.0.1:$port/exact"))
+            assertEquals(200, exactResp.status)
+            assertEquals(cap, exactResp.body.size)
+            assertTrue(JsonValue.parse(exactResp.body.toString(Charsets.UTF_8)) is JsonValue.Object)
+
+            try {
+                transport.send(LocalRequest("GET", "http://127.0.0.1:$port/just-above"))
+                fail("Expected LocalResponseTooLargeException for valid JSON 1 byte above cap")
+            } catch (e: LocalResponseTooLargeException) {
+                assertEquals(cap, e.limitBytes)
+            }
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    @Test
+    fun loadActivitiesPaginatesValidHistoryJustAboveResponseCap() = runBlocking(Dispatchers.IO) {
+        // Build a valid /api/activities history whose combined JSON is just
+        // above the transport cap (cap = 512 bytes, full array ~550 bytes).
+        val allActivities = (1..10).map { i ->
+            """{"id":$i,"filename":"ride_$i.fit","duration_s":3600}"""
+        }
+        val fullJson = "[${allActivities.joinToString(",")}]"
+        val cap = fullJson.toByteArray(Charsets.UTF_8).size - 1
+        assertTrue("full history must exceed cap by 1 byte", fullJson.toByteArray(Charsets.UTF_8).size == cap + 1)
+
+        val seenQueries = mutableListOf<String>()
+        val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
+        val port = server.localPort
+        val worker = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                sock.use {
+                    val reader = BufferedReader(InputStreamReader(it.getInputStream()))
+                    val requestLine = reader.readLine() ?: return@use
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val target = requestLine.split(" ").getOrNull(1) ?: "/"
+                    val query = URI("http://localhost$target").rawQuery
+                    synchronized(seenQueries) { seenQueries.add(target) }
+                    val params = query?.split("&")?.associate { part ->
+                        val kv = part.split("=", limit = 2)
+                        kv[0] to (kv.getOrNull(1) ?: "")
+                    } ?: emptyMap()
+                    val limit = params["limit"]?.toIntOrNull()
+                    val offset = params["offset"]?.toIntOrNull() ?: 0
+                    val slice = if (limit != null) {
+                        allActivities.drop(offset).take(limit)
+                    } else {
+                        allActivities
+                    }
+                    val payload = "[${slice.joinToString(",")}]".toByteArray(Charsets.UTF_8)
+                    val pagedHeader = if (limit != null) "X-Activities-Paged: 1\r\n" else ""
+                    val header = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\n${pagedHeader}Connection: close\r\n\r\n"
+                    it.getOutputStream().write(header.toByteArray(Charsets.UTF_8))
+                    it.getOutputStream().write(payload)
+                    it.getOutputStream().flush()
+                }
+            }
+        }.apply { start() }
+
+        try {
+            val transport = HttpLocalTransport(maxResponseBytes = cap)
+
+            // Unpaginated request for the full history fails explicitly at cap + 1.
+            try {
+                transport.send(LocalRequest("GET", "http://127.0.0.1:$port/api/activities"))
+                fail("Expected LocalResponseTooLargeException on unpaginated response 1 byte above cap")
+            } catch (e: LocalResponseTooLargeException) {
+                assertEquals(cap, e.limitBytes)
+            }
+
+            // Paginated load with bounded page size reads every ride without overflow.
+            val creds = LocalCredentials("http://127.0.0.1:$port", "tok")
+            val pagedClient = LocalClient(
+                credentialsProvider = { creds },
+                transport = transport,
+                isDebug = true,
+                activitiesPageSize = 4,
+            )
+            pagedClient.setSessionCookieForTesting("wattracker_session=c1", "http://127.0.0.1:$port")
+            val snapshot = pagedClient.load(CloudRoute.Activities)
+            val ids = snapshot.items.map { (it.payload as CloudPayload.Activity).value.id?.toInt() }
+            assertEquals((1..10).toList(), ids)
+
+            // Even with the default 500-item page size, a server-paged overflow
+            // halves the page size and still reads the full history cleanly.
+            val adaptiveClient = LocalClient(
+                credentialsProvider = { creds },
+                transport = transport,
+                isDebug = true,
+            )
+            adaptiveClient.setSessionCookieForTesting("wattracker_session=c1", "http://127.0.0.1:$port")
+            val adaptiveSnapshot = adaptiveClient.load(CloudRoute.Activities)
+            val adaptiveIds = adaptiveSnapshot.items.map { (it.payload as CloudPayload.Activity).value.id?.toInt() }
+            assertEquals((1..10).toList(), adaptiveIds)
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    @Test
+    fun loadActivitiesTerminatesCleanlyAgainstOlderServerThatIgnoresPagination() = runTest {
+        val requests = AtomicInteger(0)
+        val body = """[{"id":1,"duration_s":1000},{"id":2,"duration_s":2000}]""".toByteArray(Charsets.UTF_8)
+        val transport = object : LocalTransport {
+            override suspend fun send(request: LocalRequest): LocalResponse {
+                requests.incrementAndGet()
+                return LocalResponse(200, body, request.url)
+            }
+        }
+        val creds = LocalCredentials("http://10.0.2.2:8000", "tok")
+        val client = LocalClient(
+            credentialsProvider = { creds },
+            transport = transport,
+            isDebug = true,
+            activitiesPageSize = 2,
+        )
+        client.setSessionCookieForTesting("wattracker_session=c1", "http://10.0.2.2:8000")
+
+        val snapshot = client.load(CloudRoute.Activities)
+        val ids = snapshot.items.map { (it.payload as CloudPayload.Activity).value.id?.toInt() }
+        assertEquals(listOf(1, 2), ids)
+        assertEquals("repeat page with no new ids stops pagination", 2, requests.get())
+    }
+
+    @Test
+    fun httpLocalTransportCutsOffEndlessTricklingBodyAtDeadline() = runBlocking(Dispatchers.IO) {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val port = server.localPort
+        val worker = Thread {
+            runCatching {
+                server.accept().use { sock ->
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    repeat(200) {
+                        out.write("x".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        Thread.sleep(25)
+                    }
+                }
+            }
+        }.apply { start() }
+
+        try {
+            val transport = HttpLocalTransport(
+                connectTimeoutMs = 2_000,
+                readTimeoutMs = 2_000,
+                requestDeadlineMs = 80L,
+            )
+            try {
+                transport.send(LocalRequest("GET", "http://127.0.0.1:$port/endless"))
+                fail("Expected SocketTimeoutException")
+            } catch (_: SocketTimeoutException) {
+                // expected
+            }
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    @Test
+    fun httpLocalTransportWrapsUnexpectedExceptionsWithFixedMessage() = runBlocking(Dispatchers.IO) {
+        val transport = HttpLocalTransport()
+        try {
+            transport.send(LocalRequest("GET", "http://127.0.0.1:99999/connector/session?token=SECRET_TICKET"))
+            fail("Expected IOException")
+        } catch (e: IOException) {
+            assertEquals("Local transport error", e.message)
+            assertFalse(e.message.orEmpty().contains("SECRET_TICKET"))
+        }
     }
 }

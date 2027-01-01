@@ -11,11 +11,11 @@ struct FTPScreen: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Palette.bg.ignoresSafeArea()
             // A wide, short viewport is the primary constraint, so the layout
             // is a single centred column with generous horizontal room rather
             // than anything that stacks vertically.
-            VStack(spacing: 12) {
+            VStack(spacing: Spacing.sp3) {
                 Spacer(minLength: 0)
                 content
                 Spacer(minLength: 0)
@@ -32,50 +32,48 @@ struct FTPScreen: View {
     private var content: some View {
         switch model.state {
         case .working(let step):
-            VStack(spacing: 16) {
-                ProgressView().controlSize(.large).tint(.white)
+            VStack(spacing: Spacing.sp4) {
+                ProgressView().controlSize(.large).tint(Palette.accent)
                 Text(step)
-                    .font(.title3)
-                    .foregroundStyle(.white.opacity(0.7))
+                    .font(.manrope(.lg, .medium))
+                    .foregroundStyle(Palette.muted)
             }
         case .needsCode:
-            VStack(spacing: 16) {
+            VStack(spacing: Spacing.sp4) {
                 Text("Pairing code")
-                    .font(.title3)
-                    .foregroundStyle(.white.opacity(0.7))
-                TextField("XXXX-XXXX-XXXX", text: $model.typedCode)
-                    .textFieldStyle(.roundedBorder)
+                    .heading(.lg)
+                TextField("XXXX-XXXX-XXXX", text: $model.typedCode, prompt: .fieldPrompt("XXXX-XXXX-XXXX"))
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
-                    .font(.system(.title, design: .monospaced))
+                    .font(.code(.xl))
+                    .inputField()
                     .frame(maxWidth: 420)
                 Button("Pair") { Task { await model.pairWithTypedCode() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.pill)
                     .disabled(model.typedCode.isEmpty)
             }
         case .ftp(let watts):
             VStack(spacing: 4) {
                 Text(FTPModel.format(watts))
-                    .font(.system(size: 132, weight: .bold, design: .rounded))
-                    .monospacedDigit()
+                    .font(.custom(Manrope.extrabold.rawValue, fixedSize: 132).monospacedDigit())
+                    .tracking(-4)
                     .minimumScaleFactor(0.4)
                     .lineLimit(1)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Palette.accent)
                     .accessibilityIdentifier("ftp-watts")
                 Text("WATTS FTP")
-                    .font(.title3.weight(.semibold))
+                    .font(.manrope(.lg, .bold))
                     .tracking(4)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(Palette.muted)
             }
         case .failed(let message):
-            VStack(spacing: 12) {
+            VStack(spacing: Spacing.sp3) {
                 Text("Could not read the profile")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .heading(.xl, .extrabold)
                 Text(message)
-                    .font(.callout)
+                    .font(.manrope(.base))
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Palette.alert)
             }
         }
     }
@@ -85,8 +83,8 @@ struct FTPScreen: View {
         // Secure Enclave says so on screen, so a screenshot of this app can
         // never be mistaken for evidence that hardware keys work.
         Text(model.provenance)
-            .font(.caption.monospaced())
-            .foregroundStyle(.white.opacity(0.45))
+            .font(.code(.xs))
+            .foregroundStyle(Palette.muted)
             .multilineTextAlignment(.center)
     }
 }

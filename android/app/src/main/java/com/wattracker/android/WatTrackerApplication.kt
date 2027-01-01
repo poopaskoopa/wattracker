@@ -284,21 +284,9 @@ object WatTrackerApp {
         val lc = localClient ?: error("local client unavailable")
         val store = credentialStore ?: error("credential store unavailable")
 
-        lc.reset()
-        val validUrl = LocalClient.validateServerUrl(serverUrl, isDebug = BuildConfig.DEBUG)
-        val creds = LocalCredentials(serverUrl = validUrl, token = token.trim())
-
-        try {
-            lc.authenticate(creds)
-            store.saveLocal(creds)
-            refreshBackend()
-            creds
-        } catch (e: Exception) {
-            // A pairing that did not work persists nothing (iOS test 37):
-            // `refreshBackend` stays on the success path only.
-            lc.reset()
-            throw e
-        }
+        val creds = lc.pair(serverUrl, token) { store.saveLocal(it) }
+        refreshBackend()
+        creds
     }
 
     suspend fun removeLocalDevice(context: Context) = withContext(Dispatchers.IO) {
@@ -306,12 +294,11 @@ object WatTrackerApp {
         val lc = localClient ?: error("local client unavailable")
         val store = credentialStore ?: error("credential store unavailable")
 
-        lc.reset()
         // `clearLocal()` can refuse (#459 M1): a vault it cannot read or a key
         // it cannot use leaves the file alone instead of deleting it. That is a
         // `CredentialStoreException`, which Settings already renders as "could
         // not save local credentials" rather than a silent success.
-        store.clearLocal()
+        lc.removeLocal { store.clearLocal() }
         refreshBackend()
     }
 

@@ -668,4 +668,25 @@ final class MobileScreenDataTests: XCTestCase {
         }
         return VolumeData(snapshot: snapshot(route: .volume, items: items))
     }
+
+    func testWorkoutOutlineBreaksAtEveryStepThatDrawsNoLine() {
+        func step(_ index: Int, _ from: Double?, _ to: Double?, free: Bool = false)
+            -> CalendarWorkoutProfileBlock {
+            CalendarWorkoutProfileBlock(
+                start: Double(index) * 60, end: Double(index + 1) * 60, durationS: 60,
+                targetStart: from, targetEnd: to, kind: "steady",
+                label: nil, text: nil, free: free
+            )
+        }
+        let profile = [
+            step(0, 0.5, 0.7), step(1, 0.7, 0.7),
+            step(2, nil, nil), step(3, 0.9, 0.9),
+            step(4, 0.9, nil), step(5, 0.6, 0.6),
+            step(6, nil, nil, free: true), step(7, 0.5, 0.5),
+        ]
+        let numbers = CalendarWorkoutFormatting.outlineNumbers(profile)
+        XCTAssertEqual(
+            profile.map { numbers[$0.id] }, [0, 0, nil, 1, nil, 2, nil, 3]
+        )
+    }
 }

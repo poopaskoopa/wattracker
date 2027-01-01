@@ -23,12 +23,12 @@ struct SideRail: View {
         // five labels are taller than a 402pt landscape phone, and a rail that
         // clips its last item hides Settings entirely.
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 4) {
+            VStack(spacing: Spacing.sp1) {
                 ForEach(Destination.allCases) { destination in
                     button(for: destination)
                 }
             }
-            .padding(.vertical, 8)
+            .padding(.vertical, Spacing.sp2)
         }
         .scrollBounceBehavior(.basedOnSize)
         // The buttons stay clear of the sensor housing, but the rail's colour
@@ -45,12 +45,6 @@ struct SideRail: View {
         .frame(width: width + leadingInset)
         .frame(maxHeight: .infinity)
         .background(Palette.panel.ignoresSafeArea())
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(Palette.surfaceBorder)
-                .frame(width: 1)
-                .ignoresSafeArea()
-        }
     }
 
     private func button(for destination: Destination) -> some View {
@@ -60,28 +54,35 @@ struct SideRail: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: destination.symbol)
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.manrope(.lg, .semibold))
                     .frame(height: 24)
                 Text(destination.title)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .font(.manrope(.tick, .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .padding(.horizontal, 1)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
-            .foregroundStyle(isSelected ? Palette.accent : Palette.muted)
+            .foregroundStyle(isSelected ? Palette.text : Palette.muted)
             .background {
-                // Selection is carried by both a fill and the colour change,
-                // never by colour alone.
+                // The desktop nav's active pill. Selection is carried by both a
+                // fill and the ink change, never by colour alone.
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Palette.accent.opacity(0.16))
+                    RoundedRectangle(cornerRadius: Radius.lg)
+                        .fill(Palette.surface3)
                 }
             }
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 5)
+        .padding(.horizontal, 4)
+        // The rail cannot grow, so past this size the label would only
+        // truncate. Holding an item shows it large instead.
+        .dynamicTypeSize(...DynamicTypeSize.large)
+        .accessibilityShowsLargeContentViewer {
+            Label(destination.title, systemImage: destination.symbol)
+        }
         .accessibilityLabel(destination.title)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
