@@ -595,12 +595,10 @@ def test_restart_matches_the_module_invocation_not_the_bare_name():
     assert "pgrep -f 'wattracker'" not in RESTART
     assert "pgrep -f '[-]m wattracker'" in RESTART
     assert "process_is_wattracker_server()" in RESTART
-    assert '*" -m wattracker")' in RESTART
-    assert '*" -m wattracker "*)' in RESTART
     # The interpreter is constrained by basename, never by "$PYTHON": a
     # framework Python rewrites argv[0], and the reason must stay written down.
+    # test_restart_script.py runs the command lines that must and must not match.
     assert '*"$PYTHON -m wattracker"*)' not in RESTART
-    assert "[Pp]ython|[Pp]ython[0-9]*)" in RESTART
     assert "Python.app/Contents/MacOS/Python" in RESTART
     # The safety ordering is the other half of the contract.
     assert RESTART.index("kill -TERM") < RESTART.index("kill -KILL")
