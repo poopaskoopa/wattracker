@@ -167,9 +167,10 @@ def _acl_needs_reset(icacls: str, path: str, spawn: dict) -> bool:
 def _restrict_windows_acl(path: str, is_dir: bool) -> bool:
     """Best-effort owner-only NTFS ACL on Windows.
 
-    True only when the path is known to have ended owner-only: the grant
-    succeeded, and so did the reset if one was needed. Anything else is False,
-    which is what keeps ``_restrict`` from remembering it.
+    True when every step that was needed succeeded: the grant, and the reset if
+    the probe asked for one. Not proof that only the owner is left: the probe
+    looks for ``_FOREIGN_SIDS`` and no others, so an explicit ace for any other
+    account goes unnoticed. False keeps ``_restrict`` from remembering the path.
 
     POSIX modes are inert on Windows: ``os.chmod`` only toggles the read-only
     attribute and sets no ACL. So when the data dir is relocated off the user
@@ -339,9 +340,9 @@ def _restrict(
     app. ``is_dir`` is inferred from the path when not given.
 
     ``once`` is for callers that only re-check a path on every use. On Windows
-    each application costs at least four processes, so it then runs once per
-    file per process, and again if the path names another file or the last try
-    failed. Leave it off right after writing a file. It has no effect on POSIX.
+    each application starts several processes, so it then runs once per file
+    per process, and again if the path names another file or the last try failed.
+    Leave it off right after writing a file. It has no effect on POSIX.
     """
     try:
         if not os.path.exists(path):

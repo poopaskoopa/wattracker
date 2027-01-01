@@ -1372,6 +1372,39 @@ def test_windows_connector_config_is_restricted_once_per_file(tmp_path, monkeypa
     assert _targets(calls) == [str(path)]
 
 
+def test_windows_every_connector_save_restricts(tmp_path, monkeypatch):
+    from wattracker_connector import config as connector_config
+
+    monkeypatch.setattr(os, "name", "nt")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    connector_config.save({"token": "one"})
+    _targets(calls)
+
+    connector_config.save({"token": "two"})
+    assert _targets(calls) == [
+        str(tmp_path / "connector-config" / "connector.json")
+    ]
+
+
+def test_windows_credential_key_is_restricted_when_created_and_when_read(
+    nt_data_dir, monkeypatch
+):
+    from wattracker import credstore
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    path = nt_data_dir / credstore._KEY_FILE
+    key = credstore._install_key()
+    assert _targets(calls) == [str(nt_data_dir), str(path)]
+    assert credstore._install_key() == key
+    assert calls == []
+
+    # A key this process did not create, as on every later start.
+    _swap_in(path, "k" * 32)
+    for expected in ([str(path)], []):
+        assert credstore._install_key() == b"k" * 32
+        assert _targets(calls) == expected
+
+
 def test_posix_once_still_chmods_every_time(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "name", "posix")
     chmods = []

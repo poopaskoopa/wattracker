@@ -43,12 +43,17 @@ The lockdown is best-effort and never crashes the app: if `icacls` is missing or
 fails (e.g. a filesystem that does not support ACLs), the failure is logged at
 debug and startup continues, mirroring the existing chmod-can-fail contract.
 
-Each restriction costs at least four `icacls` processes, so the checks that run
-on every database connection and config load apply it once per file per process.
+Each restriction starts several `icacls` processes: four for a path that is
+already clean, three to five for one that other accounts can reach, and two for
+a non-ASCII path, which is reset without a probe. So the checks that run on every
+database connection and config load apply it once per file per process.
 It is applied again when the path names a different file (by file ID), when the
 last attempt did not fully succeed, and always right after the app writes
 `config.json`, a backup or a key. An ACL that something else widens on an
-unchanged file while the app runs is corrected at the next start.
+unchanged file while the app runs is not looked at again until the next start. A
+file moved into the data folder by hand while the app runs can also keep its old
+permissions until a restart. The database and `config.json` are the exceptions: a
+replacement is noticed and restricted the next time the app opens it.
 
 `icacls.exe` is named by **absolute path**, built from `%SystemRoot%`
 (`config._icacls_path`). Passing a list to `subprocess.run` reaches
