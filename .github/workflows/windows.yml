@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# PowerShell ignores a native command's exit code, and the runner checks only
+# the last one. So every multi-line pwsh step starts by setting
+# $PSNativeCommandUseErrorActionPreference, which makes any failing command stop
+# the step (#577). Windows PowerShell 5.1 (`shell: powershell`) has no such
+# setting. tests/test_windows_installer.py enforces this.
 jobs:
   test:
     # Still gated, but no longer for the original reason. The full suite runs on
@@ -56,6 +61,7 @@ jobs:
       - name: Install test dependencies
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --disable-pip-version-check --upgrade pip
           python -m pip install --disable-pip-version-check -e ".[dev,ble,connector,webview]"
 
@@ -87,6 +93,7 @@ jobs:
       - name: Install build and test dependencies
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --disable-pip-version-check --upgrade pip
           # connector and webview are the frozen connector's own halves: the
           # websockets client it dials the server with, and the ctypes WebView
@@ -98,6 +105,7 @@ jobs:
       - name: Install pinned Inno Setup compiler
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $innoVersion = "6.7.3"
           $expectedInnoSha256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
           $innoInstaller = Join-Path $env:RUNNER_TEMP "innosetup-$innoVersion.exe"
@@ -144,6 +152,7 @@ jobs:
       - name: Build wheel and installed smoke
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m build --wheel
           $smoke = Join-Path $env:RUNNER_TEMP "wheel-smoke"
           python -m venv $smoke
@@ -154,6 +163,7 @@ jobs:
       - name: Build onedir and smoke
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m PyInstaller --clean --noconfirm packaging\wattracker.spec
           powershell -File packaging\smoke_frozen.ps1 -Executable dist\wattracker\wattracker.exe
           $version = python packaging\_version.py
@@ -188,6 +198,7 @@ jobs:
       - name: Build frozen connector and smoke
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m PyInstaller --clean --noconfirm packaging\wattracker-connector.spec
           if (-not (Test-Path -LiteralPath "dist\WattrackerConnector.exe")) {
             throw "Frozen connector was not produced"
@@ -199,6 +210,7 @@ jobs:
         name: Assert the build produced an installer and a connector
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $exe = @(Get-ChildItem dist\*-unsigned-setup.exe -ErrorAction SilentlyContinue)
           $connector = @(Get-ChildItem dist\WattrackerConnector.exe -ErrorAction SilentlyContinue)
           Write-Host "installer(s): $($exe.Count), connector(s): $($connector.Count)"
