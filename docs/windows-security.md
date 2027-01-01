@@ -40,16 +40,20 @@ account read the session secret and password hashes. The default
 the relocated-directory gap.
 
 The lockdown is best-effort and never crashes the app: if `icacls` is missing or
-fails (e.g. a filesystem that does not support ACLs), the failure is logged at
-debug and startup continues, mirroring the existing chmod-can-fail contract.
+fails (e.g. a filesystem that does not support ACLs), startup continues, mirroring
+the existing chmod-can-fail contract. A warning says once per file, for as long as the
+app runs, that other people who use the computer may be able to read it. It goes where
+the app's other warnings go: the console, or `connector.log` for the connector. The
+packaged desktop window has neither. The `icacls` error itself is logged at debug.
 
 Each restriction starts several `icacls` processes: four for a path that is
 already clean, three to five for one that other accounts can reach, and two for
 a non-ASCII path, which is reset without a probe. So the checks that run on every
 database connection and config load apply it once per file per process.
 It is applied again when the path names a different file (by file ID), at the next
-use once a minute has passed since an attempt that did not fully succeed, and
-always right after the app writes `config.json`, a backup or a key. An ACL that something else widens on an
+use after an attempt that did not fully succeed (after two in a row, at the next use
+once a minute has passed), and always right after the app writes `config.json`, a
+backup or a key. An ACL that something else widens on an
 unchanged file while the app runs is not looked at again until the next start. A
 file moved into the data folder by hand while the app runs can also keep its old
 permissions until a restart. The database and `config.json` are the exceptions: a
@@ -65,8 +69,9 @@ The database's `-wal` and `-shm` files are covered in one of two ways:
   the app leaves an empty `-wal` and the `-shm` beside such a database when it
   closes it. The same applies if the data folder itself could not be restricted.
 
-If Windows refuses, the app carries on. It tries the same file again on the first
-connection after a minute, and a replaced file at once.
+If Windows refuses, the app carries on and tries again on the next connection. After
+a second refusal in a row it leaves that file alone for a minute at a time. A replaced
+file is tried at once.
 Windows checks access when a file is opened, so a program that already has a file
 open keeps the access it has.
 

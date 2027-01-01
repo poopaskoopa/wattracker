@@ -1451,6 +1451,17 @@ def test_windows_any_other_leftover_still_stops_the_restore(
     )
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_windows_an_empty_wal_must_be_a_regular_file(monkeypatch, capsys):
+    monkeypatch.setattr(os, "name", "nt")
+    chosen = _remove_live_db()
+    side = db_path() + "-wal"
+    os.mkfifo(side)  # its size is 0, as is that of a folder on Windows
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == _sidecars_found(os.path.basename(side))
+    assert not os.path.exists(db_path())
+
+
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
 def test_broken_symlink_sidecar_stops_the_restore_and_is_kept(tmp_path, capsys):
     chosen = _remove_live_db()

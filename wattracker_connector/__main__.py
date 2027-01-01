@@ -193,6 +193,9 @@ class _OwnerOnlyRotatingFileHandler(
 
     def _open(self):
         stream = super()._open()
+        # A refusal is logged, through this very handler: without a stream it
+        # would open the file again.
+        self.stream = stream
         _restrict(self.baseFilename, 0o600, is_dir=False)
         return stream
 

@@ -446,8 +446,7 @@ def test_windows_warns_when_the_reset_outlives_the_grant(
     /reset restores the inherited default and the grant is what narrows it
     again, so a reset that lands followed by a grant that does not leaves the
     path carrying whatever its parent grants - worse than never having been
-    touched. Every other failure here is best-effort and debug-level. This one
-    is not: a silent no-op is precisely how the original unrestricted-acl
+    touched. So it has words of its own: a silent no-op is precisely how the original unrestricted-acl
     finding survived long enough to need a security review.
     """
     monkeypatch.setattr(os, "name", "nt")
@@ -469,34 +468,92 @@ def test_windows_warns_when_the_reset_outlives_the_grant(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     with caplog.at_level(logging.WARNING, logger=config._log.name):
-        config._restrict(str(d), 0o700, is_dir=True)  # must not raise
+        for _ in range(3):
+            config._restrict(str(d), 0o700, is_dir=True)  # must not raise
 
     assert [r.levelname for r in caplog.records] == ["WARNING"]
     assert str(d) in caplog.records[0].getMessage()
+    assert "now has the permissions of the folder" in caplog.records[0].getMessage()
 
 
-def test_windows_a_failure_that_changed_nothing_stays_quiet(
+def test_windows_a_refusal_is_reported_once_per_file(tmp_path, monkeypatch, caplog):
+    """In plain words, and not on every attempt: some volumes always refuse."""
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(getpass, "getuser", lambda: "alice")
+    _refuse_everything(monkeypatch)
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    with caplog.at_level(logging.WARNING, logger=config._log.name):
+        for _ in range(3):
+            config._restrict(str(f), 0o600, once=True)
+            config._restrict(str(f), 0o600)
+        (record,) = caplog.records
+        assert record.levelname == "WARNING" and record.exc_info is None
+        assert record.getMessage() == (
+            f"Could not limit {f} to your Windows account. Other people who use "
+            "this computer may be able to read it. If it is on a drive that does "
+            "not support Windows file permissions, move it to one that does."
+        )
+        _swap_in(f)
+        for _ in range(3):
+            config._restrict(str(f), 0o600)
+    assert len(caplog.records) == 2
+
+
+def test_windows_a_refusal_without_a_file_id_is_reported_once(
     tmp_path, monkeypatch, caplog
 ):
-    """Both spawns failing is the ordinary no-op, not the loud one.
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(config, "_file_identity", lambda path: None)
+    _refuse_everything(monkeypatch)
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    with caplog.at_level(logging.WARNING, logger=config._log.name):
+        for _ in range(3):
+            config._restrict(str(f), 0o600, once=True)
+    assert len(caplog.records) == 1
 
-    A missing icacls or a path already gone fails both calls and leaves the
-    acl exactly as it was found. Warning about that would teach the reader to
-    ignore the warning that does mean something.
-    """
+
+def test_windows_a_widened_acl_is_reported_after_an_ordinary_refusal(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    with caplog.at_level(logging.WARNING, logger=config._log.name):
+        _refuse_everything(monkeypatch)
+        config._restrict(str(f), 0o600)
+
+        def out(argv):
+            if "/grant:r" in argv:
+                raise subprocess.CalledProcessError(5, argv)
+            return _findsid_match(str(f))
+
+        _capture_run(monkeypatch, stdout=out)
+        config._restrict(str(f), 0o600)
+        _refuse_everything(monkeypatch)
+        config._restrict(str(f), 0o600)
+    first, second = (r.getMessage() for r in caplog.records)
+    assert "permissions of the folder" not in first
+    assert "permissions of the folder" in second
+
+
+def test_windows_a_file_that_is_gone_is_not_reported(tmp_path, monkeypatch, caplog):
+    """SQLite deletes its sidecars, which can be while icacls looks at one."""
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setattr(getpass, "getuser", lambda: "alice")
     monkeypatch.setenv("SystemRoot", FAKE_SYSTEM_ROOT)
 
-    def missing(argv, *a, **k):
-        raise FileNotFoundError("icacls not found")
+    f = tmp_path / "wt.db-wal"
+    f.write_text("x")
 
-    monkeypatch.setattr(subprocess, "run", missing)
+    def gone(argv, *a, **k):
+        f.unlink(missing_ok=True)
+        raise subprocess.CalledProcessError(2, argv)
 
-    d = tmp_path / "datadir"
-    d.mkdir()
+    monkeypatch.setattr(subprocess, "run", gone)
     with caplog.at_level(logging.WARNING, logger=config._log.name):
-        config._restrict(str(d), 0o700, is_dir=True)  # must not raise
+        config._restrict(str(f), 0o600)  # must not raise
 
     assert caplog.records == []
 
@@ -1186,6 +1243,8 @@ def test_windows_a_refused_relocated_file_is_retried_on_connect(
     db.connect().close()
     everything = _files(nt_relocated)
     assert _targets(calls) == (everything if refused else [path])
+    db.connect().close()
+    assert _targets(calls) == [path]
     for _ in range(3):
         db.connect().close()
     assert calls == []
@@ -1409,6 +1468,30 @@ def test_windows_a_late_commit_that_cannot_be_folded_does_not_fail_the_close(
     assert os.path.getsize(f"{nt_relocated}-wal") > 0
 
 
+def test_windows_a_missing_database_is_not_created_to_fold_a_wal(tmp_path):
+    from wattracker import db
+
+    path, wal = str(tmp_path / "wt.db"), tmp_path / "wt.db-wal"
+    wal.write_bytes(b"x" * 100)
+    db._fold_late_commit(path, config._file_identity(str(wal)))
+    assert not os.path.exists(path)
+    assert wal.read_bytes() == b"x" * 100
+
+
+def test_windows_folding_a_late_commit_does_not_wait_for_a_lock(tmp_path):
+    from wattracker import db
+
+    path = str(tmp_path / "wt.db")
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("PRAGMA locking_mode=EXCLUSIVE")
+        other.execute("PRAGMA journal_mode=WAL")
+        other.execute("CREATE TABLE t (x)")  # and keeps its lock
+        assert os.path.getsize(path + "-wal") > 0
+        started = time.monotonic()
+        db._fold_late_commit(path, config._file_identity(path))
+        assert time.monotonic() - started < 2  # sqlite3 waits 5 s by default
+
+
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_windows_a_close_may_be_interrupted_by_another_on_the_same_thread(
     nt_relocated, monkeypatch, when
@@ -1614,18 +1697,19 @@ def test_windows_connecting_retries_while_the_data_dir_is_refused(
         return FINDSID_NO_MATCH
 
     calls = _capture_run(monkeypatch, stdout=out)
-    for _ in range(3):
+    both = [str(nt_data_dir), str(nt_data_dir / "wattracker.db")]
+    db.connect().close()
+    assert _targets(calls) == both
+    for _ in range(2):
         db.connect().close()
-        assert _targets(calls) == [
-            str(nt_data_dir), str(nt_data_dir / "wattracker.db")
-        ]
+        assert _targets(calls) == both
         db.connect().close()
         assert calls == []
         wait()
 
     failing[0] = False
     db.connect().close()
-    assert _targets(calls) == [str(nt_data_dir), str(nt_data_dir / "wattracker.db")]
+    assert _targets(calls) == both
 
 
 def test_windows_data_dir_spelling_does_not_hide_a_replaced_database(
@@ -1739,7 +1823,9 @@ def test_windows_a_failed_attempt_is_retried(
         return _findsid_match(str(f))
 
     calls = _capture_run(monkeypatch, stdout=out)
-    for _ in range(2):
+    assert config._restrict(str(f), 0o600, once=True) is False
+    assert _targets(calls) == [str(f)]
+    for _ in range(2):  # the second in a row starts the wait, as does the third
         assert config._restrict(str(f), 0o600, once=True) is False
         assert _targets(calls) == [str(f)]
         wait(config._ACL_RETRY_AFTER - 1)
@@ -1762,12 +1848,36 @@ def _refuse_everything(monkeypatch):
     monkeypatch.setattr(subprocess, "run", refuse)
 
 
-def test_windows_a_replaced_file_does_not_wait_for_the_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("between", ["success", "replaced"])
+def test_windows_only_failures_in_a_row_start_the_wait(
+    tmp_path, monkeypatch, between
+):
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "config.json"
     f.write_text("x")
     _refuse_everything(monkeypatch)
     config._restrict(str(f), 0o600, once=True)
+    if between == "success":
+        _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+        config._restrict(str(f), 0o600, once=True)
+        _refuse_everything(monkeypatch)
+        config._restrict(str(f), 0o600)
+    else:
+        _swap_in(f)
+        config._restrict(str(f), 0o600, once=True)
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    assert config._restrict(str(f), 0o600, once=True) is True
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_replaced_file_does_not_wait_for_the_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    _refuse_everything(monkeypatch)
+    for _ in range(2):
+        config._restrict(str(f), 0o600, once=True)
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
@@ -1784,7 +1894,8 @@ def test_windows_a_write_does_not_wait_and_its_success_ends_the_wait(
     f = tmp_path / "config.json"
     f.write_text("x")
     _refuse_everything(monkeypatch)
-    config._restrict(str(f), 0o600, once=True)
+    for _ in range(2):
+        config._restrict(str(f), 0o600, once=True)
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600)
@@ -1794,10 +1905,10 @@ def test_windows_a_write_does_not_wait_and_its_success_ends_the_wait(
     assert str(f) not in config._acl_refused
 
 
-def test_windows_a_hanging_icacls_holds_up_one_thread_once(
+def test_windows_a_hanging_icacls_is_tried_twice_for_any_number_of_threads(
     nt_relocated, monkeypatch
 ):
-    """The others wait for that attempt, and then do not make their own."""
+    """The others wait for those attempts, and then do not make their own."""
     from wattracker import db
 
     with closing(sqlite3.connect(nt_relocated)) as conn:
@@ -1819,12 +1930,10 @@ def test_windows_a_hanging_icacls_holds_up_one_thread_once(
     for thread in threads:
         thread.join()
 
-    assert len(db_calls) == 3  # one probe, one reset, one grant
+    assert len(db_calls) == 2 * 3  # a probe, a reset and a grant each
 
 
-def test_windows_a_later_failure_forgets_an_earlier_success(
-    tmp_path, monkeypatch, wait
-):
+def test_windows_a_later_failure_forgets_an_earlier_success(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "config.json"
     f.write_text("x")
@@ -1833,14 +1942,13 @@ def test_windows_a_later_failure_forgets_an_earlier_success(
 
     _refuse_everything(monkeypatch)
     config._restrict(str(f), 0o600)
-    wait()
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
     assert _targets(calls) == [str(f)]
 
 
-def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch, wait):
+def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.delenv("USERNAME", raising=False)
     f = tmp_path / "config.json"
@@ -1851,7 +1959,6 @@ def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch, wait):
     assert calls == []
 
     monkeypatch.setattr(getpass, "getuser", lambda: "alice")
-    wait()
     config._restrict(str(f), 0o600, once=True)
     assert _targets(calls) == [str(f)]
 
@@ -1883,7 +1990,7 @@ def test_windows_a_file_swapped_during_the_grant_is_not_remembered(
 
 @pytest.mark.parametrize("first_ok", [True, False])
 def test_windows_overlapping_attempts_never_hide_a_failure(
-    tmp_path, monkeypatch, wait, first_ok
+    tmp_path, monkeypatch, first_ok
 ):
     """Two threads can restrict one path at once, and one can undo the other.
 
@@ -1908,7 +2015,6 @@ def test_windows_overlapping_attempts_never_hide_a_failure(
     _capture_run(monkeypatch, stdout=out)
     config._restrict(str(f), 0o600, once=True)
     assert len(grants) == 2
-    wait()
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
@@ -1954,7 +2060,8 @@ def test_windows_a_file_without_an_id_is_always_restricted(tmp_path, monkeypatch
     f.write_text("x")
     monkeypatch.setattr(config, "_file_identity", lambda path: None)
     _refuse_everything(monkeypatch)
-    config._restrict(str(f), 0o600, once=True)
+    for _ in range(2):
+        config._restrict(str(f), 0o600, once=True)
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     for _ in range(2):
