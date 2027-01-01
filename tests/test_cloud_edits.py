@@ -11,6 +11,7 @@ from wattracker.cloud.edits import (
     EditQueueFull,
     _PAYLOAD_LIMIT,
     _serialized_size,
+    drop_revoked_submitter,
     edit_queue_key,
 )
 from wattracker.cloud.limits import (
@@ -548,6 +549,194 @@ def test_pull_device_resolution_failure_returns_public_unavailable(deployment, m
     assert response.status_code == 503
     assert response.json() == {"detail": PUBLIC_UNAVAILABLE_DETAIL}
     assert response.headers["retry-after"] == "300"
+
+
+def _change_device_after_first_resolve(deployment, monkeypatch, device, change):
+    """Run ``change`` just after the pull's first lookup of ``device`` returns."""
+    resolve = deployment.state.credentials.resolve_device
+    lookups = []
+
+    def changing(credential_id):
+        found = resolve(credential_id)
+        if credential_id == device.credential_id:
+            lookups.append(found)
+            if len(lookups) == 1:
+                change()
+        return found
+
+    monkeypatch.setattr(deployment.state.credentials, "resolve_device", changing)
+    return lookups
+
+
+def _revoke(deployment, writer, device, *, cleanup=False):
+    assert deployment.state.credentials.revoke_device_in_scope(
+        device.credential_id, writer.namespace, "scope"
+    ) is True
+    if cleanup:
+        drop_revoked_submitter(
+            deployment.backend, writer.namespace, "scope", device.credential_id,
+            clock=deployment.clock,
+        )
+
+
+@pytest.mark.parametrize("change", ["revoke", "withdraw"])
+def test_pull_rechecks_every_edit_of_a_device_changed_mid_pull(deployment, monkeypatch, change):
+    writer = _rider(deployment)
+    device, private = _device(deployment, writer)
+    _grant(deployment, writer, device, True, "grant")
+    ids = [f"{index:032x}" for index in range(1, 6)]
+    for activity_id, edit_id in enumerate(ids, start=1):
+        _activity(deployment, writer, activity_id)
+        assert _submit(deployment, device, private, edit_id, activity_id).status_code == 202
+
+    def apply_change():
+        if change == "revoke":
+            _revoke(deployment, writer, device)
+        else:
+            assert _grant(deployment, writer, device, False, "withdraw").status_code == 200
+
+    lookups = _change_device_after_first_resolve(deployment, monkeypatch, device, apply_change)
+    response = _pull(deployment, writer)
+    assert lookups[0] is not None and lookups[0].has_capability("annotate")
+    assert response.status_code == 200
+    assert response.json() == {"edits": []}
+
+    # Settled, not parked: nothing is left to deliver or to fill the queue.
+    row = deployment.backend.read(EDIT_QUEUE_KIND, edit_queue_key(writer.namespace, "scope"))
+    assert row["pending"] == []
+    assert sorted((item["edit_id"], item["status"]) for item in row["settled"]) == [
+        (edit_id, "rejected") for edit_id in ids
+    ]
+    assert _pull(deployment, writer, nonce="pull-again").json() == {"edits": []}
+
+
+@pytest.mark.parametrize("cleanup_during_pull", [False, True])
+def test_pull_recheck_leaves_other_devices_edits_alone(
+    deployment, monkeypatch, cleanup_during_pull,
+):
+    writer = _rider(deployment)
+    revoked, revoked_key = _device(deployment, writer)
+    valid, valid_key = _device(deployment, writer)
+    _grant(deployment, writer, revoked, True, "grant-revoked")
+    _grant(deployment, writer, valid, True, "grant-valid")
+    for activity_id in range(1, 6):
+        _activity(deployment, writer, activity_id)
+    for activity_id, edit, device, key in (
+        (1, "a", revoked, revoked_key), (2, "b", valid, valid_key),
+        (3, "c", revoked, revoked_key), (4, "d", valid, valid_key),
+        (5, "e", revoked, revoked_key),
+    ):
+        assert _submit(deployment, device, key, edit * 32, activity_id).status_code == 202
+
+    if cleanup_during_pull:
+        # The revoke route's own cleanup lands between the pull's update and
+        # its second lookup.
+        original = deployment.backend.update
+        updates = []
+
+        def update_then_revoke(kind, key, transform):
+            stored = original(kind, key, transform)
+            if kind == EDIT_QUEUE_KIND and not updates:
+                updates.append(kind)
+                _revoke(deployment, writer, revoked, cleanup=True)
+            return stored
+
+        monkeypatch.setattr(deployment.backend, "update", update_then_revoke)
+    else:
+        _change_device_after_first_resolve(
+            deployment, monkeypatch, revoked, lambda: _revoke(deployment, writer, revoked),
+        )
+
+    response = _pull(deployment, writer)
+    assert [item["edit_id"] for item in response.json()["edits"]] == ["b" * 32, "d" * 32]
+    assert "submitted_by" not in response.text
+    row = deployment.backend.read(EDIT_QUEUE_KIND, edit_queue_key(writer.namespace, "scope"))
+    assert [item["edit_id"] for item in row["pending"]] == ["b" * 32, "d" * 32]
+    assert [(item["edit_id"], item["status"]) for item in row["settled"]] == (
+        [] if cleanup_during_pull
+        else [("a" * 32, "rejected"), ("c" * 32, "rejected"), ("e" * 32, "rejected")]
+    )
+
+    # The delivered edits still acknowledge normally.
+    ack = json.dumps({"results": [
+        {"edit_id": "b" * 32, "status": "applied"}, {"edit_id": "d" * 32, "status": "applied"},
+    ]}, separators=(",", ":")).encode()
+    acked = _writer_request(deployment, writer, "POST", "/api/v1/edits/ack",
+                            nonce="ack", idem="edit-ack", body=ack)
+    assert acked.json() == {"acked": 2}
+
+
+def test_pull_recheck_resolution_failure_is_503_and_keeps_edits(deployment, monkeypatch):
+    writer = _rider(deployment)
+    device, private = _device(deployment, writer)
+    _grant(deployment, writer, device, True, "grant")
+    for activity_id, edit in ((1, "a"), (2, "b")):
+        _activity(deployment, writer, activity_id)
+        assert _submit(deployment, device, private, edit * 32, activity_id).status_code == 202
+    resolve = deployment.state.credentials.resolve_device
+    lookups = []
+
+    def fails_second_time(credential_id):
+        lookups.append(credential_id)
+        if len(lookups) == 2:
+            raise RuntimeError("transient credential backend failure")
+        return resolve(credential_id)
+
+    monkeypatch.setattr(deployment.state.credentials, "resolve_device", fails_second_time)
+    response = _pull(deployment, writer)
+    assert response.status_code == 503
+    assert response.json() == {"detail": PUBLIC_UNAVAILABLE_DETAIL}
+    assert response.headers["retry-after"] == "300"
+    row = deployment.backend.read(EDIT_QUEUE_KIND, edit_queue_key(writer.namespace, "scope"))
+    assert [item["edit_id"] for item in row["pending"]] == ["a" * 32, "b" * 32]
+    assert row["settled"] == []
+
+    retried = _pull(deployment, writer, nonce="pull-retry")
+    assert [item["edit_id"] for item in retried.json()["edits"]] == ["a" * 32, "b" * 32]
+
+
+def test_pull_recheck_update_failure_is_503_and_never_delivers(deployment, monkeypatch):
+    writer = _rider(deployment)
+    device, private = _device(deployment, writer)
+    _grant(deployment, writer, device, True, "grant")
+    _activity(deployment, writer, 1)
+    assert _submit(deployment, device, private).status_code == 202
+    _change_device_after_first_resolve(
+        deployment, monkeypatch, device, lambda: _revoke(deployment, writer, device),
+    )
+    original = deployment.backend.update
+    updates = []
+
+    def fails_second_time(kind, key, transform):
+        if kind == EDIT_QUEUE_KIND:
+            updates.append(kind)
+            if len(updates) == 2:
+                raise SecurityStateUnavailable("etag conflict")
+        return original(kind, key, transform)
+
+    monkeypatch.setattr(deployment.backend, "update", fails_second_time)
+    response = _pull(deployment, writer)
+    assert response.status_code == 503
+    assert response.json() == {"detail": PUBLIC_UNAVAILABLE_DETAIL}
+
+    assert _pull(deployment, writer, nonce="pull-retry").json() == {"edits": []}
+    row = deployment.backend.read(EDIT_QUEUE_KIND, edit_queue_key(writer.namespace, "scope"))
+    assert row["pending"] == []
+    assert [item["status"] for item in row["settled"]] == ["rejected"]
+
+
+@pytest.mark.parametrize("pending", [None, 7])
+def test_pull_of_a_corrupt_pending_value_is_public_unavailable(deployment, pending):
+    writer = _rider(deployment)
+    key = edit_queue_key(writer.namespace, "scope")
+    row = {"namespace": writer.namespace, "local_user_scope": "scope",
+           "pending": pending, "settled": []}
+    deployment.backend.write(EDIT_QUEUE_KIND, key, row)
+    response = _pull(deployment, writer)
+    assert response.status_code == 503
+    assert response.json() == {"detail": PUBLIC_UNAVAILABLE_DETAIL}
+    assert response.headers["retry-after"] == "300"
+    assert deployment.backend.read(EDIT_QUEUE_KIND, key) == row
 
 
 def test_pull_rejects_device_in_same_namespace_with_different_scope(deployment):
