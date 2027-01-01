@@ -16,7 +16,8 @@ the last ``WINDOW_DAYS`` of rides and return an FTP estimate, a confidence in
    a line fitted through the baseline, or, when its rides are too alike in
    power to fit one, baseline blocks within ``HR_MATCH_TOLERANCE_W``.
    Lower HR for the same power means more aerobic power, and so does less HR
-   drift (aerobic decoupling) on long steady rides. Rides with no HR are
+   drift (aerobic decoupling) on long steady rides: drift changes the size of a
+   move, and one it leaves too small to count holds. Rides with no HR are
    skipped, but HR that was recorded and is unusable is never read as a rider
    without HR; a ride more than ``HR_IMPLAUSIBLE_BPM`` off its prediction is left
    out as a sensor fault or illness, and one well above it but inside that
@@ -524,6 +525,8 @@ def hr_efficiency_signal(
     that limit is anomalous: it counts at ``HR_ANOMALY_WEIGHT`` and never
     toward the rides that must agree on a direction. A mean offset that rounds
     to 0 bpm is neutral, and so is one the clean rides do not show on their own.
+    HR drift then adjusts the size of the move; direction, agreement and the
+    ``HR_MAX_SHIFT`` cap are judged again on what is left.
 
     The offset is always bpm at matched power. When the baseline gives no
     usable line, recent blocks with no baseline block near their power are left
@@ -690,7 +693,6 @@ def hr_efficiency_signal(
     # relative to the other recent rides. Matching blocks without a fitted line
     # is the weaker comparison.
     conf_scale = (1.0 if slope is not None else 0.8) * clean / float(total)
-    shift = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, shift))
     n_recent = sum(len(r[1]) for r in supporting)
     conf = 0.6 * conf_scale * min(1.0, n_recent / 12.0) * min(1.0, n_base / 12.0)
 
@@ -727,31 +729,76 @@ def hr_efficiency_signal(
                       f"{clean} rides with normal heart rate point that way; "
                       f"holding{notes}.", rides=total, agreeing=agreeing)
 
-    nudge = 0.0
-    dec_note = ""
-    recent_dec = [(r[2], _discount(r)) for r in kept if r[2] is not None]
-    # Decoupling adjusts the size of a move heart rate already points to; it
-    # never sets the direction alone (no move when heart rate is the same).
-    if base_dec and recent_dec and shift != 0:
+    def _after_drift(rides, offset: float, move: float) -> tuple:
+        """(bpm offset left, final shift, nudge, drift or None): ``move`` capped
+        and adjusted for these rides' HR drift. The offset shrinks or grows in
+        step with the move."""
+        # Capped before the nudge too: drift never makes up for the part of a
+        # move the cap took off.
+        capped = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, move))
+        recent = [(r[2], _discount(r)) for r in rides if r[2] is not None]
+        if not base_dec or not recent:
+            return offset, capped, 0.0, None
         # Heat or illness raises drift too, so an anomalous ride's drift is
         # discounted like its heart rate. The mean alone would not do it: with
         # only anomalous rides the discount cancels out, so the nudge is also
         # scaled by the share of the evidence left after discounting.
-        dec_weights = [w for _, w in recent_dec]
-        drift = float(np.average([d for d, _ in recent_dec], weights=dec_weights))
-        improvement = float(np.mean(base_dec)) - drift
-        nudge = max(-DECOUPLING_MAX_NUDGE,
-                    min(DECOUPLING_MAX_NUDGE, DECOUPLING_GAIN * improvement))
-        nudge *= sum(dec_weights) / len(dec_weights)
+        weights = [w for _, w in recent]
+        drift = float(np.average([d for d, _ in recent], weights=weights))
+        nudge = DECOUPLING_GAIN * (float(np.mean(base_dec)) - drift)
+        nudge = max(-DECOUPLING_MAX_NUDGE, min(DECOUPLING_MAX_NUDGE, nudge))
+        nudge *= sum(weights) / len(weights)
         # Nor may it flip the direction heart rate points: at most it cancels.
-        if (shift + nudge) * shift < 0:
-            nudge = -shift
-        if abs(improvement) >= 0.5:
-            dec_note = (f"; HR drift on long steady rides "
-                        f"{drift:.1f}% vs "
-                        f"{float(np.mean(base_dec)):.1f}% before")
-    est = current * (1.0 + shift + nudge)
-    pct = f" ({(shift + nudge) * 100:+.1f}%)" if abs(shift + nudge) >= 0.0005 else ""
+        if (move + nudge) * move < 0:
+            nudge = -move
+        final = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, capped + nudge))
+        return offset * (1.0 + nudge / move), final, nudge, drift
+
+    dec_note = ""
+    # Drift adjusts the size of a move heart rate already points to; it never
+    # sets the direction alone (no move when heart rate is the same). What is
+    # left is held to the same bars as the move was: outside the neutral bands,
+    # also for the clean rides on their own drift, and with enough of them
+    # still pointing that way.
+    if shift != 0:
+        left_resid, final, _, drift = _after_drift(kept, mean_resid, shift)
+        clean_left, clean_final, clean_nudge, _ = _after_drift(
+            supporting, clean_resid, clean_shift)
+        if drift is not None:
+            before = float(np.mean(base_dec))
+            if abs(before - drift) >= 0.5:
+                dec_note = (f"; HR drift on long steady rides "
+                            f"{drift:.1f}% vs {before:.1f}% before")
+
+        def _still_points(r) -> bool:
+            resid = r[3] + clean_left - clean_resid
+            move = r[4] + clean_nudge
+            return (_points(r) and abs(resid) >= HR_POINT_MIN_BPM
+                    and resid * mean_resid > 0 and move * shift > 0
+                    and abs(move) >= min_shift)
+
+        less_more = "less" if shift < 0 else "more"
+        agreeing = sum(1 for r in supporting if _still_points(r))
+        held = None
+        if abs(left_resid) < HR_NEUTRAL_BPM or abs(final) < min_shift:
+            held = (f"with {less_more} HR drift on long steady rides that is "
+                    f"too small to count")
+        elif (abs(clean_left) < HR_NEUTRAL_BPM
+              or abs(clean_final) < min_shift):
+            held = (f"with {less_more} HR drift on long steady rides that is "
+                    f"too small to count on the {clean} rides with normal "
+                    f"heart rate")
+        elif agreeing < MIN_AGREEING_RIDES:
+            held = (f"allowing for HR drift only {agreeing} of the {clean} "
+                    f"rides with normal heart rate point that way")
+        if held:
+            return Signal("hr_efficiency", float(current), 0.5 * conf,
+                          f"Heart rate: {detail}, but {held}; "
+                          f"holding{dec_note}{notes}.", rides=total,
+                          agreeing=agreeing)
+        shift = final
+    est = current * (1.0 + shift)
+    pct = f" ({shift * 100:+.1f}%)" if abs(shift) >= 0.0005 else ""
     return Signal("hr_efficiency", est, conf,
                   f"Heart rate: {detail}{pct}{dec_note}{notes}.", rides=total,
                   agreeing=agreeing)

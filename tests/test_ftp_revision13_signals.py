@@ -662,6 +662,125 @@ def test_an_anomalous_ride_counts_a_fifth_when_the_others_agree(base, bpm, sign)
     assert "1 ride with unusually high heart rate" in sig.reason
 
 
+# ------------------------------------------------ after the drift adjustment
+def _halves(days, first, second, rpe=8, watts=165):
+    """An hour whose heart rate steps down (or up) after 1,950 s, the middle
+    of what follows the warm-up."""
+    return _with_hr(_r(days, watts, first, rpe), [first] * 1950 + [second] * 1650)
+
+
+def _drifting_base(base, drift):
+    return [_with_hr(r, [h + drift * (t / 3600 - 0.5)
+                         for t, h in enumerate(r.heartrate)]) for r in base()]
+
+
+def _assert_drift_hold(est, agreeing=None):
+    assert _hr(est).estimate == CURRENT
+    assert "holding" in _hr(est).reason and "%)" not in _hr(est).reason
+    if agreeing is not None:
+        assert _hr(est).agreeing == agreeing
+    _assert_held(est)
+
+
+@_direction_paths
+@pytest.mark.parametrize("third", [None, 141])
+def test_an_anomalous_ride_does_not_replace_what_drift_took_away(base, third):
+    """Two rides' higher heart rate is offset by their own falling drift: no
+    drop, and a third ride 11 bpm up does not make it one."""
+    est = _estimate(base() + [_halves(1, 135, 128), _halves(2, 135, 128),
+                              _r(3, 165, third)])
+    _assert_drift_hold(est)
+    assert "less HR drift" in _hr(est).reason
+
+
+@_direction_paths
+@pytest.mark.parametrize("third", [None, 141])
+def test_clean_rides_that_still_point_down_after_drift_drop(base, third):
+    """The control: the same drift on rides 3 bpm higher leaves enough."""
+    est = _estimate(base() + [_halves(1, 138, 131), _halves(2, 138, 131),
+                              _r(3, 165, third)])
+    hr = _hr(est)
+    assert hr.estimate < CURRENT and hr.agreeing == 2
+    assert "HR drift on long steady rides" in hr.reason
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
+@_direction_paths
+def test_a_move_drift_leaves_too_small_to_count_holds(base):
+    """All rides clean: what is left is under 1 bpm, or 0.3% per heartbeat."""
+    bpm = 133 if base is _DIRECTION_BASE["matched power"] else 132
+    est = _estimate(_drifting_base(base, 14) + _harder(bpm))
+    _assert_drift_hold(est)
+    assert "too small to count" in _hr(est).reason
+
+
+def test_an_anomalous_rides_own_drift_does_not_stand_in_for_the_clean_rides():
+    """Judged on their own drift the clean rides hold, whatever the third
+    ride's drift would have left them."""
+    base = _drifting_base(_DIRECTION_BASE["matched power"], 8)
+    est = _estimate(base + _harder(132.25, (1, 2)) + [_r(3, 165, 141, None, 14)])
+    _assert_drift_hold(est)
+    assert "on the 2 rides with normal heart rate" in _hr(est).reason
+
+
+def test_drift_can_leave_watts_per_heartbeat_too_small_to_count():
+    """Still over 1 bpm higher, but on 4 W more that is under 0.3%."""
+    base = _DIRECTION_BASE["matched power"]
+    rides = _harder(133.7, (1, 2), 169)
+    assert _estimate(base() + rides).proposed_ftp == 233
+    _assert_drift_hold(_estimate(_drifting_base(base, 2) + rides))
+
+
+def test_all_the_rides_together_must_also_clear_the_band_after_drift():
+    """The clean rides are still over 1 bpm lower; with the anomalous ride the
+    average no longer is."""
+    sig = _hr(_estimate([_r(18, 165, 130), _r(1, 167, 127, 2, 7),
+                         _r(2, 165, 128.25, 8, 7), _r(3, 165, 140)]))
+    assert sig.estimate == CURRENT and "too small to count" in sig.reason
+
+
+def test_less_drift_still_reduces_a_capped_move():
+    est = _hr(_estimate(_drifting_base(_DIRECTION_BASE["matched power"], 14)
+                        + _harder(138)))
+    assert est.estimate == pytest.approx(
+        CURRENT * (1 - fe.HR_MAX_SHIFT + fe.DECOUPLING_MAX_NUDGE), abs=0.1)
+
+
+def test_rides_must_still_agree_after_drift():
+    """Under 1 bpm up is a vote, until less drift on both rides outweighs it: then
+    the drop rests on the other ride."""
+    base = _DIRECTION_BASE["fitted line"]
+    rides = [_r(1, 165, 131.3, 8), _r(2, 165, 135.3, 8)]
+    without = _estimate(base() + rides)
+    assert _hr(without).agreeing == 2 and without.proposed_ftp == 233
+    est = _estimate(_drifting_base(base, 14) + rides)
+    _assert_drift_hold(est, agreeing=1)
+    assert "allowing for HR drift only 1 of the 2 rides" in _hr(est).reason
+
+
+@_direction_paths
+def test_drift_does_not_take_a_move_past_the_cap(base):
+    week = _estimate(base() + [_r(d, 165, 122, 5, -14) for d in (1, 2, 3)])
+    if base is _DIRECTION_BASE["matched power"]:
+        assert week.proposed_ftp == 246      # 247 with 1.5% on top of the cap
+    est = _hr(week)
+    assert est.estimate == pytest.approx(CURRENT * (1 + fe.HR_MAX_SHIFT))
+    assert "(+5.0%)" in est.reason and est.agreeing == 3
+
+
+@_direction_paths
+def test_a_raise_still_moves_with_drift(base):
+    """Less drift adds to a raise, more takes from it."""
+    def size(drift):
+        sig = _hr(_estimate(base() + [_r(d, 165, 128, 2, drift)
+                                      for d in (1, 2, 3)]))
+        assert sig.agreeing == 3
+        return sig.estimate
+    assert CURRENT < size(3) < size(0) < size(-3)
+    est = _estimate(base() + [_r(d, 165, 128, 2, 3) for d in (1, 2, 3)])
+    assert est.direction == "up"
+
+
 def test_hr_reason_and_effect_direction_agree():
     """Random fallback weeks: the reason, the estimate and the agreeing rides
     all name the direction of the matched-power offset, or none."""
