@@ -3,6 +3,15 @@ import UIKit
 
 @main
 struct WatTrackerApp: App {
+    init() {
+        // Navigation bars take a UIFont and nothing from SwiftUI's
+        // environment.
+        UINavigationBar.appearance().titleTextAttributes = [
+            .font: Manrope.bold.uiFont(.md),
+            .foregroundColor: UIColor(Palette.textBright),
+        ]
+    }
+
     var body: some Scene {
         WindowGroup {
             AppGate()

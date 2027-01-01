@@ -158,14 +158,16 @@ jobs:
           keystore_dir="$RUNNER_TEMP/keystore"
           (umask 077; mkdir -p "$keystore_dir")
           keystore="$keystore_dir/upload.jks"
-          printf '%s' "$ANDROID_UPLOAD_KEYSTORE_B64" | base64 --decode > "$keystore"
+          (umask 077; printf '%s' "$ANDROID_UPLOAD_KEYSTORE_B64" | base64 --decode > "$keystore")
           chmod 600 "$keystore"
           password_file="$keystore_dir/store.pass"
+          trap 'rm -f "$password_file"' EXIT
           (umask 077; printf '%s' "$ANDROID_UPLOAD_KEYSTORE_PASSWORD" > "$password_file")
           chmod 600 "$password_file"
           # Prove the decode produced a usable keystore before spending the
           # build on it. Output is discarded: only the exit code is the answer.
           keytool -list -keystore "$keystore" -storepass:file "$password_file" > /dev/null
+          rm -f "$password_file"
           echo "ANDROID_UPLOAD_KEYSTORE_FILE=$keystore" >> "$GITHUB_ENV"
 
       # build.gradle.kts reads all four from the environment, and a partial set
@@ -247,6 +249,9 @@ jobs:
           key_dir="$RUNNER_TEMP/play"
           (umask 077; mkdir -p "$key_dir")
           key_path="$key_dir/service-account.json"
+          pem="$key_dir/private.pem"
+          token_cfg="$key_dir/token.cfg"
+          trap 'rm -f "$key_path" "$pem" "$token_cfg"' EXIT
           (umask 077; printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$key_path")
           chmod 600 "$key_path"
           # Read the claims out of the JSON rather than pulling in a Google
@@ -261,7 +266,6 @@ jobs:
             echo "PLAY_SERVICE_ACCOUNT_JSON is not a service-account key." >&2
             exit 1
           fi
-          pem="$key_dir/private.pem"
           (umask 077; printf '%s' "$private_key" > "$pem")
           chmod 600 "$pem"
           # The JWT grant: header, claim set, RS256 signature, base64url with no
@@ -275,10 +279,14 @@ jobs:
             "$client_email" "$scope" "$token_uri" "$iat" "$exp" | b64url)"
           signing_input="$header.$claims"
           signature="$(printf '%s' "$signing_input" | openssl dgst -sha256 -sign "$pem" -binary | b64url)"
+          # Pass the JWT assertion through a 0600 curl config file so it stays
+          # off the process list.
+          (umask 077; printf 'data-urlencode = "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer"\ndata-urlencode = "assertion=%s.%s"\n' \
+            "$signing_input" "$signature" > "$token_cfg")
+          chmod 600 "$token_cfg"
           token="$(curl --silent --show-error --fail \
             --header 'Content-Type: application/x-www-form-urlencoded' \
-            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
-            --data-urlencode "assertion=$signing_input.$signature" \
+            --config "$token_cfg" \
             "$token_uri" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("access_token", ""))')"
           if [ -z "$token" ]; then
             echo "The token endpoint returned no access token." >&2
@@ -292,14 +300,21 @@ jobs:
       #
       # An edit is the unit every Play write happens in, and nothing reaches the
       # track until the commit at the end succeeds. So a failure in the middle
-      # leaves Play untouched rather than half-written, which is why no cleanup
-      # step is needed.
+      # leaves Play untouched rather than half-written, which is why no Play
+      # rollback step is needed.
       - name: Upload to the internal track
         run: |
           set -euo pipefail
           bundle="android/app/build/outputs/bundle/release/app-release.aab"
           package="com.wattracker.android"
-          auth=("--header" "Authorization: Bearer $PLAY_ACCESS_TOKEN")
+          auth_dir="$RUNNER_TEMP/play"
+          (umask 077; mkdir -p "$auth_dir")
+          auth_cfg="$auth_dir/auth.cfg"
+          trap 'rm -f "$auth_cfg"' EXIT
+          # Pass the bearer token through a 0600 curl config file so it stays
+          # off the process list.
+          (umask 077; printf 'header = "Authorization: Bearer %s"\n' "$PLAY_ACCESS_TOKEN" > "$auth_cfg")
+          chmod 600 "$auth_cfg"
           # versionCode comes from the tag through build.gradle.kts. The same
           # formula is repeated here only to read it back, and the tag format was
           # pinned by the validation step, so the two cannot disagree.
@@ -314,7 +329,7 @@ jobs:
           patch="${rest#*.}"
           version_code="$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))"
           # 1. Open an edit.
-          edit="$(curl --silent --show-error --fail "${auth[@]}" \
+          edit="$(curl --silent --show-error --fail --config "$auth_cfg" \
             --header 'Content-Type: application/json' \
             --request POST \
             "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$package/edits" \
@@ -327,7 +342,7 @@ jobs:
           # 2. Upload the bundle as a media upload, which returns the versionCode
           # Play read from it. That is checked against the tag's, so a mismatch
           # cannot silently publish the wrong version.
-          uploaded="$(curl --silent --show-error --fail "${auth[@]}" \
+          uploaded="$(curl --silent --show-error --fail --config "$auth_cfg" \
             --header 'Content-Type: application/octet-stream' \
             --request POST \
             --data-binary "@$bundle" \
@@ -339,15 +354,23 @@ jobs:
           fi
           # 3. Assign the bundle to the internal track. `completed` publishes it
           # to testers; Play App Signing re-signs the delivered artifacts.
-          curl --silent --show-error --fail "${auth[@]}" \
+          curl --silent --show-error --fail --config "$auth_cfg" \
             --header 'Content-Type: application/json' \
             --request PUT \
             "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$package/edits/$edit/tracks/internal" \
             --data "{\"track\":\"internal\",\"releases\":[{\"versionCodes\":[\"$version_code\"],\"status\":\"completed\"}]}" \
             > /dev/null
           # 4. Commit the edit. This is the only step that changes the track.
-          curl --silent --show-error --fail "${auth[@]}" \
+          curl --silent --show-error --fail --config "$auth_cfg" \
             --header 'Content-Type: application/json' \
             --request POST \
             "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$package/edits/$edit:commit" > /dev/null
           echo "Uploaded $RELEASE_TAG (versionCode $version_code) to the internal track."
+
+      - name: Clean up temporary credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -rf "$RUNNER_TEMP/keystore" "$RUNNER_TEMP/play"
+          fi

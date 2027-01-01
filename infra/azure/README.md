@@ -22,8 +22,14 @@ assumptions are recorded in [`docs/azure-gateway-decision.md`](../../docs/azure-
 ## Current topology
 
 - The Container Apps environment is VNet-integrated but public, and both apps
-  expose HTTPS ingress with `allowInsecure: false`. There is no APIM, Front
-  Door, custom certificate, or public reverse-proxy dependency.
+  expose HTTPS ingress with `allowInsecure: false`. By default there is no
+  APIM, Front Door, custom certificate, or public reverse-proxy dependency.
+- Optionally, both apps sit behind Cloudflare and refuse every other address:
+  `readCustomDomain`, `syncCustomDomain`, `customDomainCertificateName` and
+  `restrictIngressToCloudflare`. The allowed ranges are `cloudflare-ipv4.json`.
+  Cloudflare is a traffic filter, not an authentication boundary. Follow
+  [`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md); its
+  order avoids locking clients out.
 - The app is the authentication boundary. Enrollment uses the operator token
   and one-time invitation; reads use reader contexts or paired-device
   credentials; writes use server-issued writer credentials and signed request

@@ -8,6 +8,10 @@
 #   WATTRACKER_MACOS_SIGNING_IDENTITY="Developer ID Application: ..." \
 #       packaging/build-macos.sh             # Developer ID + notarization
 #
+# WATTRACKER_BUILD_SKIP_TESTS=1 and WATTRACKER_BUILD_SKIP_DMG=1 are for
+# scripts/macos_auto_update.py, which installs the .app itself and only builds
+# commits whose CI already ran the suite. Do not set them for a release.
+#
 # Everything lands in dist/ and release/. The build venv is created under
 # build/ so a developer's own .venv is never mutated by a release build.
 set -euo pipefail
@@ -41,8 +45,12 @@ rm -rf "$venv"
 # a trainer at all, and [dev] provides pytest for the gate below.
 "$venv/bin/python" -m pip install --disable-pip-version-check --quiet ".[dev,ble,desktop,package]"
 
-echo "==> running the test suite"
-"$venv/bin/python" -m pytest -q
+if [ "${WATTRACKER_BUILD_SKIP_TESTS:-}" = "1" ]; then
+    echo "==> skipping the test suite (WATTRACKER_BUILD_SKIP_TESTS=1)"
+else
+    echo "==> running the test suite"
+    "$venv/bin/python" -m pytest -q
+fi
 
 echo "==> freezing"
 rm -rf "$root/dist/wattracker" "$root/dist/wattracker.app"
@@ -57,6 +65,12 @@ packaging/sign-macos.sh "$root/dist/wattracker.app"
 
 echo "==> smoke-testing the frozen app"
 "$venv/bin/python" packaging/smoke_frozen_macos.py "$root/dist/wattracker.app"
+
+if [ "${WATTRACKER_BUILD_SKIP_DMG:-}" = "1" ]; then
+    echo "==> skipping the DMG (WATTRACKER_BUILD_SKIP_DMG=1)"
+    echo "artifact: dist/wattracker.app"
+    exit 0
+fi
 
 echo "==> building the DMG"
 rm -rf "$root/release"

@@ -85,6 +85,8 @@ object LocalPairingFailureMessage {
             }
             is SSLException ->
                 "The desktop's HTTPS certificate is not trusted by this device."
+            is LocalResponseTooLargeException ->
+                "The desktop's reply was too large to read."
             is IOException ->
                 "No connection. Check that this device is on the same network as the desktop server."
             is CredentialStoreException ->

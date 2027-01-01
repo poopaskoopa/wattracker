@@ -763,6 +763,116 @@ def test_settings_rejects_half_filled_credentials(client):
     assert credstore.credentials_saved(uid) is False
 
 
+def _settings_form(client):
+    """Every field of the settings form, exactly as the page rendered it."""
+    from html.parser import HTMLParser
+
+    class Form(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.inside, self.select, self.fields = False, None, {}
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "form":
+                self.inside = a.get("id") == "settings-form"
+            elif not self.inside:
+                return
+            elif tag == "select":
+                self.select = a["name"]
+            elif tag == "option" and "selected" in a:
+                self.fields[self.select] = a["value"]
+            elif tag == "input" and a.get("name"):
+                if a.get("type") not in ("radio", "checkbox") or "checked" in a:
+                    self.fields[a["name"]] = a.get("value") or ""
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self.inside = False
+
+    form = Form()
+    form.feed(client.get("/settings").text)
+    return form.fields
+
+
+def test_settings_save_without_a_zwift_account(client):
+    """#601: Zwift is optional, so blank Zwift fields are not a problem."""
+    _register(client)
+    form = _settings_form(client)
+    assert form["zwift_email"] == form["zwift_password"] == ""
+    form.update(ftp="251", weight_kg="71.5", timezone="Asia/Tokyo",
+                history_start_date="2026-01-02")
+    r = client.post("/settings", data=form)
+    assert "Settings saved." in r.text
+    assert "Zwift credentials NOT saved" not in r.text
+    assert 'href="#settings-alerts"' not in r.text
+    uid = db.get_user_by_username("rider")["id"]
+    saved = db.get_user_settings(uid)
+    assert (saved["ftp"], saved["weight_kg"], saved["timezone"],
+            saved["history_start_date"]) == (
+        251, 71.5, "Asia/Tokyo", "2026-01-02")
+    assert credstore.credentials_saved(uid) is False
+
+
+def test_settings_unrelated_save_keeps_credentials_without_complaint(client):
+    """#601: the page prefills the stored email and never the password, so an
+    unrelated save posts exactly that pair. It must read as "keep"."""
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    credstore.save_zwift_credentials(uid, "a@b.com", "pw")
+    before = db.get_zwift_credentials_row(uid)
+    form = _settings_form(client)
+    assert (form["zwift_email"], form["zwift_password"]) == ("a@b.com", "")
+    form["timezone"] = "Asia/Tokyo"
+    r = client.post("/settings", data=form)
+    assert "Settings saved." in r.text
+    assert "Zwift credentials NOT saved" not in r.text
+    assert 'href="#settings-alerts"' not in r.text
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert db.get_zwift_credentials_row(uid) == before
+
+
+@pytest.mark.parametrize("typed", [
+    {"zwift_email": "new@b.com", "zwift_password": ""},
+    {"zwift_email": "", "zwift_password": ""},
+    {"zwift_email": "", "zwift_password": "typo"},
+])
+def test_settings_incomplete_login_never_alters_saved_credentials(client, typed):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    credstore.save_zwift_credentials(uid, "a@b.com", "pw")
+    r = client.post("/settings", data={"timezone": "Asia/Tokyo", **typed})
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert credstore.get_zwift_credentials(uid) == ("a@b.com", "pw")
+    # Something typed but unusable is mentioned - as a note, not as a failure.
+    assert ("Zwift credentials NOT saved" in r.text) is any(typed.values())
+    assert 'href="#settings-alerts"' not in r.text
+
+
+def test_settings_malformed_zwift_email_is_refused_alone(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    credstore.save_zwift_credentials(uid, "a@b.com", "pw")
+    r = client.post("/settings", data={
+        "timezone": "Asia/Tokyo",
+        "zwift_email": "rider", "zwift_password": "password123"})
+    assert "must be an email address" in r.text
+    assert 'href="#settings-alerts"' in r.text
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert credstore.get_zwift_credentials(uid) == ("a@b.com", "pw")
+
+
+def test_settings_still_reports_other_rejected_fields(client):
+    _register(client)
+    r = client.post("/settings", data={
+        "ftp": "9999", "timezone": "Asia/Tokyo"})
+    assert "FTP not saved." in r.text
+    assert 'href="#settings-alerts"' in r.text
+    uid = db.get_user_by_username("rider")["id"]
+    assert db.get_user_settings(uid)["ftp"] is None
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+
+
 def test_settings_clear_credentials_route(client):
     _register(client)
     uid = db.get_user_by_username("rider")["id"]
