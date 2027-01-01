@@ -4,6 +4,11 @@ A local, cross-platform cycling training app for `.fit` analysis, rider
 profiling, adaptive workout planning, Zwift export, race/calendar tracking,
 and optional BLE/ERG riding.
 
+> **Setting up, or recovering from a lost computer, phone or cloud?** Follow
+> [Disaster recovery and new-user setup](docs/disaster-recovery.md). It covers
+> which desktop build to install, restoring data, redeploying the cloud,
+> pairing phones, and who is allowed to use the cloud (invitation only).
+
 ## How it is put together
 
 wattracker is one application with three roles. On a single machine all three
@@ -153,6 +158,9 @@ again on launch. `WATTRACKER_MACOS_SIGNING_IDENTITY=-` (or set but empty) forces
 ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
+
+To keep such an app current without rebuilding it by hand, see
+[Automatic local updates](docs/macos-packaging.md#automatic-local-updates).
 
 ## Test
 
@@ -566,24 +574,26 @@ or `wattracker-restore --restore 1`; a frozen bundle uses
 executable prints the backup list and restore result in PowerShell or Command
 Prompt. Restore safety follows the configured loopback port.
 
-CI is mixed. The suite runs on a self-hosted macOS runner (`cloud.yml`) on every
-push and pull request, while Windows-specific checks and packaging run on
-GitHub-hosted `windows-latest` runners (`windows.yml`) on every pull request:
-the wheel, the frozen application, the Inno Setup installer through a
-full install/upgrade/uninstall, and the frozen connector. A merge to `main`
+CI runs on GitHub-hosted runners. The full Python, Playwright, and offscreen Qt
+suite (`cloud.yml`) runs on `ubuntu-24.04` on every push and pull request, and
+`ios-tests` runs on `macos-26-intel` when iOS or cloud-contract files change.
+Windows-specific checks and packaging run on `windows-latest` (`windows.yml`)
+on every push and pull request: the wheel, the frozen application, the Inno
+Setup installer through a full install/upgrade/uninstall, and the frozen
+connector. A merge to `main` also builds the macOS DMG on `macos-latest` and
 uploads the wheel, the installer and the connector, best-effort — the account's
 artifact storage is full, so that step may go yellow on an otherwise green
 build.
 
 What stays disabled is deliberate. The Windows *test* job remains gated because
-the full suite already runs on the self-hosted macOS runner in the `Cloud`
-workflow; duplicating roughly six minutes of it on hosted Windows buys little
-for the wall time it costs. The signed-release
-workflows (`windows-release.yml`, `macos-release.yml`) fire only
-on a `v*` tag and are gated for want of a code-signing certificate, so every
-shipped binary is still an unsigned local build. The containerized cloud checks
-run on hosted ubuntu-latest Linux and build the linux/amd64 image, verify its
-cloud imports, and report image/base provenance; Azure-backed startup still
+the full suite already runs on `ubuntu-24.04` in the `Cloud` workflow;
+duplicating it on hosted Windows buys little for the wall time it costs. The
+signed-release workflows fire only on a `v*` tag. `windows-release.yml` is
+disabled for want of a code-signing certificate; `macos-release.yml` is enabled
+but stops at the certificate import until the signing secrets exist. So no
+shipped binary carries a publisher signature yet. The containerized cloud checks
+run on hosted `ubuntu-latest` Linux and build the `linux/amd64` image, verify
+its cloud imports, and report image/base provenance; Azure-backed startup still
 needs a protected deployment environment. Windows executables must be built on
 Windows. Real BLE hardware and production signing cannot be verified here; use
 [the Windows BLE checklist](docs/windows-ble-validation.md). The iOS camera,

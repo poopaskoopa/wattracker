@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -32,6 +33,7 @@ DEFAULT_BATCH_LIMIT = 100
 _EDIT_PULL_OFFSETS = (0.0, 600.0, 1_800.0, 7_200.0, 21_600.0, 43_200.0, 64_800.0, 86_400.0)
 _EDIT_PULL_LIMIT_PER_DAY = 8
 _EDIT_UNSUPPORTED_BACKOFF = 86_400.0
+_EDIT_PULL_STATE_ERROR_BACKOFF = 60.0
 
 
 _log = logging.getLogger(__name__)
@@ -269,6 +271,14 @@ class DesktopCloudSync:
         self.client_factory = client_factory
         self._scheduler_lock = threading.Condition()
         self._scheduled: dict[int, float] = {}
+        # Guarded by _scheduler_lock. Requested syncs no cycle has picked up,
+        # the cycle in progress, whether that cycle has published everything
+        # local, and riders whose latest cycle must be retried, mapped to
+        # whether it left local data unpublished.
+        self._requested: set[int] = set()
+        self._running: Optional[int] = None
+        self._published = False
+        self._failed: dict[int, bool] = {}
         self._devices_cache: dict[int, list[dict[str, Any]]] = {}
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
@@ -438,6 +448,8 @@ class DesktopCloudSync:
         with self._scheduler_lock:
             if not enabled:
                 self._scheduled.pop(user_id, None)
+                self._requested.discard(user_id)
+                self._failed.pop(user_id, None)
             self._scheduler_lock.notify_all()
         if enabled:
             self.request_sync(user_id)
@@ -626,7 +638,7 @@ class DesktopCloudSync:
             except Exception:
                 sync_endpoint = None
                 schedule.pulled(now, has_edits=False)
-                schedule.retry_pull(now, getattr(client, "last_retry_after_seconds", None))
+                schedule.retry_pull(now, _EDIT_PULL_STATE_ERROR_BACKOFF)
                 pull_error = True
             if sync_endpoint:
                 from ..ingest import importer
@@ -681,7 +693,7 @@ class DesktopCloudSync:
                             edit_acks.append(edit.ack(status))
                         if unprocessed_edits:
                             schedule.retry_pull()
-            else:
+            elif not pull_error:
                 # Without a writer endpoint there is no pull to perform. Move
                 # past the immediate start slot instead of requeueing now.
                 schedule.pulled(now, has_edits=False)
@@ -714,6 +726,8 @@ class DesktopCloudSync:
             return results
         failed = next((result for result in results if not result.ok), None)
         if failed is None:
+            with self._scheduler_lock:
+                self._published = True
             if not snapshot_gated:
                 self._record_success(user_id, snapshot_token)
             if results:
@@ -847,8 +861,38 @@ class DesktopCloudSync:
         with self._scheduler_lock:
             current = self._scheduled.get(user_id)
             self._scheduled[user_id] = now if current is None else min(current, now)
+            self._requested.add(user_id)
+            # New data deserves a fresh attempt, whatever the last one did.
+            self._failed.pop(user_id, None)
             self._scheduler_lock.notify_all()
         return True
+
+    def sync_unfinished(self) -> frozenset[int]:
+        """Riders for whom quitting now would cut short a sync.
+
+        A rider with sync enabled is included while a requested sync (such as
+        one for a just-saved ride) is queued, or a cycle is running. The
+        periodic timer does not count, and neither does backing off or
+        retrying after a failure: an offline rider gains nothing by waiting.
+        """
+        with self._scheduler_lock:
+            if self._worker is None or not self._worker.is_alive():
+                return frozenset()
+            users = set(self._requested)
+            if self._running is not None and self._running not in self._failed:
+                users.add(self._running)
+        return frozenset(
+            user_id for user_id in users if self._state_enabled(user_id)
+        )
+
+    def sync_failed(self, user_ids: Collection[int]) -> bool:
+        """Whether any of these riders' latest sync left local data unsent.
+
+        A cycle that published everything but could not pull or acknowledge
+        phone edits is retried too, but does not count here.
+        """
+        with self._scheduler_lock:
+            return any(self._failed.get(user_id, False) for user_id in user_ids)
 
     def start(self) -> None:
         with self._scheduler_lock:
@@ -880,6 +924,10 @@ class DesktopCloudSync:
             self._worker.start()
 
     def stop(self) -> None:
+        if self.sync_unfinished():
+            _log.warning(
+                "stopping with a cloud sync unfinished; it resumes at the next start"
+            )
         self._stop_event.set()
         with self._scheduler_lock:
             self._scheduler_lock.notify_all()
@@ -890,6 +938,15 @@ class DesktopCloudSync:
             if self._worker is worker:
                 self._worker = None
         self._close_snapshot_gate()
+
+    def _finish_cycle(self, user_id: int, *, failed: bool) -> None:
+        with self._scheduler_lock:
+            self._running = None
+            # A request that arrived mid-cycle still has its own attempt due.
+            if failed and user_id not in self._requested:
+                self._failed[user_id] = not self._published
+            else:
+                self._failed.pop(user_id, None)
 
     def _run_scheduler(self) -> None:
         while not self._stop_event.is_set():
@@ -904,6 +961,9 @@ class DesktopCloudSync:
                     self._scheduler_lock.wait(timeout=min(wait_for, 60.0))
                     continue
                 self._scheduled.pop(user_id, None)
+                self._requested.discard(user_id)
+                self._running = user_id
+                self._published = False
             try:
                 self.sync_once(user_id)
             except Exception as exc:
@@ -933,7 +993,13 @@ class DesktopCloudSync:
                     type(exc).__name__,
                 )
                 due = self.clock() + self.periodic_interval_seconds
+                self._finish_cycle(user_id, failed=True)
             else:
+                self._finish_cycle(
+                    user_id,
+                    failed=bool(state["enabled"])
+                    and state["next_retry_at"] is not None,
+                )
                 if not state["enabled"]:
                     continue
                 if state["next_retry_at"] is not None:

@@ -2090,16 +2090,30 @@ POWER_CORRECTION_MAX_SAMPLES = 3600
 POWER_CORRECTION_REASON_MAX_LENGTH = 500
 
 
-def list_activities(user_id: int, path: Optional[str] = None) -> List[dict]:
+def list_activities(
+    user_id: int,
+    path: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[dict]:
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be >= 1")
     conn = connect(path)
     try:
         rows = conn.execute(
             f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities "
             f"WHERE user_id = ? AND {_NOT_DUPLICATE} "
-            "ORDER BY start_time DESC",
+            "ORDER BY start_time DESC, id DESC",
             (user_id,),
         ).fetchall()
-        return [_row_summary(r) for r in _visible_rows(conn, user_id, rows)]
+        visible = _visible_rows(conn, user_id, rows)
+        if offset:
+            visible = visible[offset:]
+        if limit is not None:
+            visible = visible[:limit]
+        return [_row_summary(r) for r in visible]
     finally:
         conn.close()
 
@@ -2220,7 +2234,7 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
     conn = connect(path)
     try:
         rows = conn.execute(
-            "SELECT id, streams FROM activities "
+            "SELECT id, start_time, streams FROM activities "
             f"WHERE user_id = ? AND start_time >= ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time",
             (user_id, cutoff),
@@ -2228,7 +2242,6 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
         out: List[List[float]] = []
         rows = _visible_rows(conn, user_id, rows)
         ranges = _correction_ranges(conn, user_id, [int(r["id"]) for r in rows])
-        rows = _visible_rows(conn, user_id, rows)
         for r in rows:
             streams = _effective_streams(
                 r["streams"], ranges.get(int(r["id"]), [])

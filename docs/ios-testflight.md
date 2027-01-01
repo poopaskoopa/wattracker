@@ -40,7 +40,8 @@ Two manual paths remain:
 iOS archive. The release job runs on GitHub's hosted `macos-26` image, with
 Xcode 26.6 and the iOS 26.5 SDK selected explicitly. That is the toolchain
 Apple requires for App Store uploads after April 28, 2026. The `ios-tests` job
-remains on its existing trusted simulator runner.
+in `cloud.yml` runs on GitHub's hosted `macos-26-intel` runner when iOS or
+cloud-contract files change.
 
 ## The one-time manual setup, in order
 
@@ -515,7 +516,8 @@ Two practical notes:
    image has an installed runtime and device type but no device, the workflow
    creates one. A manual dispatch with no simulator performs an unsigned
    iOS-device SDK compile; a release event fails rather than using that
-   fallback. The trusted `ios-tests` job remains the test gate.
+   fallback. The `ios-tests` job in `cloud.yml` remains the Swift test check on
+   hosted `macos-26-intel`.
 5. Writes the `.p8` to `$RUNNER_TEMP` under `umask 077`, verifies it parses as
    a private key, and templates `teamID` into a temporary copy of
    `ExportOptions.plist`.

@@ -1,0 +1,29 @@
+name: Cloudflare IP drift
+
+# The Azure apps can be restricted to the ranges in
+# infra/azure/cloudflare-ipv4.json, so a stale list is an outage. A failed
+# scheduled run emails whoever last edited the cron line. Reads one public page; holds no credential.
+# A pull request that edits the list is checked too. The check is not required,
+# so do not merge while it is red.
+on:
+  pull_request:
+    paths:
+      - infra/azure/cloudflare-ipv4.json
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-ranges:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the checked-in ranges with Cloudflare's
+        run: python3 scripts/check_cloudflare_ips.py
