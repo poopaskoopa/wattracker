@@ -226,7 +226,9 @@ aside](#move-the-database-aside) and keep it, then restore.
 **If it says `files that belong to one are still there`,** the database is missing but
 its `-wal`, `-shm` or `-journal` file is not. That file may hold rides saved nowhere
 else, so do not delete it. Nothing was changed. [Move the files
-aside](#move-the-database-aside), keep them, then restore.
+aside](#move-the-database-aside), keep them, then restore. (On Windows an empty `-wal`
+can stay beside a database named by `WATTRACKER_DB` after you quit. That is normal, and
+it alone does not stop a restore.)
 
 **If it says `This step needs a drive that supports hard links`,** the data folder is
 on a drive that cannot restore safely, such as FAT, exFAT or some network drives. No
@@ -240,7 +242,8 @@ set every time you start WatTracker, or it opens the old folder.
 Only when a message above sends you here. **Stop WatTracker first,** as above. These
 commands move `wattracker.db` **together** with any `wattracker.db-wal`, `-shm` and
 `-journal` file to a new folder. Never move or delete just one of them, and keep the
-folder. If you use `WATTRACKER_DATA_DIR` or `WATTRACKER_DB`, use that place instead of
+folder: an empty `-wal` and a `-shm` can stay after WatTracker quits, and they belong
+with the database. If you use `WATTRACKER_DATA_DIR` or `WATTRACKER_DB`, use that place instead of
 `~/.wattracker`.
 
 ```sh

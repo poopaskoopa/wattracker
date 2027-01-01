@@ -18,10 +18,11 @@ import threading
 import urllib.parse
 import weakref
 import zlib
+from contextlib import closing
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 from .config import db_path, is_db_path
-from .config import _is_restricted, _restrict
+from .config import _file_identity, _is_restricted, _restrict
 from .paths import safe_zwift_id
 from .timeutil import (
     local_today,
@@ -1023,33 +1024,66 @@ class _SidecarKeepingConnection(sqlite3.Connection):
     """
 
     _open: "weakref.WeakSet[_SidecarKeepingConnection]" = weakref.WeakSet()
-    _open_lock = threading.Lock()
+    #: Without it, two connections closing at once could each take the other for
+    #: the last one. Reentrant, because a garbage collection in here can finalise
+    #: a generator that closes its own connection on this thread.
+    _open_lock = threading.RLock()
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, database: str, *args, **kwargs) -> None:
+        super().__init__(database, *args, **kwargs)
+        self._database = os.path.abspath(database)
         with self._open_lock:
             self._open.add(self)
 
     def close(self) -> None:
-        with self._open_lock:  # or two could each leave it to the other
-            if set(self._open) == {self}:
-                self._fold_wal()
+        with self._open_lock:
+            # If a collection closes the only other connection after this line,
+            # this one closes in the ordinary way: SQLite folds and deletes.
+            folded = self._fold_wal() if set(self._open) == {self} else None
             super().close()
             self._open.discard(self)
+            if folded:
+                _fold_late_commit(self._database, folded)
 
-    def _fold_wal(self) -> None:
+    def _fold_wal(self) -> Optional[tuple]:
         """Do by hand what SQLite does on the last close, except the deletion.
 
         A -wal with data must not stay: it would be applied to a database put in
-        place of this one.
+        place of this one. Returns the identity of the database whose sidecars
+        are kept, or None for an ordinary close.
         """
         try:
             self.rollback()
             self.execute("PRAGMA busy_timeout=0")
-            if not self.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            if self.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                return None  # another program is using it
+            identity = _file_identity(self._database)
+            if identity:  # else they would be restricted again in any case
                 self.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            return identity
         except sqlite3.Error:
-            pass  # another program is using it: an ordinary close is right
+            return None
+
+
+def _fold_late_commit(path: str, identity: tuple) -> None:
+    """Fold what another program committed between our checkpoint and our close.
+
+    Its own close left that to us, as we were still connected. An ordinary
+    connection does it, and deletes the sidecars. Best-effort: the caller's own
+    work is safe already.
+    """
+    try:
+        if not os.path.getsize(path + "-wal"):
+            return
+        uri = read_only_uri(path).replace("?mode=ro", "?mode=rw")
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            # SQLite has the file open now, which on Windows keeps it in place,
+            # but does not look at the -wal before the first read. So a database
+            # that has been replaced meanwhile is not touched.
+            if _file_identity(path) == identity:
+                conn.execute("PRAGMA user_version").fetchall()
+    except (OSError, sqlite3.Error):
+        _log.debug("could not fold the -wal of %s", path, exc_info=True)
 
 
 def _restrict_before_open(target: str, create: bool) -> bool:
@@ -1058,8 +1092,8 @@ def _restrict_before_open(target: str, create: bool) -> bool:
     A new one is created here, empty, so that it is restricted before it has any
     content. Returns whether -wal and -shm must be restricted as well: they
     inherit the right ACL only in a folder that the app has restricted, and any
-    other folder is left as it is. If the database itself is refused they are
-    not tried, because every connection retries.
+    other folder is left as it is. They are not tried while the database itself
+    is refused.
     """
     if create:
         try:

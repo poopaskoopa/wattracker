@@ -150,6 +150,7 @@ def test_the_file_id_survives_use_and_changes_on_recreation(tmp_path):
     open(path, "w").close()
     first = config._file_identity(path)
     assert first is not None
+    assert first[2], "no creation time to fall back on where IDs are reused"
 
     _icacls(path, "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F")
     with open(path, "w", encoding="utf-8") as handle:
@@ -283,6 +284,28 @@ def test_a_relocated_database_is_restricted_in_a_shared_folder(
         _check_live_database(path)
 
     assert _icacls(str(folder)).stdout == folder_acl
+
+
+def test_a_restore_accepts_what_a_relocated_database_leaves_behind(
+    tmp_path, monkeypatch
+):
+    """An open database cannot be deleted here, which is why an empty -wal
+    without one is known to be unused."""
+    from wattracker import backup, db, restore_backup
+
+    path = str(tmp_path / "wt.db")
+    monkeypatch.setenv("WATTRACKER_DB", path)
+    db.init_db()
+    backup.create_backup("manual")
+    conn = db.connect()
+    with pytest.raises(PermissionError):
+        os.remove(path)
+    conn.close()
+    os.remove(path)
+    assert os.path.getsize(path + "-wal") == 0 and os.path.exists(path + "-shm")
+
+    assert restore_backup.restore(1, server_check=lambda: (False, "")) == 0
+    _check_live_database(path)
 
 
 # ----------------------------------------------------------------- the DPAPI

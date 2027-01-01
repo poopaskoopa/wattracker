@@ -30,6 +30,7 @@ import subprocess
 import threading
 import time
 import types
+import weakref
 from contextlib import closing
 
 import pytest
@@ -977,6 +978,18 @@ def test_windows_probe_resets_a_non_ascii_path_without_probing(
 
 
 @pytest.fixture()
+def wait(monkeypatch):
+    """Call it to let that many seconds pass for the retry after a failure."""
+    now = [1000.0]
+    monkeypatch.setattr(config, "_now", lambda: now[0])
+
+    def advance(seconds=config._ACL_RETRY_AFTER):
+        now[0] += seconds
+
+    return advance
+
+
+@pytest.fixture()
 def nt_data_dir(tmp_path, monkeypatch):
     """The default layout on "Windows": everything inside one data dir."""
     monkeypatch.delenv("WATTRACKER_DB")
@@ -1040,6 +1053,17 @@ def nt_relocated(tmp_path, monkeypatch):
 
 def _files(path):
     return [str(path), f"{path}-wal", f"{path}-shm"]
+
+
+def _keep_sidecar_inodes(path):
+    """Call before something deletes the sidecars.
+
+    Linux gives a freed inode number to the next file at once, and Python 3.12
+    reports no creation time there, so the recreated file would pass for the old
+    one. NTFS file IDs are not reused like that (see test_windows_real.py).
+    """
+    for suffix in ("-wal", "-shm"):
+        os.link(f"{path}{suffix}", f"{path}{suffix}.kept")
 
 
 def _add_user(conn):
@@ -1144,10 +1168,9 @@ def test_windows_recreated_sidecars_are_restricted_on_connect(
 
 @pytest.mark.parametrize("refused", ["", "-wal", "-shm"])
 def test_windows_a_refused_relocated_file_is_retried_on_connect(
-    nt_relocated, monkeypatch, refused
+    nt_relocated, monkeypatch, wait, refused
 ):
-    """The sidecars wait for the database: both would be refused alike, and
-    every connection pays for the attempt."""
+    """The sidecars are not tried while the database itself is refused."""
     from wattracker import db
 
     path = f"{nt_relocated}{refused}"
@@ -1162,10 +1185,15 @@ def test_windows_a_refused_relocated_file_is_retried_on_connect(
     db.connect().close()
     everything = _files(nt_relocated)
     assert _targets(calls) == (everything if refused else [path])
+    for _ in range(3):
+        db.connect().close()
+    assert calls == []
+    wait()
     db.connect().close()
     assert _targets(calls) == [path]
 
     failing[0] = False
+    wait()
     db.connect().close()
     assert _targets(calls) == ([path] if refused else everything)
     db.connect().close()
@@ -1257,12 +1285,226 @@ def test_windows_closing_leaves_the_wal_to_a_connection_that_reads_it(
     assert time.monotonic() - began < 5  # no wait for the reader
     assert os.path.getsize(f"{nt_relocated}-wal") > 0
 
+    _keep_sidecar_inodes(nt_relocated)
     reader.close()  # another program deletes it, as SQLite always does
     assert os.path.exists(f"{nt_relocated}-wal") is own
     assert not own or os.path.getsize(f"{nt_relocated}-wal") == 0
     with closing(db.connect()) as conn:
         assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 1
     assert _targets(calls) == ([] if own else _files(nt_relocated)[1:])
+
+
+def _users(path):
+    """How many users the database file holds on its own."""
+    with closing(sqlite3.connect(f"file:{path}?immutable=1", uri=True)) as conn:
+        return conn.execute("SELECT count(*) FROM users").fetchone()[0]
+
+
+def test_windows_a_busy_wal_is_left_to_sqlite_even_if_it_is_freed_at_once(
+    nt_relocated, monkeypatch
+):
+    """Another program reads during the attempt to fold, and is gone before the
+    close. That is an ordinary last close."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    writer, reader = db.connect(), sqlite3.connect(nt_relocated)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM users").fetchall()
+    _write(writer)
+    outcomes, late = [], []
+
+    def execute(self, sql, *args):
+        cursor = sqlite3.Connection.execute(self, sql, *args)
+        if "wal_checkpoint" not in sql:
+            return cursor
+        row = cursor.fetchone()
+        outcomes.append(row[0])
+        reader.close()
+        return types.SimpleNamespace(fetchone=lambda: row)
+
+    monkeypatch.setattr(db._SidecarKeepingConnection, "execute", execute)
+    monkeypatch.setattr(db, "_fold_late_commit", lambda *args: late.append(args))
+    writer.close()
+
+    assert outcomes == [1] and late == []
+    assert not os.path.exists(f"{nt_relocated}-wal")
+    assert _users(nt_relocated) == 1
+
+
+def test_windows_sidecars_are_not_kept_where_files_cannot_be_identified(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    for module in (config, db):
+        monkeypatch.setattr(module, "_file_identity", lambda path: None)
+    db.init_db()
+    assert os.listdir(nt_relocated.parent) == ["wt.db"]
+
+
+@pytest.fixture()
+def late_commit(nt_relocated, monkeypatch):
+    """Another program commits and closes between our checkpoint and our close,
+    and leaves the -wal to us."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    conn, other = db.connect(), sqlite3.connect(nt_relocated)
+    _write(conn)
+
+    def setconfig(self, *args):
+        _write(other)
+        other.close()
+        return sqlite3.Connection.setconfig(self, *args)
+
+    monkeypatch.setattr(db._SidecarKeepingConnection, "setconfig", setconfig)
+    return conn
+
+
+def test_windows_a_late_commit_is_folded_after_the_close(nt_relocated, late_commit):
+    late_commit.close()
+    assert not os.path.exists(f"{nt_relocated}-wal")
+    assert _users(nt_relocated) == 2
+
+
+def test_windows_a_database_replaced_after_the_close_is_not_touched(
+    nt_relocated, late_commit, monkeypatch
+):
+    from wattracker import db
+
+    other = nt_relocated.with_name("other.db")
+    db.init_db(str(other))
+    original = other.read_bytes()
+    fold, seen = db._fold_late_commit, []
+
+    def replaced_first(path, identity):
+        seen.append(os.path.getsize(path + "-wal"))
+        os.replace(other, path)
+        fold(path, identity)
+
+    monkeypatch.setattr(db, "_fold_late_commit", replaced_first)
+    late_commit.close()
+
+    assert nt_relocated.read_bytes() == original
+    assert seen[0] > 0 and os.path.getsize(f"{nt_relocated}-wal") == seen[0]
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError])
+def test_windows_a_late_commit_that_cannot_be_folded_does_not_fail_the_close(
+    nt_relocated, late_commit, monkeypatch, error
+):
+    from wattracker import db
+
+    def fail(*args, **kwargs):
+        raise error("simulated")
+
+    monkeypatch.setattr(db, "read_only_uri", fail)
+    late_commit.close()
+    assert _users(nt_relocated) == 1  # ours; the other is still in the -wal
+    assert os.path.getsize(f"{nt_relocated}-wal") > 0
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_windows_a_close_may_be_interrupted_by_another_on_the_same_thread(
+    nt_relocated, monkeypatch, when
+):
+    """A garbage collection can finalise a generator, such as
+    iter_full_activities_desc, in the middle of a close. ``when`` is relative to
+    the moment the outer close looks for other connections."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    closed = []
+
+    def rows():
+        conn = db.connect()
+        try:
+            _write(conn)
+            yield
+        finally:
+            conn.close()
+            closed.append(conn)
+
+    class Interrupted(weakref.WeakSet):
+        pending = None
+
+        def _collect(self):
+            if self.pending:
+                self.pending = None
+                gc.collect()
+
+        def __iter__(self):
+            if when == "before":
+                self._collect()
+            yield from super().__iter__()
+            self._collect()
+
+    def run():
+        opened = Interrupted()
+        monkeypatch.setattr(db._SidecarKeepingConnection, "_open", opened)
+        conn = db.connect()
+        cycle = [rows()]
+        next(cycle[0])
+        cycle.append(cycle)
+        del cycle
+        opened.pending = True
+        conn.close()
+        assert closed and not len(opened)
+        closed.append("outer")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20)
+    assert closed[1:] == ["outer"]
+    assert _users(nt_relocated) == 1
+    # Kept when the outer one saw that it was last, else deleted by SQLite.
+    assert os.path.exists(f"{nt_relocated}-wal") is (when == "before")
+
+
+def test_windows_connections_closing_at_once_agree_on_the_last_one(
+    nt_relocated, monkeypatch
+):
+    """The first is held up between its close and leaving the list."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    both_open, first_closed = threading.Barrier(2), threading.Event()
+    second_done = threading.Event()
+
+    class Slow(weakref.WeakSet):
+        def discard(self, item):
+            if not first_closed.is_set():
+                first_closed.set()
+                second_done.wait(0.5)
+            super().discard(item)
+
+    monkeypatch.setattr(db._SidecarKeepingConnection, "_open", Slow())
+
+    def first():
+        conn = db.connect()
+        both_open.wait(10)
+        conn.close()
+
+    def second():
+        conn = db.connect()
+        both_open.wait(10)
+        first_closed.wait(10)
+        conn.close()
+        second_done.set()
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert os.path.getsize(f"{nt_relocated}-wal") == 0  # kept
 
 
 def test_windows_an_abandoned_connection_does_not_count_as_open(
@@ -1303,7 +1545,8 @@ def test_windows_threads_do_not_restrict_one_database_at_once(
     """A reset in one thread would undo the grant another one relies on."""
     from wattracker import db
 
-    db.init_db(str(nt_relocated))
+    with closing(sqlite3.connect(nt_relocated)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
     active, overlaps = [], []
 
     def out(argv):
@@ -1342,6 +1585,7 @@ def test_windows_a_restore_restricts_the_relocated_database_first(
 
     _capture_run(monkeypatch, stdout=out)
     db.init_db()
+    _keep_sidecar_inodes(nt_relocated)
     backup.create_backup("manual")  # its own connection deletes the sidecars
     os.rename(nt_relocated, nt_relocated.with_name("old.db"))
     db.init_db(str(nt_relocated.with_name("other.db")))
@@ -1356,7 +1600,7 @@ def test_windows_a_restore_restricts_the_relocated_database_first(
 
 
 def test_windows_connecting_retries_while_the_data_dir_is_refused(
-    nt_data_dir, monkeypatch
+    nt_data_dir, monkeypatch, wait
 ):
     """Without the data dir's ACL there is nothing to inherit either."""
     from wattracker import db
@@ -1374,6 +1618,9 @@ def test_windows_connecting_retries_while_the_data_dir_is_refused(
         assert _targets(calls) == [
             str(nt_data_dir), str(nt_data_dir / "wattracker.db")
         ]
+        db.connect().close()
+        assert calls == []
+        wait()
 
     failing[0] = False
     db.connect().close()
@@ -1476,7 +1723,9 @@ def test_windows_every_backup_is_restricted(nt_data_dir, monkeypatch):
         pytest.param(FileNotFoundError("icacls"), id="missing-icacls"),
     ],
 )
-def test_windows_a_failed_attempt_is_retried(tmp_path, monkeypatch, broken, exc):
+def test_windows_a_failed_attempt_is_retried(
+    tmp_path, monkeypatch, wait, broken, exc
+):
     """A failed reset counts too: the grant alone leaves the explicit aces."""
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "wattracker.db"
@@ -1490,35 +1739,107 @@ def test_windows_a_failed_attempt_is_retried(tmp_path, monkeypatch, broken, exc)
 
     calls = _capture_run(monkeypatch, stdout=out)
     for _ in range(2):
-        config._restrict(str(f), 0o600, once=True)
+        assert config._restrict(str(f), 0o600, once=True) is False
         assert _targets(calls) == [str(f)]
+        wait(config._ACL_RETRY_AFTER - 1)
+        assert config._restrict(str(f), 0o600, once=True) is False
+        assert calls == []
+        wait(1)
 
     failing[0] = False
-    config._restrict(str(f), 0o600, once=True)
+    assert config._restrict(str(f), 0o600, once=True) is True
     assert _targets(calls) == [str(f)]
     config._restrict(str(f), 0o600, once=True)
     assert calls == []
 
 
-def test_windows_a_later_failure_forgets_an_earlier_success(tmp_path, monkeypatch):
+def _refuse_everything(monkeypatch):
+    def refuse(argv, *a, **k):
+        raise subprocess.CalledProcessError(5, argv)
+
+    _capture_run(monkeypatch)
+    monkeypatch.setattr(subprocess, "run", refuse)
+
+
+def test_windows_a_replaced_file_does_not_wait_for_the_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    _refuse_everything(monkeypatch)
+    config._restrict(str(f), 0o600, once=True)
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config._restrict(str(f), 0o600, once=True)
+    assert calls == []
+    _swap_in(f)
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_write_does_not_wait_and_its_success_ends_the_wait(
+    tmp_path, monkeypatch, wait
+):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    _refuse_everything(monkeypatch)
+    config._restrict(str(f), 0o600, once=True)
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config._restrict(str(f), 0o600)
+    assert _targets(calls) == [str(f)]
+    assert config._restrict(str(f), 0o600, once=True) is True
+    assert calls == []
+    assert str(f) not in config._acl_refused
+
+
+def test_windows_a_hanging_icacls_holds_up_one_thread_once(
+    nt_relocated, monkeypatch
+):
+    """The others wait for that attempt, and then do not make their own."""
+    from wattracker import db
+
+    with closing(sqlite3.connect(nt_relocated)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+    db_calls = []
+
+    def hang(argv, *a, **k):
+        db_calls.append(argv[2:])
+        time.sleep(0.02)
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    _capture_run(monkeypatch)
+    monkeypatch.setattr(subprocess, "run", hang)
+    threads = [
+        threading.Thread(target=lambda: db.connect().close()) for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(db_calls) == 3  # one probe, one reset, one grant
+
+
+def test_windows_a_later_failure_forgets_an_earlier_success(
+    tmp_path, monkeypatch, wait
+):
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "config.json"
     f.write_text("x")
     _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
 
-    def boom(argv, *a, **k):
-        raise subprocess.CalledProcessError(5, argv)
-
-    monkeypatch.setattr(subprocess, "run", boom)
+    _refuse_everything(monkeypatch)
     config._restrict(str(f), 0o600)
+    wait()
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
     assert _targets(calls) == [str(f)]
 
 
-def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch):
+def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch, wait):
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.delenv("USERNAME", raising=False)
     f = tmp_path / "config.json"
@@ -1529,6 +1850,7 @@ def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch):
     assert calls == []
 
     monkeypatch.setattr(getpass, "getuser", lambda: "alice")
+    wait()
     config._restrict(str(f), 0o600, once=True)
     assert _targets(calls) == [str(f)]
 
@@ -1560,7 +1882,7 @@ def test_windows_a_file_swapped_during_the_grant_is_not_remembered(
 
 @pytest.mark.parametrize("first_ok", [True, False])
 def test_windows_overlapping_attempts_never_hide_a_failure(
-    tmp_path, monkeypatch, first_ok
+    tmp_path, monkeypatch, wait, first_ok
 ):
     """Two threads can restrict one path at once, and one can undo the other.
 
@@ -1585,6 +1907,7 @@ def test_windows_overlapping_attempts_never_hide_a_failure(
     _capture_run(monkeypatch, stdout=out)
     config._restrict(str(f), 0o600, once=True)
     assert len(grants) == 2
+    wait()
 
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     config._restrict(str(f), 0o600, once=True)
@@ -1628,9 +1951,11 @@ def test_windows_a_file_without_an_id_is_always_restricted(tmp_path, monkeypatch
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "wattracker.db"
     f.write_text("x")
-    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     monkeypatch.setattr(config, "_file_identity", lambda path: None)
+    _refuse_everything(monkeypatch)
+    config._restrict(str(f), 0o600, once=True)
 
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
     for _ in range(2):
         config._restrict(str(f), 0o600, once=True)
         assert _targets(calls) == [str(f)]

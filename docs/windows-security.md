@@ -47,9 +47,9 @@ Each restriction starts several `icacls` processes: four for a path that is
 already clean, three to five for one that other accounts can reach, and two for
 a non-ASCII path, which is reset without a probe. So the checks that run on every
 database connection and config load apply it once per file per process.
-It is applied again when the path names a different file (by file ID), when the
-last attempt did not fully succeed, and always right after the app writes
-`config.json`, a backup or a key. An ACL that something else widens on an
+It is applied again when the path names a different file (by file ID), at the next
+use once a minute has passed since an attempt that did not fully succeed, and
+always right after the app writes `config.json`, a backup or a key. An ACL that something else widens on an
 unchanged file while the app runs is not looked at again until the next start. A
 file moved into the data folder by hand while the app runs can also keep its old
 permissions until a restart. The database and `config.json` are the exceptions: a
@@ -65,7 +65,8 @@ The database's `-wal` and `-shm` files are covered in one of two ways:
   the app leaves an empty `-wal` and the `-shm` beside such a database when it
   closes it. The same applies if the data folder itself could not be restricted.
 
-If Windows refuses, the app carries on and tries again on the next connection.
+If Windows refuses, the app carries on. It tries the same file again on the first
+connection after a minute, and a replaced file at once.
 Windows checks access when a file is opened, so a program that already has a file
 open keeps the access it has.
 

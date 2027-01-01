@@ -16,6 +16,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
@@ -273,7 +274,14 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> bool:
 #: Absolute path -> identity of the file that was there when it was last
 #: restricted, or a placeholder while an attempt is running. Windows only.
 _acl_done: "dict[str, object]" = {}
-#: Guards writes to ``_acl_done``. Never held across a spawn or a log call: a log
+#: Absolute path -> (identity, when) of the last failed attempt. Windows only.
+_acl_refused: "dict[str, tuple]" = {}
+#: Seconds before ``once`` tries the same file again after a failure. Some
+#: volumes refuse every grant, and a stalled one holds each attempt for several
+#: ``_ACL_SPAWN_TIMEOUT``, which must not be paid on every database connection.
+_ACL_RETRY_AFTER = 60
+_now = time.monotonic
+#: Guards writes to both. Never held across a spawn or a log call: a log
 #: call can rotate the connector's log, and that handler restricts the new file.
 _acl_lock = threading.Lock()
 
@@ -302,6 +310,16 @@ def _is_restricted(path: str) -> bool:
     return now is not None and _acl_done.get(os.path.abspath(path)) == now
 
 
+def _was_just_refused(key: str, identity: Optional[tuple]) -> bool:
+    """Whether this very file failed too recently for ``once`` to try again."""
+    refused, when = _acl_refused.get(key, (None, 0.0))
+    return (
+        identity is not None
+        and refused == identity
+        and _now() - when < _ACL_RETRY_AFTER
+    )
+
+
 def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
     """Apply the owner-only ACL, unless ``once`` and this very file has it.
 
@@ -311,19 +329,29 @@ def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
     file before and after. Attempts on one path can overlap, and one that ends
     badly may have undone another's grant, so a failure always forgets the path
     and a success is recorded only by the attempt that started last.
+
+    A failure makes ``once`` wait ``_ACL_RETRY_AFTER`` seconds before it tries
+    that file again. A file it has not tried yet, or cannot identify, never waits.
     """
     if once and _is_restricted(path):
         return True
     key = os.path.abspath(path)
     before = _file_identity(path)
+    if once and _was_just_refused(key, before):
+        return False
     attempt = object()
     with _acl_lock:
         _acl_done[key] = attempt
-    ok = False
+    applied = ok = False
     try:
-        ok = _restrict_windows_acl(path, is_dir) and _file_identity(path) == before
+        applied = _restrict_windows_acl(path, is_dir)
+        ok = applied and _file_identity(path) == before
     finally:
         with _acl_lock:
+            if applied:
+                _acl_refused.pop(key, None)
+            else:
+                _acl_refused[key] = (before, _now())
             if not ok:
                 _acl_done.pop(key, None)
             elif _acl_done.get(key) is attempt:
@@ -344,7 +372,8 @@ def _restrict(
 
     ``once`` is for callers that only re-check a path on every use. On Windows
     each application starts several processes, so it then runs once per file
-    per process, and again if the path names another file or the last try failed.
+    per process, and again if the path names another file, or a minute after the
+    last try failed.
     Leave it off right after writing a file. It has no effect on POSIX.
 
     Returns whether it worked; False also when there is nothing at ``path``.

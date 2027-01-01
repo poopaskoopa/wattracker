@@ -59,6 +59,10 @@ refuses, and leaves everything as it was, when:
 
 * a ``-wal`` / ``-shm`` / ``-journal`` file is there. SQLite would apply it to the
   restored file, and it may be in use or hold the only copy of someone's data.
+  The exception is Windows with an empty ``-wal``, which WatTracker itself leaves
+  beside a relocated DB, and the ``-shm`` that goes with it. The ``-wal`` holds
+  nothing, and nobody is using the pair, because Windows does not let a DB that
+  SQLite has open be deleted or moved away.
 * a DB has appeared since the start, whether or not it is still open. The temp
   file is hard-linked into place, which fails if the name is taken, however early
   or late that happened.
@@ -77,6 +81,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -348,11 +353,23 @@ def _check_written(conn: sqlite3.Connection) -> None:
     _quick_check(conn)
 
 
+def _unused_wal_left(live: str) -> bool:
+    """Whether ``live``, which is gone, left an empty -wal that nobody can use."""
+    if os.name != "nt":
+        return False  # a program may still have the deleted DB open
+    try:
+        wal = os.lstat(live + "-wal")
+    except OSError:
+        return False
+    return stat.S_ISREG(wal.st_mode) and wal.st_size == 0
+
+
 def _check_no_sidecars(live: str) -> None:
     """Raise if any file that SQLite would apply to ``live`` exists."""
     found = []
     problem = None
-    for suffix in ("-wal", "-shm", "-journal"):
+    suffixes = ("-wal", "-shm", "-journal")
+    for suffix in suffixes[2:] if _unused_wal_left(live) else suffixes:
         try:
             os.lstat(live + suffix)  # unlike exists(), sees a broken symlink
         except FileNotFoundError:
@@ -373,8 +390,8 @@ def _check_no_sidecars(live: str) -> None:
 def _sidecar_refusal(problem: str) -> _NotInstalled:
     return _NotInstalled(
         f"{problem}\n"
-        "Such files may hold data that is saved nowhere else, so do not "
-        "delete them. Nothing was changed.\n"
+        "Such files may still be in use, or hold data that is saved nowhere "
+        "else, so do not delete them. Nothing was changed.\n"
         "Quit WatTracker, its server and any other program that uses this "
         "database. Then move these files, and the database if one has "
         "appeared since, together to a new folder. Keep them, and try again."

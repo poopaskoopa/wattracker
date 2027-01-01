@@ -1200,8 +1200,8 @@ CREATED_MEANWHILE = (
 def _sidecar_refusal(problem):
     return (
         f"Refusing to restore: {problem}\n"
-        "Such files may hold data that is saved nowhere else, so do not delete "
-        "them. Nothing was changed.\n"
+        "Such files may still be in use, or hold data that is saved nowhere "
+        "else, so do not delete them. Nothing was changed.\n"
         "Quit WatTracker, its server and any other program that uses this "
         "database. Then move these files, and the database if one has appeared "
         "since, together to a new folder. Keep them, and try again.\n"
@@ -1412,6 +1412,43 @@ def test_orphan_sidecar_is_kept_whatever_the_db_name(
     assert touched == []
     assert _contents(os.path.dirname(db_path())) == data_before
     assert _contents(backup.backups_dir()) == backups_before
+
+
+@pytest.mark.parametrize("names", [("-wal",), ("-wal", "-shm")])
+def test_windows_an_empty_wal_without_a_db_does_not_stop_the_restore(
+    names, monkeypatch, capsys
+):
+    """Windows keeps a DB that is open in place, so nobody can be using these."""
+    chosen = _remove_live_db()
+    for suffix in names:
+        with open(db_path() + suffix, "wb") as f:
+            f.write(b"" if suffix == "-wal" else bytes(32768))
+    assert _restore(chosen) == 1  # elsewhere a program may have the old DB open
+    assert capsys.readouterr().err == _sidecars_found(
+        *(os.path.basename(db_path() + suffix) for suffix in names)
+    )
+
+    monkeypatch.setattr(os, "name", "nt")
+    assert _restore(chosen) == 0
+    _assert_sound(db_path())
+    assert _usernames(db_path()) == {"original"}
+
+
+@pytest.mark.parametrize(
+    "names, wal", [(("-shm",), b""), (("-wal", "-journal"), b""), (("-wal",), b"x")]
+)
+def test_windows_any_other_leftover_still_stops_the_restore(
+    names, wal, monkeypatch, capsys
+):
+    monkeypatch.setattr(os, "name", "nt")
+    chosen = _remove_live_db()
+    for suffix in names:
+        with open(db_path() + suffix, "wb") as f:
+            f.write(wal)
+    assert _restore(chosen) == 1
+    assert capsys.readouterr().err == _sidecars_found(
+        os.path.basename(db_path() + names[-1])
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges")
