@@ -341,7 +341,8 @@ class DesktopCloudSync:
         self.client_factory = client_factory
         self._scheduler_lock = threading.Condition()
         self._scheduled: dict[int, float] = {}
-        # Guarded by _scheduler_lock. Requested syncs no cycle has picked up,
+        # Guarded by _scheduler_lock. Requested syncs no cycle has picked up
+        # (or that gave way to another operation, which then requeues them),
         # the cycle in progress, whether that cycle has published everything
         # local, and riders whose latest cycle must be retried, mapped to
         # whether it left local data unpublished.
@@ -1338,8 +1339,13 @@ class DesktopCloudSync:
                 # The mark goes only together with that request, so there is no
                 # moment at which skipping here could lose the cycle, and
                 # queueing it now would only spin until the lock is free.
-                if user_id in self._deferred_syncs:
-                    continue
+                skipped = user_id in self._deferred_syncs
+            if skipped:
+                with self._scheduler_lock:
+                    self._running = None
+                    # Quitting now would still cut this rider's sync short.
+                    self._requested.add(user_id)
+                continue
             try:
                 state = db.get_cloud_sync_state(user_id, path=self.path)
             except Exception as exc:

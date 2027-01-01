@@ -1016,6 +1016,32 @@ def test_worker_waits_for_a_busy_installation_without_spinning(tmp_path, release
         desktop.stop()
 
 
+def test_skipped_sync_still_counts_as_unfinished(tmp_path):
+    """Quitting would leave its ride unsent, whatever other riders' syncs do."""
+    cloud = Cloud()
+    path, first = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    writer = _enroll_and_sync(desktop, cloud, first)
+    second = db.create_user("second", "not-a-password", path=path)
+    _add_ride(path, second, 1)
+    other = _enroll_and_sync(desktop, cloud, second)
+    _add_ride(path, first, 9)
+    _add_ride(path, second, 9)
+    desktop.start()
+    try:
+        with desktop._installation(first):
+            desktop.request_sync(first)
+            _wait_for(lambda: first in desktop._deferred_syncs)
+            desktop.request_sync(second)
+            _wait_for(lambda: cloud.object_ids(other) == _local_ids(path, second))
+            _wait_for(lambda: desktop.sync_unfinished() == {first})
+        _wait_for(lambda: not desktop.sync_unfinished())
+        assert cloud.object_ids(writer) == _local_ids(path, first)
+        assert not desktop.sync_failed({first, second})
+    finally:
+        desktop.stop()
+
+
 @pytest.mark.parametrize("sync_endpoint", [SYNC_ENDPOINT, None], ids=["current", "migrated"])
 def test_devices_stay_manageable_while_sync_is_off(tmp_path, sync_endpoint):
     cloud = Cloud()
