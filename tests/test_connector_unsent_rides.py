@@ -253,6 +253,17 @@ def _stored(rig):
     return out
 
 
+def _copies(rig):
+    """[(started_at, power, whether it counts), ...], the longest first."""
+    with contextlib.closing(db.connect()) as conn:
+        ids = [row["id"] for row in conn.execute("SELECT id FROM activities")]
+    rows = [db.get_activity(rig.uid, row) for row in ids]
+    return sorted(
+        ((row["start_time"], row["streams"]["power"],
+          row["duplicate_of"] is None) for row in rows),
+        key=lambda copy: -len(copy[1]))
+
+
 def _page(rig):
     return rig.client.websocket_connect("/ride/ws?type=endurance&minutes=30")
 
@@ -463,7 +474,7 @@ def _older_server(rig, monkeypatch):
     rig.pc.older = True
     save = importer.save_ride_record
 
-    def without_id(*args, ride_id=None, **kwargs):
+    def without_id(*args, ride_id=None, partial=False, **kwargs):
         return save(*args[:7], **kwargs)
 
     monkeypatch.setattr(importer, "save_ride_record", without_id)
@@ -748,11 +759,11 @@ def test_a_ride_that_cannot_be_caught_up_with_at_its_end_is_not_lost(
     start, missed = _blink_then_end(rig, monkeypatch, leave)
     assert stopped == [1]  # the trainer does not wait for this
     if older_connector:
-        # Here at once, as its own copy may never come. This one's does.
-        _until(lambda: set(_stored(rig)) - {start}, "the server's copy")
-    _until(lambda: start in _stored(rig), "the connector's copy")
+        # Saved here too, as its own copy may never come. This one's does.
+        _until(lambda: len(_copies(rig)) == 2, "both copies")
+    _until(lambda: set(_stored(rig)) == {start}, "the connector's copy")
     assert missed <= set(_stored(rig)[start])
-    assert len(_stored(rig)) == 1 + older_connector
+    assert len(_copies(rig)) == 1 + older_connector
 
 
 @pytest.mark.parametrize("leave", ["stop", "close"])
@@ -832,29 +843,353 @@ def test_a_ride_without_the_radio_does_not_take_over_the_one_that_has_it(rig):
     assert _waiting() == []
 
 
-def test_a_ride_with_a_hole_does_not_stand_in_for_the_whole_one(
-    rig, monkeypatch
-):
-    """The server could not catch up, and saved what it had."""
+def _offline_for(rig, ws, samples=20):
+    """Rides on without the link. Returns the power the server missed."""
     pc = rig.pc
+    pc.cut()
+    count = pc.state.buffer.count
+    _offline(ws)
+    _until(lambda: pc.state.buffer.count > count + samples, "offline samples")
+    return set(range(count + 1, count + samples))
 
-    async def refuse(since=0):
-        raise RuntimeError("no")
 
-    pc.connector._handlers["ble.catchup"] = refuse
+def _back(ws):
+    return _receive_until(
+        ws, lambda m: m.get("status") == "connector_resumed", "the rest")
+
+
+@pytest.mark.parametrize("says", [
+    "nothing", "rows it cannot read", "less than was seen", "no count",
+    "half of it", "rubbish"])
+def test_a_ride_with_a_hole_does_not_stand_in_for_the_whole_one(
+    rig, monkeypatch, says
+):
+    """The workout goes on without the seconds that do not come."""
+    monkeypatch.setattr(servermod, "CATCH_UP_WAIT_S", 0.2)
+    pc = rig.pc
+    real = pc.connector._handlers["ble.catchup"]
+
+    async def catchup(since=0):
+        answer = await real(since=since)
+        if says == "nothing":
+            raise RuntimeError("no")
+        if says == "rows it cannot read":
+            return {**answer, "samples": []}
+        if says == "less than was seen":
+            return {**answer, "samples": [], "count": 0}
+        if says == "no count":
+            return {"active": True, "samples": answer["samples"]}
+        if says == "half of it":
+            return {**answer, "samples": answer["samples"][::2]}
+        return {**answer, "samples": [None] * len(answer["samples"])}
+
+    pc.connector._handlers["ble.catchup"] = catchup
     pc.dial()
     with _page(rig) as ws:
         _running(ws)
         start = pc.state.ride["started_at"]
-        pc.cut()
-        _offline(ws)
+        _offline_for(rig, ws)
         pc.dial()
-        _receive_until(
-            ws, lambda m: m.get("status") == "connector_resumed", "the rest")
+        assert _back(ws)["riding"]
+        pc.connector._handlers["ble.catchup"] = real
+        _receive_until(ws, lambda m: m.get("status") == "running"
+                       and "connector_offline" not in m, "the workout going on")
+        # That the next gap is filled does not mend this one.
+        later = _offline_for(rig, ws)
+        pc.dial()
+        assert _back(ws)["replayed"] >= len(later)
         _stop(ws)
     _until(lambda: start in _stored(rig), "the whole ride")
+    pc.settled()
+    whole, holed = _copies(rig)
+    assert whole[0] == start and holed[0] != start
+    assert whole[1] == list(range(1, len(whole[1]) + 1))
+    assert later <= set(holed[1])
+    # Training load counts the one.
+    assert (whole[2], holed[2]) == (True, False)
+
+
+@pytest.mark.parametrize("trouble", [
+    "link lost", "file busy", "overtaken", "overtaken, then link lost"])
+def test_missed_seconds_are_asked_for_until_they_come(
+    rig, monkeypatch, trouble
+):
+    """Live ones that came meanwhile do not hide that they are missing."""
+    monkeypatch.setattr(remote_ble, "_CATCH_UP_AGAIN_S", 0.01)
+    pc = rig.pc
+    real, asked = pc.connector._handlers["ble.catchup"], []
+
+    async def catchup(since=0):
+        asked.append(since)
+        answer = await real(since=since)
+        if len(asked) == 2 and trouble == "overtaken, then link lost":
+            await asyncio.sleep(WAIT)
+        if len(asked) > 1:
+            return answer
+        if trouble == "file busy":
+            return {**answer, "samples": []}
+        count = pc.state.buffer.count
+        while pc.state.buffer.count < count + 5:
+            await asyncio.sleep(0.005)
+        if trouble == "link lost":
+            await asyncio.sleep(WAIT)
+        return answer
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        missed = _offline_for(rig, ws)
+        pc.dial()
+        _until(lambda: asked, "the request")
+        if trouble == "overtaken, then link lost":
+            _until(lambda: len(asked) == 2, "the second request")
+        if trouble.endswith("link lost"):
+            count = pc.state.buffer.count
+            _until(lambda: pc.state.buffer.count > count + 10, "live samples")
+            pc.cut()
+            pc.dial()
+        assert _back(ws)["replayed"] >= len(missed)
+        _stop(ws)
+    pc.settled()
+    [(_start, power, _counts)] = _copies(rig)
+    seconds = [watts for watts in power if min(missed) <= watts <= max(missed)]
+    assert missed <= set(seconds)
+    assert seconds == sorted(set(seconds))  # in order, and each only once
+    assert len(asked) > 1 and ("overtaken" in trouble) == (asked[1] > asked[0])
+    assert rig.http.seen == [] and _waiting() == []
+
+
+def test_the_last_of_the_missed_seconds_is_not_counted_twice(
+    rig, monkeypatch
+):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        _offline_for(rig, ws)
+        before = ws.receive_json()["elapsed"]
+        pc.dial()
+        told = _back(ws)
+        assert ws.receive_json()["elapsed"] == before + told["replayed"]
+        _stop(ws)
+
+
+def test_a_second_that_came_just_before_the_link_went_is_not_lost(
+    rig, monkeypatch
+):
+    """It is here, but the ride had not got to it yet."""
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
+        time.sleep(0.2)  # now it is in that wait, and seconds come in
+        count = pc.state.buffer.count
+        pc.cut()
+        pc.dial()
+        _stop(ws)
+    pc.settled()
+    [(_start, power, _counts)] = _copies(rig)
+    assert set(range(count - 10, count + 1)) <= set(power)
+    assert rig.http.seen == []
+
+
+@pytest.mark.parametrize("noticed", [True, False])
+@pytest.mark.parametrize("end", ["stop", "close", "revoked"])
+def test_no_ending_waits_for_the_missed_seconds(
+    rig, monkeypatch, end, noticed
+):
+    pc = rig.pc
+    asked = threading.Event()
+
+    async def catchup(since=0):
+        asked.set()
+        await asyncio.sleep(WAIT)
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 1.5)
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        start = pc.state.ride["started_at"]
+        if noticed:
+            missed = _offline_for(rig, ws)
+            pc.dial()
+        else:
+            monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 0.5)
+            time.sleep(0.1)  # now it is in that wait
+            pc.cut()
+            count = pc.state.buffer.count
+            _until(lambda: pc.state.buffer.count > count + 3, "a few samples")
+            missed = {count + 1, count + 2}
+            pc.dial()
+            monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 0.01)
+        assert asked.wait(WAIT)
+        assert blemod.bledevices.stops == 0
+        began = time.monotonic()
+        if end == "stop":
+            ws.send_json({"action": "stop"})
+        elif end == "close":
+            ws.close()
+        else:
+            monkeypatch.setattr(
+                servermod, "_connector_session_still_paired", lambda _ws: False)
+        _until(lambda: blemod.bledevices.stops, "the trainer's stop")
+        assert time.monotonic() - began < 1
+        _until(lambda: not pc.state.riding, "the release")
+    _until(lambda: start in _stored(rig), "the whole ride")
+    assert missed <= set(_stored(rig)[start])
+
+
+def test_the_trainer_can_be_commanded_while_missed_seconds_are_awaited(rig):
+    pc = rig.pc
+    asked = threading.Event()
+
+    async def catchup(since=0):
+        asked.set()
+        await asyncio.sleep(WAIT)
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        _offline_for(rig, ws)
+        pc.dial()
+        assert asked.wait(WAIT)
+        ws.send_json({"action": "set_erg", "enabled": False})
+        _until(lambda: blemod.bledevices.stops, "ERG going off")
+        ws.send_json({"action": "stop"})
+        _until(lambda: not pc.state.riding, "the release")
+
+
+def test_a_ride_without_the_radio_ends_without_touching_the_next(
+    rig, monkeypatch
+):
+    """Nor does it take the next one's seconds for its own."""
+    pc = rig.pc
+    real, asked = pc.connector._handlers["ble.catchup"], []
+
+    async def catchup(since=0):
+        asked.append(since)
+        return await real(since=since)
+
+    pc.connector._handlers["ble.catchup"] = catchup
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        start = pc.state.ride["started_at"]
+        with _page(rig) as second:
+            _running(second)
+            monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
+            time.sleep(0.2)  # now both are in that wait
+            pc.cut()
+            pc.dial()
+            first.send_json({"action": "stop"})
+            first.send_json({"action": "stop"})
+            _receive_until(
+                first, lambda m: m.get("status") == "finished", "its end")
+            assert blemod.bledevices.stops == 0 and pc.state.riding
+            assert len(asked) <= 1  # by the one that goes on
+            _stop(second)
+    _until(lambda: start in _stored(rig), "the first ride")
     power = _stored(rig)[start]
     assert power == list(range(1, len(power) + 1))
+
+
+@pytest.mark.parametrize("older_connector", [False, True])
+def test_a_ride_the_connector_ended_itself_is_stored_whole(
+    rig, monkeypatch, older_connector
+):
+    """What it sends then need not be all there is: it may have restarted."""
+    pc = rig.pc
+    pc.older = older_connector
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        start = pc.state.ride["started_at"]
+        monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
+        time.sleep(0.2)  # now it is in that wait
+        pc.cut()
+        count = pc.state.buffer.count
+        _until(lambda: pc.state.buffer.count > count + 5, "offline samples")
+        rig.http.held = threading.Event()
+        pc.kill()
+        pc.dial()
+        _stop(ws)
+        rig.http.held.set()
+    _until(lambda: start in _stored(rig), "the whole ride")
+    pc.settled()
+    copies = _copies(rig)
+    assert len(copies) == 1 + older_connector
+    assert [counts for _at, _power, counts in copies] == [True, False][:len(copies)]
+    assert copies[0][0] == start
+    assert set(range(count + 1, count + 5)) <= set(copies[0][1])
+
+
+@pytest.mark.parametrize("end", ["link down", "after the next ride"])
+def test_a_ride_the_connector_had_no_room_for_keeps_the_longer_copy(
+    rig, monkeypatch, end
+):
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0.05)
+    pc = rig.pc
+    pc.dial()
+    with contextlib.ExitStack() as stack, _page(rig) as ws:
+        _running(ws)
+        start = pc.state.ride["started_at"]
+        pc.state.buffer.append = lambda **_sample: None
+        kept = pc.state.buffer.count
+        _receive_until(
+            ws, lambda m: m.get("elapsed", 0) >= kept + 30, "a longer ride")
+        if end == "link down":
+            pc.cut()
+            _offline(ws)
+            _stop(ws)
+            pc.dial()
+        else:
+            second = stack.enter_context(_page(rig))
+            _running(second)
+            _stop(second)
+            _until(lambda: start in _stored(rig), "the connector's copy")
+            _stop(ws)
+    pc.settled()
+    pc.cut()
+    pc.dial()
+    _until(lambda: start in [copy[0] for copy in _copies(rig)], "its copy")
+    pc.settled()
+    copies = _copies(rig)
+    short = next(copy for copy in copies if copy[0] == start)
+    longer = [copy for copy in copies if len(copy[1]) >= kept + 30]
+    assert len(longer) == 1 and longer[0][2] and not short[2]
+
+
+@pytest.mark.parametrize("whole_first", [True, False])
+@pytest.mark.parametrize("fit", ["none", "before", "after"])
+def test_a_ride_stored_twice_counts_once(rig, whole_first, fit):
+    """Also with Zwift's own recording of it, whenever that is imported."""
+    def save(seconds, partial):
+        return importer.save_ride_record(
+            rig.uid, when, seconds, {"power": [200] * seconds}, "Endurance",
+            200.0, None, when.isoformat(), partial=partial)[0]
+
+    def zwift():
+        record = importer._build_record(
+            {"start_time": when.isoformat(), "duration_s": 1010,
+             "streams": {"power": [200] * 1010}}, "zwift.fit", 200.0)
+        row = db.insert_activity(rig.uid, record)
+        importer.link_duplicate_activity(rig.uid, row)
+
+    when = importer.parse_naive(EARLIER)
+    if fit == "before":
+        zwift()
+    for partial in (False, True) if whole_first else (True, False):
+        assert save(950 if partial else 1000, partial) is not None
+        assert save(950 if partial else 1000, partial) is None  # once each
+    if fit == "after":
+        zwift()
+    counted = [len(power) for _at, power, counts in _copies(rig) if counts]
+    assert counted == [1000 if fit == "none" else 1010]
+    assert len(_copies(rig)) == (2 if fit == "none" else 3)
 
 
 @pytest.mark.parametrize("named", [EARLIER, "2020-01-01T00:00:00", ""])

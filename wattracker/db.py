@@ -2775,17 +2775,25 @@ def activities_for_matching(
 
 
 def set_duplicate_of(
-    user_id: int, activity_id: int, primary_id: int, path: Optional[str] = None
+    user_id: int, activity_id: int, primary_id: int, path: Optional[str] = None,
+    with_duplicates: bool = False,
 ) -> bool:
     """Mark ``activity_id`` as a duplicate of ``primary_id`` (same user).
 
     Refuses to build chains: the row must not already be a duplicate or be some
-    other row's primary, and the primary must not itself be a duplicate.
+    other row's primary, and the primary must not itself be a duplicate. With
+    ``with_duplicates`` the row's own duplicates become the primary's.
     """
     if activity_id == primary_id:
         return False
     conn = connect(path)
     try:
+        if with_duplicates:
+            conn.execute(
+                "UPDATE activities SET duplicate_of = ? "
+                "WHERE user_id = ? AND duplicate_of = ? AND id != ?",
+                (primary_id, user_id, activity_id, primary_id),
+            )
         cur = conn.execute(
             "UPDATE activities SET duplicate_of = ? "
             "WHERE user_id = ? AND id = ? AND duplicate_of IS NULL "
@@ -2796,10 +2804,12 @@ def set_duplicate_of(
             (primary_id, user_id, activity_id, user_id, primary_id,
              user_id, activity_id),
         )
-        if cur.rowcount:
-            _invalidate_curve_cache(conn, user_id)
+        if not cur.rowcount:
+            conn.rollback()
+            return False
+        _invalidate_curve_cache(conn, user_id)
         conn.commit()
-        return cur.rowcount > 0
+        return True
     finally:
         conn.close()
 

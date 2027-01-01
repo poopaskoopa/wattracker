@@ -353,6 +353,9 @@ connection, and starting another ride does not touch the ones that wait.
 - **A ride the server rejects** is renamed to `*.rejected` and no longer
   uploaded. The log says why, and so does the tray icon on Windows. It is never
   deleted, and counts towards the 50 until you remove the file.
+- **If the server could not fetch every second it missed**, it stores its own
+  copy of the ride and the connector's. Only the longer one is listed and counts
+  towards training load.
 - **With an older server** a ride can appear twice if you reload the Ride page
   while riding: that server cannot tell the connector which ride it saved, and
   a second copy is better than none.

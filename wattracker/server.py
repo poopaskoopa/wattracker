@@ -136,6 +136,10 @@ ERG_COMMAND_FAILURE_LIMIT = 5
 # so the activity comes out whole. Past it, nobody is coming back in time to be
 # worth holding a rider's workout open for.
 CONNECTOR_OFFLINE_TIMEOUT_S = 300.0
+# How long a connector that is back may take to send the missed seconds while
+# the workout stands still. Past that the ride goes on without them, and the
+# connector's own copy is stored as well.
+CATCH_UP_WAIT_S = 10.0
 
 
 def _ride_loop_time() -> float:
@@ -1726,6 +1730,16 @@ class _RidePage:
         anything that must not happen any more.
         """
         return self._over.is_set()
+
+    async def wait_for(self, task: asyncio.Task, timeout: float) -> bool:
+        """Is ``task`` done? Waits for it, but not past the page's end."""
+        over = asyncio.ensure_future(self._over.wait())
+        try:
+            await asyncio.wait({task, over}, timeout=timeout,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            over.cancel()
+        return task.done()
 
     async def unless_over(self, work):
         """``await work``, or drop it and raise once ``check`` would."""
@@ -6515,61 +6529,29 @@ def create_app() -> FastAPI:
         return conn.live_session is not None
 
     def _connector_has_more(conn: Optional[dict]) -> bool:
-        """Has the connector seconds of this ride that never reached us?
-
-        True from the moment the link drops, however briefly, until the ride
-        has been caught up with.
-        """
+        """Has the connector seconds of this ride that never reached us?"""
         return (
             isinstance(conn, remote_ble.RemoteConnection)
             and conn.missed_samples
         )
 
-    async def _resume_after_offline(
-        websocket: WebSocket,
-        conn: "remote_ble.RemoteConnection",
-        controller: RideController,
-        offline_s: float,
-    ) -> bool:
-        """Take the ride back over, replaying the seconds we were not here for.
+    def _replay(
+        conn: "remote_ble.RemoteConnection", controller: RideController
+    ) -> int:
+        """Put the seconds we were not here for through the state machine.
 
-        The connector kept sampling into its own buffer throughout, so the
-        missing seconds exist - they just have not been through the state
-        machine. Ticking them in one at a time is what makes the saved
-        activity identical to one that never dropped: elapsed advances,
-        pause and resume land where the rider actually stopped and started,
-        and the samples go in in order rather than leaving a hole.
-
-        Returns False when there is no ride left to carry on with, because the
-        connector ended it while we were away.
+        The connector kept sampling into its own buffer throughout. Ticking
+        them in one at a time is what makes the saved activity identical to one
+        that never dropped: elapsed advances, pause and resume land where the
+        rider actually stopped and started, and the samples go in in order
+        rather than leaving a hole.
         """
-        still_riding = True
-        try:
-            rows, still_riding = await remote_ble.resume_ride(conn)
-        except Exception as exc:
-            # Do not fail the ride over a failed catch-up. Riding on with a
-            # gap is strictly better than ending a workout the rider is still
-            # in the middle of.
-            _log.warning("could not replay the missed ride samples: %s", exc)
-            rows = []
-            if not conn.missed_samples:  # or else this is tried again
-                controller.ride_id = None  # the connector's copy is better
+        rows = conn.take_fetched()
         for power, cadence, hr in rows:
             controller.tick(
                 power=int(power or 0), cadence=cadence, hr=hr, dt=1
             )
-        await websocket.send_json({
-            "status": "connector_resumed",
-            "offline_s": round(offline_s, 1),
-            "replayed": len(rows),
-            "riding": still_riding,
-            "message": (
-                f"Connector back after {int(offline_s)}s"
-                + (f"; recovered {len(rows)} seconds of riding." if rows
-                   else ".")
-            ),
-        })
-        return still_riding
+        return len(rows)
 
     def _connector_is_buffering(
         conn: Optional[dict], hold: transfergate.RideHold
@@ -6580,11 +6562,13 @@ def create_app() -> FastAPI:
         having arrived is proof there is a file on the far end holding the
         ride. If none ever did - the buffer failed to open, or it is an older
         connector - then handing it the record would hand it to nobody. So it
-        would if an older one has recorded another ride since, over this one.
+        would if an older one has recorded another ride since, over this one,
+        or if it had to stop recording, which its samples tell as well.
         """
         return (
             isinstance(conn, remote_ble.RemoteConnection)
             and conn.sink.index is not None
+            and not conn.sink.unrecorded
             and (hold.has_radio or conn.keeps_every_ride)
         )
 
@@ -6609,26 +6593,23 @@ def create_app() -> FastAPI:
         if not _connector_has_more(conn):
             return False
         if not _connector_is_buffering(conn, hold):
-            controller.ride_id = None  # if it has one after all, keep both
+            controller.partial = True  # if it has one after all, keep both
             return False
         if not _can_catch_up(conn, hold):
             return True
+        task = conn.catch_up()
+        await asyncio.wait({task}, timeout=_LAST_CATCHUP_WAIT_S)
         try:
-            rows, still_riding = await asyncio.wait_for(
-                remote_ble.resume_ride(conn), _LAST_CATCHUP_WAIT_S
-            )
-        except Exception as exc:
+            if task.done():
+                conn.caught_up()
+        except ConnectorUnavailable as exc:
             _log.warning("could not fetch the missed ride samples: %s", exc)
-            if conn.keeps_every_ride or not _connector_live(conn):
-                return True
-            controller.ride_id = None
-            return False
-        if not still_riding:
+        # It has more still if it ended the ride itself, or was restarted.
+        whole = not _connector_has_more(conn)
+        if not whole and (conn.keeps_every_ride or not _connector_live(conn)):
             return True
-        for power, cadence, hr in rows:
-            controller.tick(
-                power=int(power or 0), cadence=cadence, hr=hr, dt=1
-            )
+        _replay(conn, controller)
+        controller.partial = controller.partial or not whole
         return False
 
     async def _trainer_stopped(conn: "remote_ble.RemoteConnection") -> bool:
@@ -6684,19 +6665,18 @@ def create_app() -> FastAPI:
         """
         if not _connector_is_buffering(conn, hold):
             _log.warning(
-                "the connector never reported buffering this ride; saving "
+                "the connector may not have the whole of this ride; saving "
                 "what reached us rather than deferring to a file that may "
                 "not exist"
             )
-            controller.ride_id = None  # and if it does, both are kept
+            controller.partial = True  # and if it does, both are kept
             await websocket.send_json({
                 "status": "connector_lost",
                 "offline_s": round(offline_s, 1),
                 "buffered": False,
                 "message": (
-                    "The connector is not reachable and never reported "
-                    "recording locally. The ride was saved here, as far as it "
-                    "got."
+                    "The connector does not have the whole ride on your PC. "
+                    "It was saved here, as far as it got."
                 ),
             })
             return False
@@ -7165,6 +7145,9 @@ def create_app() -> FastAPI:
                 inactive_s = 0.0
                 offline_s = 0.0
                 resumed = False
+                catching_up_to = None
+                replayed = 0
+                catching_up_since = 0.0
                 revoked = False
                 ramp_result = _RAMP_UNSET
                 while controller.status != "finished":
@@ -7199,6 +7182,14 @@ def create_app() -> FastAPI:
                             break
                     if controller.status == "finished":
                         break
+
+                    if (
+                        isinstance(conn, remote_ble.RemoteConnection)
+                        and conn.sink.unrecorded and not hold.has_radio
+                    ):
+                        # The connector is free to upload what it has of this
+                        # ride, and may do so before the ride is saved here.
+                        controller.partial = True
 
                     # The connector is the radio. Losing it is not the rider
                     # stopping, so the controller is *frozen* rather than
@@ -7242,12 +7233,60 @@ def create_app() -> FastAPI:
 
                     if offline_s or _connector_has_more(conn):
                         # Another ride may have taken the radio meanwhile.
-                        still_riding = (
-                            hold.has_radio
-                            and await _resume_after_offline(
-                                websocket, conn, controller, offline_s
+                        still_riding = hold.has_radio
+                        if still_riding and _connector_has_more(conn):
+                            # Nothing here waits for the answer but the
+                            # workout: a stop, a closed page or a revoked
+                            # device is acted on whatever becomes of it.
+                            if catching_up_to is not conn.live_session:
+                                catching_up_to = conn.live_session
+                                catching_up_since = tick_started
+                            caught_up = await page.wait_for(
+                                conn.catch_up(), RIDE_POLL_INTERVAL_S
                             )
-                        )
+                            try:
+                                if caught_up:
+                                    still_riding = conn.caught_up()
+                            except ConnectorUnavailable:
+                                caught_up = False  # and asked again when back
+                                await _ride_sleep(max(
+                                    0.0, RIDE_POLL_INTERVAL_S
+                                    - (_ride_loop_time() - tick_started)
+                                ))
+                            if not caught_up and (
+                                page.is_over()
+                                or not _connector_live(conn)
+                                or _ride_loop_time() - catching_up_since
+                                < CATCH_UP_WAIT_S
+                            ):
+                                if not page.is_over():
+                                    await websocket.send_json({
+                                        **controller.state(),
+                                        "connector_offline": True,
+                                        "offline_s": round(offline_s, 1),
+                                    })
+                                continue
+                            if not caught_up:
+                                _log.warning(
+                                    "the connector did not send the seconds "
+                                    "missed by a ride of user %s; going on "
+                                    "without them", uid,
+                                )
+                                conn.ride_on_without()
+                                controller.partial = True
+                        replayed = _replay(conn, controller)
+                        if hold.has_radio:
+                            await websocket.send_json({
+                                "status": "connector_resumed",
+                                "offline_s": round(offline_s, 1),
+                                "replayed": replayed,
+                                "riding": still_riding,
+                                "message": (
+                                    f"Connector back after {int(offline_s)}s"
+                                    + (f"; recovered {replayed} seconds of "
+                                       "riding." if replayed else ".")
+                                ),
+                            })
                         if not still_riding:
                             # The connector gave up on this ride before we
                             # came back - the rider stopped for long enough
@@ -7270,13 +7309,17 @@ def create_app() -> FastAPI:
                         resumed = True
 
                     previous_status = controller.status
-                    controller.poll(
-                        now=poll_now,
-                        minimum_dt=1.0,
-                        # One late tick is ordinary; a gap of more than
-                        # two cadences is a stall nobody measured.
-                        maximum_dt=2.0 * RIDE_POLL_INTERVAL_S,
-                    )
+                    if not replayed:  # or this second is in already
+                        controller.poll(
+                            now=poll_now,
+                            minimum_dt=1.0,
+                            # One late tick is ordinary; a gap of more than
+                            # two cadences is a stall nobody measured.
+                            maximum_dt=2.0 * RIDE_POLL_INTERVAL_S,
+                        )
+                        if isinstance(conn, remote_ble.RemoteConnection):
+                            conn.sink.polled = conn.sink.index
+                    replayed = 0
                     if (
                         controller.erg_enabled
                         and controller.status in
@@ -7383,7 +7426,7 @@ def create_app() -> FastAPI:
                     # refusal and nothing else. The finally block below
                     # releases the radio and closes.
                     if _connector_has_more(conn):
-                        controller.ride_id = None
+                        controller.partial = True
                     await _end_revoked_ride(websocket, controller)
                 else:
                     final_state = controller.state()
@@ -7430,7 +7473,9 @@ def create_app() -> FastAPI:
                     raise
             finally:
                 await page.stop_listening()
-                if not isinstance(conn, remote_ble.RemoteConnection):
+                if isinstance(conn, remote_ble.RemoteConnection):
+                    conn.stop_catching_up()
+                else:
                     try:
                         await _stop_ble_trainer(conn, driven)
                     except BaseException:
@@ -7460,8 +7505,7 @@ def create_app() -> FastAPI:
                     # A failed save is not the end of the ride: the connector
                     # has it all, and uploads what it is not told to delete.
                     hold.settled = controller is None or (
-                        not deferred
-                        and controller.ride_id is not None
+                        not deferred and not controller.partial
                         and (controller.saved or not controller.has_started)
                     )
                     try:

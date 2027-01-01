@@ -39,6 +39,8 @@ log = logging.getLogger(__name__)
 # A scan sweeps for several seconds on the far end, so it needs longer than the
 # default RPC budget.
 _SCAN_TIMEOUT_S = 60.0
+# How soon a connector that did not send all the missed samples is asked again.
+_CATCH_UP_AGAIN_S = 0.5
 _CONNECT_TIMEOUT_S = 60.0
 
 
@@ -64,6 +66,12 @@ class RemoteSampleSink:
         # so the seconds ridden while the link was down are replayed once and
         # the ones that got through are not replayed at all.
         self.index: Optional[int] = None
+        # The index of the newest one that is in the ride. Another may have come
+        # since the last poll, and if the link then goes it never gets there.
+        self.polled: Optional[int] = None
+        # Whether the connector stopped recording, its disk being full, say.
+        # It sends no index with a second that it has not got.
+        self.unrecorded = False
 
     def update(self, power=None, cadence=None, hr=None, index=None) -> None:
         self._at = self._clock()
@@ -75,6 +83,8 @@ class RemoteSampleSink:
                 self.index = int(index)
             except (TypeError, ValueError):
                 pass
+        elif self.index is not None:
+            self.unrecorded = True
 
     @property
     def fresh(self) -> bool:
@@ -253,6 +263,11 @@ class RemoteConnection(dict):
         self.resolve_session = resolve_session
         self.sink = sink
         self._attached = None
+        # The first second of the ride that is missing here, if one is, and
+        # what has been fetched of the gap but not been taken yet.
+        self._missing: Optional[int] = None
+        self._fetched: List[tuple] = []
+        self._catching_up: Optional[asyncio.Task] = None
         # Set while the trainer is connected but not under control: the
         # monotonic time by which ``prepare_trainer`` has to be done.
         self.prepare_by: Optional[float] = None
@@ -272,8 +287,15 @@ class RemoteConnection(dict):
 
     @property
     def missed_samples(self) -> bool:
-        """Whether the connector was away, however briefly, or still is."""
-        return self.resolve_session() is not self._attached
+        """Whether seconds of the ride have gone by that are not here.
+
+        From the moment the link drops, however briefly, until all of them
+        have been fetched, or ``ride_on_without`` them.
+        """
+        return (
+            self._missing is not None
+            or self.resolve_session() is not self._attached
+        )
 
     @property
     def keeps_every_ride(self) -> bool:
@@ -293,9 +315,48 @@ class RemoteConnection(dict):
         session = self.resolve_session()
         if session is None:
             return False
+        if self._missing is None:
+            polled = self.sink.polled
+            self._missing = 0 if polled is None else polled + 1
         session.ble_sink = self.sink
         self._attached = session
         return True
+
+    def catch_up(self) -> asyncio.Task:
+        """Fetching the missed seconds: under way, or begun now.
+
+        Take its result with ``caught_up``.
+        """
+        if self._catching_up is None:
+            self._catching_up = asyncio.create_task(_fetch_missed(self))
+        return self._catching_up
+
+    def caught_up(self) -> bool:
+        """What came of ``catch_up``, now that it is done.
+
+        Whether there is a ride left to carry on with: the connector ends it if
+        the rider stops for long enough with nobody driving. Raises if the link
+        went again.
+        """
+        task, self._catching_up = self._catching_up, None
+        return task.result()
+
+    def stop_catching_up(self) -> None:
+        task, self._catching_up = self._catching_up, None
+        if task is not None:
+            task.cancel()
+            task.add_done_callback(
+                lambda done: done.cancelled() or done.exception())
+
+    def take_fetched(self) -> List[tuple]:
+        """Missed seconds, ``(power, cadence, hr)``, each of them only once."""
+        rows, self._fetched = self._fetched, []
+        return rows
+
+    def ride_on_without(self) -> None:
+        """Leave the gap. The next one is only as long as its own outage."""
+        self.stop_catching_up()
+        self._missing = None
 
 
 async def bluetooth_available(session) -> "tuple[bool, str]":
@@ -479,8 +540,8 @@ async def prepare_trainer(session, conn: RemoteConnection) -> None:
     conn["errors"] = [str(e) for e in (result.get("errors") or [])]
 
 
-async def resume_ride(conn: RemoteConnection) -> "tuple[List[tuple], bool]":
-    """Take a ride back over after a reconnect.
+async def _fetch_missed(conn: RemoteConnection) -> bool:
+    """Take a ride back over after a reconnect. See ``RemoteConnection``.
 
     Three things have to happen and none of them is optional: the returning
     connector's samples have to be pointed at this ride's sink again (a new
@@ -489,35 +550,51 @@ async def resume_ride(conn: RemoteConnection) -> "tuple[List[tuple], bool]":
     while we were away have to come back so they land in the activity instead
     of becoming a hole in it.
 
-    Returns ``(rows, still_riding)``. Rows are ``(power, cadence, hr)``, in
-    order, ready to be ticked into a RideController one second at a time.
-    ``still_riding`` is False when the connector ended the ride on its own
-    while we were away - it does that if the rider stops for long enough with
-    nobody driving - in which case the samples are still worth having but
-    there is nothing left to carry on with.
+    Asks until nothing is missing. An answer is only believed if it has every
+    second it says there are: the connector sends none if it cannot read its
+    file. Ends with an error only if the link is lost; whoever waits for this
+    decides for how long.
     """
-    conn.attach()
-    since = 0 if conn.sink.index is None else conn.sink.index + 1
-    result = await conn.session.call("ble.catchup", {"since": since}) or {}
-    rows: List[tuple] = []
-    for row in result.get("samples") or []:
-        if not isinstance(row, (list, tuple)) or len(row) != 3:
+    if not conn.attach():
+        raise ConnectorUnavailable("connector disconnected")
+    session = conn._attached
+    while True:
+        if conn.live_session is not session:
+            raise ConnectorUnavailable("connector disconnected")
+        since = conn._missing
+        try:
+            result = await session.call("ble.catchup", {"since": since})
+        except ConnectorUnavailable:
+            raise
+        except Exception as exc:
+            log.warning("could not fetch the missed ride samples: %s", exc)
+            result = None
+        if not isinstance(result, dict):
+            result = {"active": True}
+        samples = result.get("samples")
+        rows = [
+            tuple(row) for row in (samples if isinstance(samples, list) else [])
+            if isinstance(row, (list, tuple)) and len(row) == 3
+        ]
+        if not result.get("active"):
+            conn._fetched += rows
+            return False
+        count = result.get("count")
+        if not isinstance(count, int) or not since <= count <= since + len(rows):
+            await asyncio.sleep(_CATCH_UP_AGAIN_S)
             continue
-        rows.append((row[0], row[1], row[2]))
-    count = result.get("count")
-    if isinstance(count, int) and count > 0:
-        # Where the live stream resumes from. Never wound backwards: the sink
-        # is attached before the call, so frames that arrived during it are
-        # already further ahead than the snapshot the connector answered with,
-        # and rewinding would replay them again at the next drop.
-        conn.sink.index = max(count - 1, conn.sink.index or 0)
-    still_riding = bool(result.get("active"))
-    log.info(
-        "resumed a ride through the connector: replaying %d sample(s) from "
-        "%d%s", len(rows), since,
-        "" if still_riding else " (the connector has already ended it)",
-    )
-    return rows, still_riding
+        conn._fetched += rows
+        conn._missing = since + len(rows)
+        log.info("resumed a ride through the connector: replaying %d "
+                 "sample(s) from %d", len(rows), since)
+        # The live ones that came in meanwhile are not polled, and may be newer
+        # than the answer.
+        if conn.sink.index is None or conn.sink.index < conn._missing:
+            if rows:  # the newest there is, and not what came before the gap
+                conn.sink.update(*rows[-1], index=conn._missing - 1)
+            conn.sink.polled = conn.sink.index
+            conn._missing = None
+            return True
 
 
 async def release(

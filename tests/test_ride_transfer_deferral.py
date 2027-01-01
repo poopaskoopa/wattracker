@@ -1473,7 +1473,7 @@ def test_a_reconnect_during_the_ride_does_not_let_transfers_in(
 ):
     rider.add_file(1)
     async def catchup(since=0):
-        return {"samples": [], "count": 0, "active": True}
+        return {"samples": [], "count": since, "active": True}
 
     async def done(**_params):
         return {"available": True, "enabled": False}

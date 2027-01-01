@@ -174,9 +174,10 @@ class RideController:
         self.started_at = started_at
         self.activity_id: Optional[int] = None
         self.saved_record: Optional[dict] = None
-        # What a connector knows this ride by. None if it has no copy, or this
-        # one lacks seconds that are in the connector's.
+        # What a connector knows this ride by, if one records it too.
         self.ride_id = ride_id
+        # Whether this copy may lack seconds that are in the connector's.
+        self.partial = False
         # Whether the ride is stored. ``activity_id`` may be None even so.
         self.saved = False
         # ``tick`` is deterministic for simulations and replay. Live polling
@@ -573,11 +574,12 @@ class RideController:
             ftp=self.ftp,
             workout_id=self.workout_id,
             ride_id=self.ride_id,
+            partial=self.partial,
         )
         if self.activity_id is None and self.ride_id:
             # The connector's copy was first.
             self.activity_id = db.activity_id_for_hash(
-                self.user_id, importer.ride_hash(self.ride_id)
+                self.user_id, importer.ride_hash(self.ride_id, self.partial)
             )
 
     # ------------------------------------------------------------- state
