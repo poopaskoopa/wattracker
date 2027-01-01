@@ -493,15 +493,23 @@ def _no_comparison(
 
 def _matched_baseline(watts: float, bp: np.ndarray, bh: np.ndarray,
                       bw: np.ndarray) -> Optional[tuple]:
-    """Mean (power, hr) of the baseline blocks nearest ``watts``, or None when
-    none is within ``HR_MATCH_TOLERANCE_W``."""
+    """(power, hr, indices): the means of the baseline blocks nearest
+    ``watts``, and which blocks those are. None when none is within
+    ``HR_MATCH_TOLERANCE_W``."""
     off = np.abs(bp - watts)
     nearest = float(off.min())
     if nearest > HR_MATCH_TOLERANCE_W:
         return None
     use = off <= min(HR_MATCH_TOLERANCE_W, nearest + HR_MATCH_TIE_W)
     return (float(np.average(bp[use], weights=bw[use])),
-            float(np.average(bh[use], weights=bw[use])))
+            float(np.average(bh[use], weights=bw[use])),
+            np.flatnonzero(use).tolist())
+
+
+def _baseline_used(rides: Iterable[tuple]) -> int:
+    """Baseline blocks behind these ``per_ride`` comparisons, each counted
+    once however many recent blocks were compared with it."""
+    return len(set().union(*(r[6] for r in rides)))
 
 
 def hr_efficiency_signal(
@@ -521,6 +529,8 @@ def hr_efficiency_signal(
     usable line, recent blocks with no baseline block near their power are left
     out, and with too few left the signal abstains: power per heartbeat at
     different powers says which powers were ridden, not how fit the rider is.
+    Only the baseline blocks those comparisons used, and only the recent rides
+    still in after the exclusions, count toward the minimums and confidence.
     """
     base = []                      # (power, hr, weight)
     recent_rides = []              # (age, [(p, hr)], decoupling or None)
@@ -542,7 +552,6 @@ def hr_efficiency_signal(
             recent_rides.append((age, blocks, dec))
     if not _enough_to_compare(len(base), [len(b) for _, b, _ in recent_rides]):
         return _no_comparison(recorded, current, now)
-    n_base = len(base)
     bp = np.array([b[0] for b in base])
     bh = np.array([b[1] for b in base])
     bw = np.array([b[2] for b in base])
@@ -557,7 +566,15 @@ def hr_efficiency_signal(
             return "excluded"
         return "anomalous" if resid > threshold else "clean"
 
-    # Per recent ride: (age, blocks, dec, offset bpm, shift, status)
+    def _too_little(left_out: str = "") -> Signal:
+        return Signal("hr_efficiency", None, 0.0,
+                      f"Heart rate: too little steady riding within "
+                      f"{HR_MATCH_TOLERANCE_W:.0f} W of the same power in both "
+                      f"the last 2 weeks and the 5 weeks before to compare at "
+                      f"matched power{left_out}.", abstain="insufficient")
+
+    # Per recent ride: (age, blocks, dec, offset bpm, shift, status, indices of
+    # the baseline blocks it was compared with)
     per_ride = []
     if slope is not None:
         resid_sd = max(2.0, float(np.sqrt(np.average(
@@ -569,7 +586,9 @@ def hr_efficiency_signal(
             resid = float(np.mean(rh - (intercept + slope * rp)))
             # bpm lower at matched power -> watts more at matched HR
             shift = (-resid / slope) / float(np.mean(rp))
-            per_ride.append((age, blocks, dec, resid, shift, _status(resid)))
+            # The line goes through every baseline block.
+            per_ride.append((age, blocks, dec, resid, shift, _status(resid),
+                             range(len(base))))
     else:
         threshold = HR_ANOMALY_MIN_BPM
         for age, blocks, dec in recent_rides:
@@ -577,25 +596,20 @@ def hr_efficiency_signal(
                        if (m := _matched_baseline(p, bp, bh, bw)) is not None]
             if not matched:
                 continue
-            resid = float(np.mean([h - mh for _, h, (_, mh) in matched]))
+            resid = float(np.mean([h - mh for _, h, (_, mh, _) in matched]))
             # Power per beat against the same matched blocks. Up to the
             # tolerance the powers still differ, and a few watts more explain a
             # few bpm more; then this is about zero (the band below holds) or
             # points the other way from the bpm offset (the sign gate holds).
             shift = float(np.mean([(p / h) / (mp / mh)
-                                   for p, h, (mp, mh) in matched])) - 1.0
+                                   for p, h, (mp, mh, _) in matched])) - 1.0
             per_ride.append((age, [(p, h) for p, h, _ in matched], dec, resid,
-                             shift, _status(resid)))
+                             shift, _status(resid),
+                             {i for _, _, (_, _, idx) in matched for i in idx}))
         # Hold the comparable part to the minimums the whole window met.
-        rp = np.array([p for r in per_ride for p, _ in r[1]])
-        n_base = sum(1 for w in bp
-                     if rp.size and np.abs(rp - w).min() <= HR_MATCH_TOLERANCE_W)
-        if not _enough_to_compare(n_base, [len(r[1]) for r in per_ride]):
-            return Signal("hr_efficiency", None, 0.0,
-                          f"Heart rate: too little of the last 2 weeks was "
-                          f"ridden within {HR_MATCH_TOLERANCE_W:.0f} W of steady "
-                          f"riding in the 5 weeks before to compare at matched "
-                          f"power.", abstain="insufficient")
+        if not _enough_to_compare(_baseline_used(per_ride),
+                                  [len(r[1]) for r in per_ride]):
+            return _too_little()
 
     total = len(per_ride)
     kept = [r for r in per_ride if r[5] != "excluded"]
@@ -618,6 +632,14 @@ def hr_efficiency_signal(
                       f"heart rate well above what their power predicts{off} "
                       f"(heat, illness or a strap fault?); heart rate is not "
                       f"used this week.", rides=total, abstain="anomalous")
+    n_base = _baseline_used(kept)
+    # A ride left out above no longer supports the comparison, nor do the
+    # baseline blocks only it was compared with.
+    if slope is None and not _enough_to_compare(
+            n_base, [len(r[1]) for r in kept]):
+        return _too_little(f" once {excluded} ride{'s' if excluded != 1 else ''}"
+                           f" more than {limit} off "
+                           f"{'are' if excluded != 1 else 'is'} left out")
 
     def _discount(r) -> float:
         return HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0

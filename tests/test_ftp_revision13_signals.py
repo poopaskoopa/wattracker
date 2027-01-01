@@ -415,6 +415,94 @@ def test_matched_hr_keeps_the_anomaly_and_fault_limits(dh, kind):
     _assert_held(est)
 
 
+# ------------------------- only the evidence compared counts as support (#555)
+def _parts(days, *parts, rpe=None):
+    """A ride of (minutes, watts, bpm) parts; its first 5 minutes are warm-up,
+    so ten minutes are one usable block."""
+    watts = [float(w) for m, w, _ in parts for _ in range(m * 60)]
+    hr = [b for m, _, b in parts for _ in range(m * 60)]
+    return fe.Ride(_r(days, 0).when, len(watts), watts, hr,
+                   [85] * len(watts), rpe)
+
+
+def _one_block(days, bpm=136):
+    """Twenty minutes rated 8 with one usable heart-rate block."""
+    return _parts(days, (10, 165, bpm), (10, 165, None), rpe=8)
+
+
+def _assert_insufficient(est):
+    assert _hr(est).estimate is None and _hr(est).abstain == "insufficient"
+    assert _hr(est).confidence == 0.0
+    _assert_held(est)
+
+
+def test_baseline_blocks_not_compared_do_not_count():
+    """Repro: one block at 165 W was compared; eleven at 169 W, inside the
+    tolerance but not the nearest, met the minimum for it. 240 W -> 233 W."""
+    est = _estimate([_parts(18, (10, 165, 130)), _r(19, 169, 140)]
+                    + _harder(136, (1, 2)))
+    _assert_insufficient(est)
+
+
+def test_an_excluded_ride_does_not_unlock_the_recent_minimum():
+    """Repro: two blocks are too few, until a ride 50 bpm off, itself left out,
+    brought its own blocks. 240 W -> 233 W."""
+    rides = [_r(18, 165, 130), _one_block(1), _one_block(2)]
+    _assert_insufficient(_estimate(rides))
+    est = _estimate(rides + [_r(3, 165, 180, 8)])
+    _assert_insufficient(est)
+    assert "once 1 ride more than 12 bpm off is left out" in _hr(est).reason
+
+
+def test_baseline_compared_only_with_an_excluded_ride_does_not_count():
+    """Enough recent blocks stay, but against one baseline block; the other
+    eleven were only ever compared with the ride left out."""
+    est = _estimate([_parts(18, (10, 165, 130)), _r(19, 171, 130)]
+                    + _harder(136, (1, 2)) + [_r(3, 171, 180, 8)])
+    _assert_insufficient(est)
+
+
+@pytest.mark.parametrize("minutes,blocks", [(35, 6), (30, 5)])
+def test_six_compared_baseline_blocks_confirm_a_drop_five_do_not(minutes, blocks):
+    """The unused 169 W blocks add nothing to either the minimum or the
+    confidence, and nor does a recent ride that was left out."""
+    est = _estimate([_parts(18, (minutes, 165, 130)), _r(19, 169, 140)]
+                    + _harder(136, (1, 2)) + [_r(3, 165, 180, 8)])
+    if blocks < fe.HR_MIN_BASE_BLOCKS:
+        _assert_insufficient(est)
+        return
+    assert _hr(est).agreeing == 2 and "6 bpm higher" in _hr(est).reason
+    # 2 of 3 rides clean, 22 recent blocks, 6 of 12 baseline blocks.
+    assert _hr(est).confidence == pytest.approx(0.6 * 0.8 * 2 / 3 * 6 / 12)
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
+def test_confidence_counts_only_retained_recent_blocks():
+    """Two rides of two blocks each stay in; the excluded hour adds none."""
+    short = [_parts(d, (15, 165, 136), (10, 165, None), rpe=8) for d in (1, 2)]
+    est = _estimate([_r(18, 165, 130)] + short + [_r(3, 165, 180, 8)])
+    assert _hr(est).confidence == pytest.approx(
+        0.6 * 0.8 * 2 / 3 * 4 / 12 * 11 / 12)
+    assert est.direction == "down"
+
+
+@pytest.mark.parametrize("days", [(1, 2), (1, 2, 3, 4, 5, 6)])
+def test_reusing_a_baseline_block_does_not_add_support(days):
+    """Five baseline blocks, compared with every block of every recent ride,
+    are five."""
+    est = _estimate([_parts(18, (30, 165, 130))] + [_r(19, 169, 140)]
+                    + _harder(136, days))
+    _assert_insufficient(est)
+
+
+def test_reusing_baseline_blocks_does_not_add_confidence():
+    base = [_parts(18, (35, 165, 130))]
+    two, six = (_hr(_estimate(base + _harder(136, days)))
+                for days in ((1, 2), (1, 2, 3, 4, 5, 6)))
+    want = pytest.approx(0.6 * 0.8 * 6 / 12)
+    assert two.confidence == want and six.confidence == want
+
+
 def test_hr_reason_and_effect_direction_agree():
     """Random fallback weeks: the reason, the estimate and the agreeing rides
     all name the direction of the matched-power offset, or none."""
