@@ -36,6 +36,7 @@ from contextlib import closing
 import pytest
 
 from wattracker import config
+from wattracker import db as _db  # noqa: F401  (not first while os.name is patched)
 
 #: Stand-in for a real Windows %SystemRoot%. Set explicitly in the tests rather
 #: than relied on from the environment, because the machines this suite runs on
