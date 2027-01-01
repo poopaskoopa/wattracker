@@ -81,8 +81,8 @@ class BleState:
         self.turns = 0
         self.began = 0.0  # when the connect that made ``conn`` arrived
         self._outdated: Optional[asyncio.Future] = None
-        # How often the server has turned ERG off. Doing so calls off turning
-        # it on, if that is still under way.
+        # How often the server has turned ERG off, or asked for a bare 0 W.
+        # Doing so calls off turning it on, if that is still under way.
         self.disarmed = 0
         # Connections nobody wanted by the time they were made. They wait here
         # for the next time the radio is let go of: a trainer cannot be told to
@@ -419,12 +419,18 @@ def build_ble_handlers(
         enabled: bool = False, watts: Optional[int] = None,
         force_rearm: bool = False,
     ) -> dict:
+        """Turn ERG on at ``watts``, change its target, or turn it off.
+
+        0 W without ``force_rearm`` is how a server takes the load off before
+        a stop. It never starts the trainer, and calls off anything that would.
+        """
         conn = state.conn or {}
         trainer = conn.get("trainer")
         if trainer is None:
             return {"available": False, "enabled": False,
                     "error": "No FTMS trainer is connected."}
-        if not enabled:
+        unload = enabled and watts == 0 and not force_rearm
+        if unload or not enabled:
             state.disarmed += 1
         began = (state.attempt, state.disarmed)
 
@@ -433,7 +439,9 @@ def build_ble_handlers(
 
         try:
             if enabled:
-                if watts is None:
+                if unload:
+                    await trainer.async_set_target_power(0, cancelled=cancelled)
+                elif watts is None:
                     await trainer.async_enable_erg(cancelled=cancelled)
                 elif force_rearm or not getattr(trainer, "erg_enabled", False):
                     # enable_erg(target) rather than a bare set: after a pause

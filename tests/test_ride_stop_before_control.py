@@ -13,7 +13,7 @@ import asyncio
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +31,7 @@ from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
 from wattracker_connector.buffer import RideBuffer  # noqa: E402
 
+import conftest_connector  # noqa: E402
 from conftest import _drain_until_close, _receive_until  # noqa: E402
 from conftest_connector import attach_connector  # noqa: E402
 
@@ -159,6 +160,7 @@ class Setup:
         if self.kind == "older connector":
             self._age(connector._handlers)
         if connector is not None:
+            self.handlers = connector._handlers
             for method in [m for m in connector._handlers if m[:4] == "ble."]:
                 self._watch(connector._handlers, method)
         return self
@@ -566,6 +568,184 @@ def test_stopping_with_erg_off_does_not_turn_it_on(
             told = _drain_until_close(ws)
         _only_let_go_after(gatt.log, ("stopped",))
         assert told[-1]["status"] == "finished" and len(saved) == 1
+
+
+class Line:
+    """What a connector talks through, and goes on with after it has redialled."""
+
+    def __init__(self, session):
+        self.session, self.redialled = session, threading.Event()
+
+    def send_text(self, text):
+        self.session.send_text(text)
+
+    def receive_text(self):
+        session = self.session
+        try:
+            return session.receive_text()
+        except Exception:  # replaced, or closed for good
+            if not self.redialled.wait(1.0) or session is self.session:
+                raise
+            return self.session.receive_text()
+
+
+@contextmanager
+def _redialled(setup, line):
+    """The connector's link is replaced: answers still to come are lost."""
+    attached = setup.attached
+    with setup.client.websocket_connect("/connector/ws", headers={
+        "Authorization": f"Bearer {attached._token}", **attached.headers,
+    }) as session:
+        session.receive_json()
+        line.session = session
+        line.redialled.set()
+        yield
+
+
+def _written_after(log, end):
+    return [entry[1:] for entry in log[log.index(end) + 1:]
+            if entry[0] == "write"]
+
+
+def _ride_with_erg(ws, kind):
+    _wait_for(ws, status="connected")
+    if kind != "local":
+        ws.send_json({"action": "set_erg", "enabled": True})
+    _wait_for(ws, status="running", erg_enabled=True)
+
+
+@pytest.mark.parametrize("kind", ["connector", "older connector"])
+@pytest.mark.parametrize("ending", ["stop", "page closed"])
+def test_ending_a_ride_whose_erg_went_off_unseen_does_not_start_the_trainer(
+    installation, gatt, page, pedals, saved, monkeypatch, kind, ending
+):
+    """The answer saying that ERG is off was lost with the connector's link."""
+    lines = []
+
+    class Redialling(conftest_connector.FakeConnector):
+        def __init__(self, session, handlers):
+            lines.append(Line(session))
+            super().__init__(lines[0], handlers)
+
+    monkeypatch.setattr(conftest_connector, "FakeConnector", Redialling)
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_with_erg(ws, kind)
+            gatt.results[TARGET] = 0x04
+            gatt.hold[TARGET] = hold = Hold()
+            assert hold.reached.wait(WAIT)
+            monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 0.5)
+            with _redialled(setup, lines[0]):
+                trainer = setup.attached._ble_state.conn["trainer"]
+                hold.go.set()
+                _until(lambda: not trainer.erg_enabled, "ERG going off")
+                del gatt.hold[TARGET], gatt.results[TARGET]
+                gatt.log.append(("ended",))
+                if ending == "stop":
+                    ws.send_json({"action": "stop"})
+                    told = _drain_until_close(ws)
+                    assert told[-1]["status"] == "finished"
+                else:
+                    ws.close()
+                _until(lambda: gatt.log[-1][0] == "disconnect", "the release")
+                _until(lambda: len(saved) == 1, "the ride saved")
+        # The release stops it once more.
+        unloaded = [(TARGET, 0)] if kind == "connector" else []
+        assert _written_after(gatt.log, ("ended",)) == [
+            *unloaded, (STOP,), (STOP,)]
+
+
+@pytest.mark.parametrize("kind", ["connector", "older connector"])
+def test_a_ride_ended_by_an_unanswered_erg_off_does_not_start_the_trainer(
+    installation, gatt, pedals, saved, kind
+):
+    """ERG is off, but the server gave up waiting to be told so."""
+    answer, late = Hold(), threading.Event()
+    with installation(kind) as setup:
+        handlers = setup.handlers
+        set_erg = handlers["ble.set_erg"]
+
+        async def slow_to_say_off(**params):
+            told = await set_erg(**params)
+            if not params["enabled"] and not answer.reached.is_set():
+                gatt.log.append(("off",))
+                await answer()
+            return told
+
+        handlers["ble.set_erg"] = slow_to_say_off
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_with_erg(ws, kind)
+            _receive_until(ws, lambda m: m.get("elapsed", 0) >= 1, "a second")
+            session = connectorhub.get(setup.uid)
+            resolve, session.peer._timeout = session.peer.resolve, 1.0
+
+            def resolved(message):
+                known = resolve(message)
+                if answer.go.is_set():
+                    late.set()
+                return known
+
+            session.peer.resolve = resolved
+            ws.send_json({"action": "set_erg", "enabled": False})
+            assert answer.reached.wait(WAIT)
+            _drain_until_close(ws)
+        assert connectorhub.get(setup.uid) is session  # the link never went
+        assert not answer.go.is_set()
+        # The release stops it once more.
+        unloaded = [(TARGET, 0)] if kind == "connector" else []
+        assert _written_after(gatt.log, ("off",)) == [
+            *unloaded, (STOP,), (STOP,)]
+        assert setup.calls[-1][0] == "ble.release"
+        setup.is_released()
+        assert len(saved) == 1
+        ended = list(gatt.log)
+        answer.go.set()
+        assert late.wait(WAIT)
+        time.sleep(0.1)
+        assert gatt.log == ended and len(saved) == 1
+        assert len(db.list_activities(setup.uid)) == 1
+        session.peer._timeout = WAIT
+        gatt.watts = 0
+        setup.rides_normally(gatt)
+
+
+@both
+def test_stop_during_a_target_takes_the_load_off_before_the_stop(
+    installation, gatt, page, pedals, saved, kind
+):
+    """A trainer that will not take a stop must not be left at that target."""
+    with installation(kind) as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_with_erg(ws, kind)
+            gatt.results[STOP] = 0x04
+            gatt.hold[TARGET] = hold = Hold()
+            assert hold.reached.wait(WAIT)
+            ws.send_json({"action": "stop"})
+            _until(lambda: ("stopped",) in gatt.log, "the stop")
+            time.sleep(0.05)
+            hold.go.set()
+            told = _drain_until_close(ws)
+        assert told[-1]["status"] == "finished" and len(saved) == 1
+        _only_let_go_after(gatt.log, ("stopped",))
+        assert _written_after(gatt.log, ("stopped",))[:2] == [(TARGET, 0), (STOP,)]
+        setup.is_released()
+        gatt.watts = 0
+        setup.rides_normally(gatt)
+
+
+def test_an_older_connector_is_sent_only_the_stop(
+    installation, gatt, page, pedals, saved
+):
+    """It would start a trainer whose ERG is off to give it a zero target."""
+    with installation("older connector") as setup:
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_with_erg(ws, "older connector")
+            ws.send_json({"action": "stop"})
+            _drain_until_close(ws)
+        _only_let_go_after(gatt.log, ("stopped",))
+        assert {"enabled": True, "watts": 0, "force_rearm": False} not in [
+            params for _method, params in setup.calls]
+        setup.is_released()
 
 
 @pytest.mark.parametrize("rearmed_by", ["the rider", "pedalling again"])
@@ -1116,6 +1296,41 @@ def test_a_connect_left_behind_does_not_stop_the_next_rides_trainer(
         assert gatt.targets == [150] and state.conn["trainer"].erg_enabled
         if in_time:
             assert gatt.log.index(("write", STOP)) < gatt.log.index(_LET_GO[0])
+
+    _handlers(tmp_path, monkeypatch, scenario)
+
+
+def test_a_zero_target_never_starts_the_trainer(tmp_path, monkeypatch, gatt):
+    """Nor lets an arming go on, whenever in it the target arrives."""
+    async def scenario(state, handlers):
+        armed = []
+        zero = {"enabled": True, "watts": 0, "force_rearm": False}
+        for turns in range(40):
+            await handlers["ble.connect"](prepare=False, **_BEGIN)
+            await handlers["ble.prepare"]()
+            await handlers["ble.set_erg"](enabled=False)
+            gatt.ops.clear()
+            told = await handlers["ble.set_erg"](**zero)
+            assert told["enabled"] is False and gatt.ops == [TARGET]
+            gatt.log.clear()
+            end = asyncio.Event()
+            gatt.on_write = lambda op: (
+                op == CONTROL and _in_turns(turns, end.set))
+            arming = asyncio.create_task(
+                handlers["ble.set_erg"](enabled=True, watts=150))
+            await end.wait()
+            gatt.on_write = None
+            gatt.log.append(("ended",))
+            await handlers["ble.set_erg"](**zero)
+            await arming
+            assert _written_after(gatt.log, ("ended",)) == [(TARGET, 0)], turns
+            armed.append(("write", TARGET, 150) in gatt.log)
+            # Asked for as an arming, it is one.
+            gatt.ops.clear()
+            told = await handlers["ble.set_erg"](**{**zero, "force_rearm": True})
+            assert told["enabled"] is True
+            assert gatt.ops == [CONTROL, START, TARGET]
+        assert set(armed) == {False, True}
 
     _handlers(tmp_path, monkeypatch, scenario)
 

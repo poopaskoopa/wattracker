@@ -6310,11 +6310,8 @@ def create_app() -> FastAPI:
             async_set_target = getattr(trainer, "async_set_target_power", None)
             if not driven:
                 pass
-            elif (
-                isinstance(trainer, remote_ble.RemoteTrainer)
-                and not trainer.erg_enabled
-            ):
-                pass  # a target would have the connector start it again
+            elif isinstance(trainer, remote_ble.RemoteTrainer):
+                await trainer.async_unload()
             elif callable(async_set_target):
                 await async_set_target(0)
             else:

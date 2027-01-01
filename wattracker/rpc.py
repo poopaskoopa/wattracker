@@ -70,12 +70,14 @@ RECORDING_HEADER = "X-Wattracker-Recording"
 # Handshake header in which a connector says ("1") that it can connect a
 # trainer without commanding it: it takes ``prepare`` on ble.connect, and has
 # ble.prepare. That is what lets a rider stop a ride while it is connecting and
-# have the trainer left alone.
+# have the trainer left alone. It also says that a bare 0 W target on
+# ble.set_erg never starts a trainer, so it is safe to send before a stop.
 #
 # Both ends have to know it. An older connector does not send it, and is not
 # asked: it takes control of the trainer inside ble.connect, before the server
-# can tell it about a stop, and is then told to let go. An older server ignores
-# it and never sends ``prepare``, so the connector does the same for it.
+# can tell it about a stop, and is then told to let go, without the 0 W. An
+# older server ignores it and never sends ``prepare``, so the connector does
+# the same for it.
 PREPARES_HEADER = "X-Wattracker-Prepares"
 
 

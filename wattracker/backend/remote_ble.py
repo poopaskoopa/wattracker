@@ -214,6 +214,17 @@ class RemoteTrainer:
             True, watts, force_rearm=False, cancelled=cancelled
         )
 
+    async def async_unload(self) -> None:
+        """Set 0 W before a stop, without ever starting the trainer.
+
+        Whether ERG is on is for the connector to judge: ``erg_enabled`` here
+        is only what its last answer said, and answers get lost. An older
+        connector would start a trainer whose ERG is off, so it is not asked:
+        its trainer gets the stop alone.
+        """
+        if self._session.prepares:
+            await self._command(True, 0)
+
     async def async_stop(self) -> None:
         await self._command(False)
 
