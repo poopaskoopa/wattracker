@@ -63,6 +63,16 @@ param operatorWipePrincipalId string = ''
 // ("Rollback") gives the commands that delete the four assignments.
 @description('Owner switch for rider account wipes (#170). True grants the read identity the scope-wipe delete roles on the objects container, CloudObjects and CloudAuth (never CloudControl), plus blobs/write on per-scope lease blobs only (ABAC path condition), and sets WATTRACKER_CLOUD_ALLOW_ACCOUNT_WIPE=1 on the read app only. False (the default) grants nothing, but switching an existing deployment back to false removes only the flag: incremental deploys leave the assignments, which infra/azure/DEPLOY.md says how to delete.')
 param enableAccountWipe bool = false
+// Cloudflare in front of both apps. docs/cloudflare-front-door.md is the order
+// to turn these on in; the defaults leave both apps exactly as they were.
+@description('Public hostname of the read app behind Cloudflare, bare (no scheme or path), for example cloud.example.com. Set it together with syncCustomDomain and customDomainCertificateName, or leave all three empty.')
+param readCustomDomain string = ''
+@description('Public hostname of the sync app behind Cloudflare, bare. When set, the read app hands it to enrolling desktops instead of the generated Azure hostname.')
+param syncCustomDomain string = ''
+@description('Name of a certificate already uploaded to the Container Apps environment that covers both custom domains. Only the name: the certificate and its private key never pass through this template.')
+param customDomainCertificateName string = ''
+@description('Owner switch: true makes both apps refuse every client address outside cloudflare-ipv4.json, which includes the generated Azure hostnames. Requires the custom domains. False removes the rules on the next deployment.')
+param restrictIngressToCloudflare bool = false
 
 var vnetName = 'wattracker-vnet'
 var envName = 'wattracker-aca-env'
@@ -80,6 +90,36 @@ var readAccountWipeEnv = enableAccountWipe ? [
     value: '1'
   }
 ] : []
+// All three custom-domain parameters or none: a half-filled set stops the
+// deployment instead of quietly deploying without the binding.
+var customDomainsEnabled = empty(readCustomDomain) && empty(syncCustomDomain) && empty(customDomainCertificateName)
+  ? false
+  : empty(readCustomDomain) || empty(syncCustomDomain) || empty(customDomainCertificateName)
+      ? fail('readCustomDomain, syncCustomDomain and customDomainCertificateName must be set together')
+      : length(filter(['/', ':', ' '], mark => contains('${readCustomDomain}${syncCustomDomain}', mark))) > 0
+          ? fail('readCustomDomain and syncCustomDomain must be bare hostnames, without a scheme, port, path or spaces')
+          : toLower(readCustomDomain) == toLower(syncCustomDomain)
+              ? fail('readCustomDomain and syncCustomDomain must be different hostnames')
+              : true
+var customDomainCertificateId = '${appEnv.id}/certificates/${customDomainCertificateName}'
+// Checked in with its source and date; scripts/check_cloudflare_ips.py compares
+// it with what Cloudflare publishes today.
+var cloudflareIpv4Cidrs = loadJsonContent('cloudflare-ipv4.json', 'ipv4_cidrs')
+// Container Apps reads an empty rule list as "allow everyone", so an empty
+// range list must never reach it while the switch is on. Without the custom
+// domains the lock would leave no hostname that works.
+var ingressAllowRules = !restrictIngressToCloudflare
+  ? []
+  : !customDomainsEnabled
+      ? fail('restrictIngressToCloudflare needs readCustomDomain, syncCustomDomain and customDomainCertificateName')
+      : empty(cloudflareIpv4Cidrs)
+          ? fail('restrictIngressToCloudflare needs at least one range in cloudflare-ipv4.json')
+          : map(cloudflareIpv4Cidrs, (cidr, index) => {
+              name: 'cloudflare-${index}'
+              description: 'Cloudflare proxy range'
+              ipAddressRange: cidr
+              action: 'Allow'
+            })
 // #170: the ABAC condition on every assignment of `wipeLockRoleDefinition`.
 // It allows the role's one action, blobs/write, only on a blob whose path
 // matches the per-scope lease blob `AzureTenantStore._lock_blob_name` builds:
@@ -287,6 +327,17 @@ resource readApp 'Microsoft.App/containerApps@2023-05-01' = {
         targetPort: 8000
         transport: 'http'
         clientCertificateMode: 'Ignore'
+        // Always declared, empty when off. A redeploy replaces the ingress
+        // block, so a binding or rule made only with the CLI would not last,
+        // and an explicit empty list is what takes the rules away again.
+        customDomains: customDomainsEnabled ? [
+          {
+            name: readCustomDomain
+            certificateId: customDomainCertificateId
+            bindingType: 'SniEnabled'
+          }
+        ] : []
+        ipSecurityRestrictions: ingressAllowRules
       }
     }
     template: {
@@ -314,7 +365,7 @@ resource readApp 'Microsoft.App/containerApps@2023-05-01' = {
           }
           {
             name: 'WATTRACKER_CLOUD_SYNC_ENDPOINT'
-            value: 'https://${syncApp.properties.configuration.ingress.fqdn}'
+            value: 'https://${customDomainsEnabled ? syncCustomDomain : syncApp.properties.configuration.ingress.fqdn}'
           }
           {
             name: 'WATTRACKER_CLOUD_SERVER_SECRET'
@@ -365,6 +416,14 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
         targetPort: 8000
         transport: 'http'
         clientCertificateMode: 'Ignore'
+        customDomains: customDomainsEnabled ? [
+          {
+            name: syncCustomDomain
+            certificateId: customDomainCertificateId
+            bindingType: 'SniEnabled'
+          }
+        ] : []
+        ipSecurityRestrictions: ingressAllowRules
       }
     }
     template: {

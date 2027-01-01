@@ -283,9 +283,6 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'id="hrChartBlock"' not in r.text
     assert 'id="rideChartSummary"' in r.text
     assert 'aria-label="Target and measured power, cadence, and heart rate over workout time"' in r.text
-    assert 'id="chartPowerValue"' in r.text
-    assert 'id="chartCadenceValue"' in r.text
-    assert 'id="chartHrValue"' in r.text
     assert "<span class=\"label\">Cadence</span>" in r.text
     assert "devices.slice().filter" in r.text
     assert 'device.name === "(unknown)"' in r.text
@@ -313,15 +310,16 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'state === "connecting" || !bleAvailable' in r.text
     assert "if (!resp.ok)" in r.text
     assert "Wake or spin the device" in r.text
-    assert 'text: "Workout time"' in r.text
+    # The mm:ss ticks name the time axis; the soft-glass chart drops the title.
+    assert 'text: "Workout time"' not in r.text
     assert "min: 0, max: duration" in r.text
     # The axis reads as a clock (mm:ss, h:mm:ss past the hour), not decimal minutes.
     assert "callback: fmtAxisTime" in r.text
     assert "function fmtAxisTime(value)" in r.text
     assert "var minutes = Number(value) / 60;" not in r.text
-    # Ending the ride must drop out of the full-screen overlay; otherwise the
-    # rider is left on a fixed, never-updating chart covering the whole page.
-    assert "if (!active) exitChartFullscreen();" in r.text
+    # Ending the ride must drop out of the full-screen view; otherwise the
+    # rider is left on fixed, never-updating numbers covering the whole page.
+    assert "if (!active) exitRideFullscreen();" in r.text
     # Both end buttons confirm first, and ending asks the server to finalize
     # rather than silently dropping the socket.
     assert 'document.getElementById("stopBtn").addEventListener("click", requestEndRide)' in r.text
@@ -334,17 +332,15 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     # only as a faint point-less ghost behind it.
     assert '{label: "Measured power (" + POWER_SMOOTH_S + "s)", data: smoothPower, yAxisID: "y"' in r.text
     assert '{label: "Measured power (raw)", data: livePower, yAxisID: "y"' in r.text
-    assert 'borderColor: tokenAlpha("--s-2", 0.40), pointRadius: 0' in r.text
+    assert 'borderColor: tokenAlpha("--s-power", 0.22), pointRadius: 0' in r.text
     assert "var POWER_SMOOTH_S = 3, METRIC_SMOOTH_S = 5;" in r.text
     assert "function smoothedValue(state, x, y)" in r.text
-    # The live traces are full-opacity. The 0.7 they used to carry was tuned
-    # to take the glare off the old near-white brights; against the darker
-    # series tokens it only cost contrast, putting heart rate under the 3:1
-    # floor on the panel that gets read from the bike.
-    assert 'borderColor: cssVar("--s-2")' in r.text
-    assert 'borderColor: cssVar("--s-3")' in r.text
+    # The live traces are full-opacity: power is white (the primary trace,
+    # with a soft fill), heart rate red, cadence light blue.
+    assert 'primaryLine("--s-power", {fillAlpha: 0.18})' in r.text
+    assert 'borderColor: cssVar("--s-cadence")' in r.text
     assert 'borderColor: cssVar("--s-hr")' in r.text
-    assert 'tokenAlpha("--s-3"' not in r.text
+    assert 'tokenAlpha("--s-cadence"' not in r.text
     assert 'tokenAlpha("--s-hr"' not in r.text
     assert 'id="rideChartTitle"' in r.text
     assert 'workout.name || "Workout metrics"' in r.text
@@ -357,32 +353,37 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'indicator.classList.toggle("erg-lit", ergEnabled)' in r.text
     assert "function fmtHms(sec)" in r.text
     assert "function blockRemaining(elapsed)" in r.text
-    assert 'id="clockElapsed"' in r.text
-    assert 'id="clockBlock"' in r.text
-    assert 'id="clockTotal"' in r.text
-    # Intermediate gridlines exist only as intermediate ticks in Chart.js v4.
-    assert "grid: {drawTicks: true, tickLength: 8, tickColor: tickMark, color: gridLine}" in r.text
+    # One faint horizontal grid, from the power axis only.
+    assert "grid: {color: gridLine}" in r.text
     assert "function timeStepSize(duration)" in r.text
     assert "stepSize: timeStepSize(duration)" in r.text
     # A fixed watt step would give an easy 110 W ride three gridlines, so the
     # step is chosen from the live range once the data limits are known.
     assert "function powerStepSize(max)" in r.text
     assert "scale.options.ticks.stepSize = powerStepSize(scale.max);" in r.text
-    assert "stepSize: 50, maxTicksLimit: 14" in r.text
-    # With no cadence or HR sensor the right-hand axis has no data and would
-    # otherwise collapse to a 0-1 scale.
-    assert 'metrics: {beginAtZero: true, position: "right", suggestedMax: 200,' in r.text
+    assert "stepSize: 50, maxTicksLimit: 8" in r.text
+    # Heart rate and cadence each have their own right-hand scale; without a
+    # sensor neither collapses to a 0-1 range.
+    assert 'yHr: {position: "right", suggestedMin: 50, suggestedMax: 190,' in r.text
+    assert 'yCadence: {position: "right", beginAtZero: true, suggestedMax: 240,' in r.text
     # setupWorkout is destructive, so a preview response that arrives after the
     # rider changed mode or duration again must be discarded.
     assert "var previewToken = 0;" in r.text
     assert "var token = ++previewToken;" in r.text
     assert "if (token !== previewToken || !justRide()) return;" in r.text
-    assert "grid: {drawOnChartArea: false, drawTicks: true, tickLength: 8," in r.text
-    assert "borderDash: [8, 4]" in r.text
-    assert '{label: "Cadence", data: smoothCadence, yAxisID: "metrics"' in r.text
-    assert '{label: "Heart rate", data: smoothHr, yAxisID: "metrics"' in r.text
-    assert 'metrics: {beginAtZero: true, position: "right"' in r.text
-    assert 'text: "Cadence (rpm) / Heart rate (bpm)"' in r.text
+    assert r.text.count("grid: {drawOnChartArea: false}") == 2
+    assert '{label: "Cadence", data: smoothCadence, yAxisID: "yCadence"' in r.text
+    assert '{label: "Heart rate", data: smoothHr, yAxisID: "yHr"' in r.text
+    assert 'yAxisID: "metrics"' not in r.text
+    # The prescription is drawn as blocks behind the traces (past / future /
+    # current block), and the legend chips toggle every series.
+    assert "var WORKOUT_BLOCKS_PLUGIN = {" in r.text
+    assert "plugins: [WORKOUT_BLOCKS_PLUGIN]" in r.text
+    assert 'past: cssVar("--chart-block-past")' in r.text
+    assert 'future: cssVar("--chart-block")' in r.text
+    assert 'id="rideLegend"' in r.text
+    assert "function renderRideLegend()" in r.text
+    assert "legend: {display: false}" in r.text
     assert "appendSmoothed(liveHr" in r.text
     assert "if (rideChart) {" in r.text
     assert "rideChart.destroy();" in r.text
@@ -390,12 +391,11 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "pointRadius: 2.5" not in r.text
     assert "pointHoverRadius: 4" in r.text
     # The target is a prescription of steps and ramps: it must not be rounded.
-    assert "borderDash: [8, 4], tension: 0, order: 0" in r.text
-    assert "borderWidth: 3" in r.text
-    assert 'id="chartFullscreenBtn"' in r.text
-    assert 'aria-controls="rideChartPanel"' in r.text
+    assert "showLine: false, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,\n                    tension: 0, order: 5" in r.text
+    assert 'id="rideFullscreenBtn"' in r.text
+    assert 'aria-controls="rideFullscreenPanel"' in r.text
     assert "panel.requestFullscreen || panel.webkitRequestFullscreen" in r.text
-    assert '"ride-chart-fullscreen-fallback"' in r.text
+    assert '"ride-fullscreen-fallback"' in r.text
     assert 'event.key === "Escape"' in r.text
     assert 'button.setAttribute("aria-pressed", active ? "true" : "false")' in r.text
     assert "rideChart.resize();" in r.text
@@ -549,11 +549,16 @@ def test_ride_page_end_workout_button_reuses_the_stop_path(client, monkeypatch):
     r = client.get("/ride")
     assert r.status_code == 200
     assert 'id="endWorkoutBtn"' in r.text
-    assert 'class="button-secondary ride-chart-end"' in r.text
-    assert "End workout now" in r.text
-    # Real button, in the heading rather than the aria-hidden canvas overlays.
-    assert r.text.index('id="endWorkoutBtn"') < r.text.index('class="ride-chart-canvas"')
-    assert '<div class="ride-chart-actions">' in r.text
+    assert 'class="danger ride-end"' in r.text
+    assert "End ride" in r.text
+    # A real button in the footer controls, not in the aria-hidden canvas
+    # overlays. Whether it is really on screen in full screen is asserted on
+    # layout in tests/test_dom_smoke.py.
+    panel = r.text.index('id="rideFullscreenPanel"')
+    footer = r.text.index('<div class="ride-footer">')
+    assert panel < r.text.index('<canvas id="rideChart"') < footer
+    assert footer < r.text.index('id="endWorkoutBtn"')
+    assert r.text.index('id="endWorkoutBtn"') < r.text.index('<dialog id="endRideDialog"')
     # Disabled until a ride is active, exactly like #stopBtn.
     assert 'document.getElementById("endWorkoutBtn").disabled = !active;' in r.text
     # One stop code path, shared with #stopBtn.
@@ -616,55 +621,26 @@ def test_ride_page_shows_the_servers_erg_message_over_the_raw_error(client,
 def test_ride_chart_end_button_styles(client):
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-actions { display: flex;" in r.text
-    assert ".ride-chart-heading .ride-chart-end { border-color: var(--alert); color: var(--alert); }" in r.text
-    assert ".ride-chart-heading .ride-chart-end:disabled" in r.text
+    # End ride is a destructive pill on the danger fill (button.danger).
+    assert "button.danger { background: var(--danger-fill);" in r.text
+    assert ".ride-end { border-radius: var(--r-pill);" in r.text
+    assert ".ride-end:disabled" in r.text
 
 
-def test_ride_chart_styles_support_live_metrics_and_fullscreen(client):
+def test_ride_fullscreen_styles_replace_the_chart_overlays(client):
+    """Full screen shows the real readouts, so nothing is drawn over the chart.
+
+    The layout itself (one screen, no scrolling) is measured in a browser by
+    tests/test_dom_smoke.py; this pins the hooks the page script relies on.
+    """
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-metrics strong" in r.text
-    assert "font-size: 28px" in r.text
-    assert ".ride-chart-metrics .metric-power { color: var(--s-2); }" in r.text
-    assert ".ride-chart-metrics .metric-cadence { color: var(--s-3); }" in r.text
-    assert ".ride-chart-metrics .metric-heart-rate { color: var(--s-hr); }" in r.text
-    assert ".ride-chart-block:fullscreen" in r.text
-    assert ".ride-chart-fullscreen-fallback" in r.text
-    assert "body.ride-chart-fullscreen-open" in r.text
-    assert ".ride-chart-clocks" in r.text
-    # Keep the clocks readable in a constrained surface without creating a
-    # broad high-priority layer over the chart traces.
-    clocks = re.search(r"\.ride-chart-clocks \{(?P<rule>.*?)\n\}", r.text, re.S)
-    assert clocks
-    clock_rule = clocks.group("rule")
-    assert "z-index: 2" in clock_rule
-    assert "top: 72%" in clock_rule
-    assert "background: color-mix(" in clock_rule
-    assert "border: 1px solid" in clock_rule
-    assert "width: fit-content" in clock_rule
-    assert "max-width: 96%" in clock_rule
-    assert "pointer-events: none; color: var(--text-bright);" in r.text
-    assert "text-shadow: 0 1px 5px var(--surface-inset), 0 0 12px var(--surface-inset);" in r.text
-    assert "letter-spacing: -0.02em; opacity: 0.82;" in r.text
-    assert "text-transform: uppercase; opacity: 0.62;" in r.text
+    assert "body.ride-fullscreen-open { overflow: hidden; }" in r.text
+    assert ".ride-fullscreen-panel.ride-fullscreen-fallback { position: fixed;" in r.text
+    assert "ride-chart-metrics" not in r.text
+    assert "ride-chart-clocks" not in r.text
     assert ".ride-chart-erg.erg-lit .erg-led" in r.text
-    # Fullscreen sizing follows the available panel space, including short
-    # viewports, instead of subtracting a fixed heading height from 100vh, and
-    # the flex column keeps the chart from being clipped below the fold.
     assert "height: clamp(260px, 28vw, 400px)" in r.text
-    assert "display: flex; flex-direction: column; overflow: hidden;" in r.text
-    assert "width: 100%; height: 100%; min-height: 0; max-width: none;" in r.text
-    assert "flex: 1 1 auto; height: auto; min-height: 0;" in r.text
-    assert "@media (max-height: 520px)" in r.text
-    assert "top: 68%; gap: 0.35rem; width: fit-content; max-width: 98%;" in r.text
-    assert "font-size: clamp(16px, 7vh, 42px);" in r.text
-    assert "font-size: clamp(18px, 5vh, 32px);" in r.text
-    assert ".ride-chart-clocks { gap: 0.2rem; padding: 0.2rem 0.3rem; max-width: 98%; }" in r.text
-    assert ".ride-chart-clocks strong { font-size: clamp(12px, 5vw, 28px); }" in r.text
-    assert ".ride-chart-heading { align-items: flex-start; flex-wrap: wrap; }" in r.text
-    assert ".ride-chart-actions button { flex: 1 1 0; min-width: 0; white-space: normal; line-height: 1.2; }" in r.text
-    assert "height: calc(100vh - 5.5rem)" not in r.text
 
 
 def test_ride_chart_device_indicator_styles(client):
@@ -672,10 +648,10 @@ def test_ride_chart_device_indicator_styles(client):
     assert r.status_code == 200
     assert ".ride-chart-devices { position: absolute; z-index: 2; right: 0.35rem;" in r.text
     assert "pointer-events: none" in r.text
-    assert '.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-2);' in r.text
+    assert '.ride-chart-devices .device-chip[data-role="power"] { --device-color: var(--s-power);' in r.text
     assert '.ride-chart-devices .device-chip[data-role="hr"] { --device-color: var(--s-hr);' in r.text
     assert '.ride-chart-devices .device-chip[data-role="trainer"] { --device-color: var(--ok);' in r.text
-    assert '.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-3);' in r.text
+    assert '.ride-chart-devices .device-chip[data-role="cadence"] { --device-color: var(--s-cadence);' in r.text
     assert ".ride-chart-devices .device-chip.device-lit" in r.text
     assert ".ride-chart-chip.erg-dark, .ride-chart-chip.device-dark" in r.text
     assert ".ride-chart-devices .device-chip[hidden] { display: none; }" in r.text
@@ -760,23 +736,25 @@ def test_ride_requires_auth(client):
     assert client.get("/ride", follow_redirects=False).status_code == 303
 
 
-def test_ride_ws_simulation_streams_and_saves(client):
+def test_ride_ws_simulation_streams_without_saving(client):
     _register(client)
     with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
         frames = _drain_until_close(ws)
     assert frames, "expected streamed frames"
     assert frames[-1]["status"] == "finished"
     assert any(f.get("target_watts", 0) > 0 for f in frames)
-    # A ride activity was recorded for the user.
+    # The page reads this to skip the RPE prompt for a simulation.
+    assert frames[-1]["simulated"] is True
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    # A preview of the ride screen is not a ride (#602).
     uid = db.get_user_by_username("rider")["id"]
-    assert len(db.list_activities(uid)) == 1
+    assert db.list_activities(uid) == []
 
 
-def test_ride_ws_selected_plan_workout_links_saved_activity(client):
-    _register(client)
-    uid = db.get_user_by_username("rider")["id"]
+def _add_one_minute_workout(uid):
     plan_id = db.create_plan(uid, "Ride selection", "2026-07-10", 1)
-    workout_id = db.add_plan_workout(
+    return db.add_plan_workout(
         plan_id,
         uid,
         "2026-07-10",
@@ -787,18 +765,115 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
         "<workout_file/>",
     )
 
+
+def _simulate_workout(client, workout_id):
     with client.websocket_connect(
         f"/ride/ws?sim=1&workout_id={workout_id}"
     ) as ws:
-        first = ws.receive_json()
-        assert first["status"] == "workout"
+        assert ws.receive_json()["status"] == "workout"
+        return _drain_until_close(ws)
+
+
+def test_ride_ws_simulated_ramp_test_saves_nothing_and_offers_no_ftp(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    ftp_before = db.ftp_history_list(uid)
+    with client.websocket_connect("/ride/ws?sim=1&type=ramp_test&minutes=30") as ws:
         frames = _drain_until_close(ws)
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    assert not any("ramp_test" in f for f in frames)
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
+def _ride_on_faked_sensors(client, monkeypatch, query):
+    """Pedal briefly on faked hardware, stop, and return the ride's frames."""
+    _patch_real_ride(
+        monkeypatch, bledevices.SimulatedTrainer(), [150] * 10 + [0] * 10
+    )
+    with client.websocket_connect(f"/ride/ws?{query}") as ws:
+        assert _receive_after_workout(ws)["status"] == "connected"
+        return _drain_until_close(ws)
+
+
+def test_ride_ws_simulated_plan_workout_stays_incomplete(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+    ftp_before = db.ftp_history_list(uid)
+
+    frames = _simulate_workout(client, workout_id)
+
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["workout_id"] == workout_id
+    assert frames[-1]["activity_id"] is None
+    assert db.get_plan_workout(uid, workout_id)["completed_activity_id"] is None
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
+def test_ride_ws_real_ride_links_after_simulating_the_same_workout(
+    client, monkeypatch
+):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    _simulate_workout(client, workout_id)
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
+
+    activity_id = frames[-1]["activity_id"]
+    assert activity_id is not None
+    assert [a["id"] for a in db.list_activities(uid)] == [activity_id]
+    linked = db.get_plan_workout(uid, workout_id)
+    assert linked["completed_activity_id"] == activity_id
+
+
+def test_ride_ws_selected_plan_workout_links_saved_activity(client, monkeypatch):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
 
     assert frames[-1]["status"] == "finished"
     assert frames[-1]["workout_id"] == workout_id
     assert frames[-1]["activity_id"] is not None
     linked = db.get_plan_workout(uid, workout_id)
     assert linked["completed_activity_id"] == frames[-1]["activity_id"]
+
+
+def test_ride_ws_finished_frame_can_be_rated_right_away(client, monkeypatch):
+    # The post-ride prompt posts the finished frame's activity_id straight to
+    # the activity RPE route; the response carries the recalculation report.
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, "type=endurance&minutes=30"
+    )
+    final = frames[-1]
+    assert final["status"] == "finished"
+    assert final["started"] is True
+    # A real ride must not carry the flag that skips the RPE prompt.
+    assert "simulated" not in final
+    assert final["activity_id"] is not None
+
+    response = client.post(
+        f"/api/activity/{final['activity_id']}/rpe", json={"rpe": 5}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == final["activity_id"]
+    assert body["rpe"] == 5
+    assert {"tunes_ftp", "ftp_feedback_applied", "ftp_changed",
+            "ftp_before", "ftp_after", "ftp_suggestion"} <= set(body)
+    assert db.get_activity(uid, final["activity_id"])["rpe"] == 5
 
 
 def test_ride_ws_unauthenticated_closes(client):
@@ -2306,6 +2381,12 @@ def test_ride_ws_ends_a_ramp_test_on_failure_and_offers_the_result(
 
     result = states[-1]["ramp_test"]
     assert result["offer"] is True
+    # The tick that finished the ride sends its own "finished" frame about a
+    # second before the closing one, and the page presents the end of the
+    # ride from the FIRST. Every finished frame must carry the same result.
+    finished = [f for f in states if f["status"] == "finished"]
+    assert len(finished) >= 2
+    assert all(f.get("ramp_test") == result for f in finished)
     # The PRESCRIBED window, not one inferred from where the recording stops:
     # the rider declared the test, so the ramp's position is already known.
     assert result["window"] == [

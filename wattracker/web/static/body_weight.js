@@ -31,14 +31,14 @@
         type: "line",
         data: {
             labels: labels,
-            datasets: [{
+            datasets: [Object.assign(primaryLine("--s-1", { fillAlpha: 0.16 }), {
                 label: "Weight (kg)",
                 data: values,
-                borderColor: cssVar("--s-1"),
-                pointBackgroundColor: cssVar("--s-1"),
+                pointBorderColor: cssVar("--panel"),
+                pointBorderWidth: 2,
                 pointRadius: entries.length > 60 ? 1 : 3,
                 pointHoverRadius: 5
-            }]
+            })]
         },
         options: {
             responsive: true,

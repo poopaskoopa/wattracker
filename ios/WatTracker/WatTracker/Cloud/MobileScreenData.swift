@@ -280,6 +280,26 @@ enum CalendarWorkoutFormatting {
         return fraction * ftp
     }
 
+    /// Which stretch of the profile's outline each step belongs to. One line
+    /// runs through consecutive steps, risers included, and stops at a step
+    /// that draws none: a free block, or one without both of its targets.
+    static func outlineNumbers(
+        _ profile: [CalendarWorkoutProfileBlock]
+    ) -> [CalendarWorkoutProfileBlock.ID: Int] {
+        var numbers: [CalendarWorkoutProfileBlock.ID: Int] = [:]
+        var line = 0
+        for step in profile {
+            if step.free
+                || chartTarget(step.targetStart, ftp: nil) == nil
+                || chartTarget(step.targetEnd, ftp: nil) == nil {
+                line += 1
+            } else {
+                numbers[step.id] = line
+            }
+        }
+        return numbers
+    }
+
     static func percent(_ fraction: Double?) -> String? {
         guard let fraction, fraction.isFinite else { return nil }
         return "\(Int((fraction * 100).rounded()))%"

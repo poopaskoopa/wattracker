@@ -281,13 +281,10 @@ def test_counter_is_unkeyed_and_monotonic():
 
 
 def test_launcher_disables_proxy_headers():
-    """uvicorn's default would make every loopback caller a trusted proxy."""
-    import inspect
+    """Both launch modes share the same loopback proxy policy."""
+    from wattracker.desktop_backend import SERVER_OPTIONS
 
-    from wattracker import __main__ as launcher
-
-    source = inspect.getsource(launcher.main)
-    assert "proxy_headers=False" in source
+    assert SERVER_OPTIONS["proxy_headers"] is False
 
 
 # ------------------------------------------------------------ HEAD probes

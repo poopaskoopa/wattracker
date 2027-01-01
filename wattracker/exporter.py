@@ -113,16 +113,20 @@ def plan_export_manifest(user_id: int) -> Optional[ExportManifest]:
     to_write: List[dict] = []
     to_remove: List[str] = []
     write_names = set()
+    # Reuse the rider's exclusions across the whole plan. Each single-day
+    # lookup would otherwise open a separate connection per workout.
+    ooto = db.list_ooto_ranges(user_id)
+    race_days = {race["date"] for race in db.list_race_dates(user_id)}
     for w in workouts:
         fname = zwo.plan_filename(w["date"], w["name"])
         skip = (
             bool(w.get("completed_activity_id"))
-            or db.ooto_covers(user_id, w["date"])
+            or any(r["start_date"] <= w["date"] <= r["end_date"] for r in ooto)
             or w.get("adjustment_state") in {"ooto_canceled", "displaced"}
             # On a race day the race IS the session; reflow normally removes
             # the plan row, but a past-dated or otherwise locked row can
             # survive it, and it must still not be exported.
-            or db.race_on(user_id, w["date"]) is not None
+            or w["date"] in race_days
             # Never ridden and older than the grace period: it is not going to
             # be ridden now, so stop carrying it in the Zwift list.
             or _stale_uncompleted(w, stale_before)

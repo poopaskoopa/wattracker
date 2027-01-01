@@ -260,8 +260,13 @@ def test_ci_and_quickstart_version_floors_track_requires_python():
     floor = _requires_python_floor()
     # A CI gate below requires-python is worse than none: it passes, then the
     # install resolves nothing and the failure surfaces as a dependency error.
-    assert _version_gates(CLOUD_WORKFLOW) == {floor}, CLOUD_WORKFLOW
-    assert f"requires-python of {floor[0]}.{floor[1]}" in CLOUD_WORKFLOW
+    ci_floors = _version_gates(CLOUD_WORKFLOW) | set(
+        re.findall(
+            r"(?m)^\s+python-version:\s*[\"']?(\d+)\.(\d+)",
+            CLOUD_WORKFLOW,
+        )
+    )
+    assert ci_floors == {floor}, CLOUD_WORKFLOW
     assert _prose_floors(QUICKSTART) == {floor}, QUICKSTART
 
 
@@ -329,6 +334,7 @@ def test_start_twice_reports_its_own_server_without_starting_a_duplicate(
         env = _launcher_env(tmp_path, without_lsof)
         pid = None
         try:
+            env.pop("WATTRACKER_OPEN_BROWSER")
             first = _run_start(env)
             _assert_started(first)
             pid = _state_pid(env)
@@ -337,6 +343,12 @@ def test_start_twice_reports_its_own_server_without_starting_a_duplicate(
             output = second.stdout + second.stderr
             assert second.returncode == 0, output
             assert "Already running (pid " in output, output
+            stopped = subprocess.run(
+                [str(ROOT / "stop.sh")], cwd=ROOT, env=env, check=True,
+                capture_output=True, text=True, timeout=70,
+            )
+            assert f"Stopped pid {pid}." in stopped.stdout
+            pid = None
         finally:
             if pid is not None:
                 _stop_pid(pid)

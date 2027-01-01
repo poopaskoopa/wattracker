@@ -93,9 +93,7 @@ private struct RemovedScreen: View {
             showsProgress: false
         ) {
             Button("Pair again") { Task { await gate.startOver() } }
-                .buttonStyle(.borderedProminent)
-                .tint(Palette.accent)
-                .foregroundStyle(Palette.onAccent)
+                .buttonStyle(.pill)
         }
     }
 }
@@ -125,23 +123,22 @@ private struct GateMessage<Actions: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: Spacing.sp4) {
                 if showsProgress {
                     ProgressView().controlSize(.large).tint(Palette.accent)
                 }
                 Text(title)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.xl, .extrabold)
                 if let detail {
                     Text(detail)
-                        .font(.callout)
+                        .font(.manrope(.base))
                         .foregroundStyle(Palette.muted)
                 }
                 actions
             }
             .multilineTextAlignment(.center)
             .frame(maxWidth: 440)
-            .padding(24)
+            .padding(Spacing.sp5)
             .frame(maxWidth: .infinity)
         }
         .background(Palette.bg)

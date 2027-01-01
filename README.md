@@ -4,6 +4,11 @@ A local, cross-platform cycling training app for `.fit` analysis, rider
 profiling, adaptive workout planning, Zwift export, race/calendar tracking,
 and optional BLE/ERG riding.
 
+> **Setting up, or recovering from a lost computer, phone or cloud?** Follow
+> [Disaster recovery and new-user setup](docs/disaster-recovery.md). It covers
+> which desktop build to install, restoring data, redeploying the cloud,
+> pairing phones, and who is allowed to use the cloud (invitation only).
+
 ## How it is put together
 
 wattracker is one application with three roles. On a single machine all three
@@ -14,16 +19,12 @@ moment they come apart.
 |---|---|---|
 | **server** | the database and the web UI. Owns every decision. | exactly one |
 | **connector** | the half that must be next to Zwift: reads `.fit` files, writes `.zwo` files, talks BLE to the trainer. Dials *out* to the server. | one per account |
-| **screen** | a browser. That is all it is. | as many as you like |
+| **screen** | the desktop window or a browser on another device. | as many as you like |
 
-The third row is the one that is easy to miss. A **screen is not a machine that
-has to be installed or paired** — it is any browser that can reach the server
-and log in. The desktop the server runs on is a screen; so is a laptop in
-another room; so is **a phone propped against the bars**, which sees the live
-ride page with watts arriving from the connector in real time. Nothing is
-configured per device, and nothing identifies a device: sessions are cookies,
-so a phone that rotates its MAC address or takes a new DHCP lease every time it
-joins the wifi is of no interest to the app at all.
+The desktop window starts the local server and displays its UI. Closing
+the window stops the server, including access from other devices. Minimize
+it to keep training data available. With remote access configured, a phone
+or laptop can sign in through its browser and display the same UI.
 
 What *does* need naming is the **server's** own address — see
 [Reaching the server from other devices](#reaching-the-server-from-other-devices).
@@ -75,23 +76,21 @@ Three shapes this takes in practice:
 
 ## Run
 
-For the shortest macOS/Linux setup, see [docs/quickstart.md](docs/quickstart.md)
-or run this from the repository root:
+Open Wattracker from Applications, the Windows Start menu or the Linux
+application menu. See [Quick start](docs/quickstart.md) for installation,
+Linux bundles and upgrading from a background service.
+
+From a source checkout with Python 3.12 or newer on macOS or Linux:
 
 ```sh
-./start.sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e '.[desktop,ble]'
+python -m wattracker
 ```
 
-The first run creates the local environment and installs the app automatically.
-The manual commands below remain useful when you want to activate the virtual
-environment yourself.
-Python 3.12 or newer is required.
-
-```sh
-python -m venv .venv && . .venv/bin/activate
-pip install -e .
-python -m wattracker          # serves http://localhost:8000 and opens a browser
-```
+For a standalone server without a window, use `python -m wattracker --headless`
+or the macOS/Linux background launcher `./start.sh`. The latter installs
+its own environment and continues running until stopped with `./stop.sh`.
 
 ### Windows (native PowerShell)
 
@@ -102,7 +101,13 @@ are also available:
 
 ```powershell
 py -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[desktop,ble]"
+.venv\Scripts\python -m wattracker
+```
+
+For a separate headless server only:
+
+```powershell
 .\scripts\wattracker.ps1 start
 .\scripts\wattracker.ps1 status
 .\scripts\wattracker.ps1 restart
@@ -144,10 +149,18 @@ packaging/build-macos.sh
 The script requires Python 3.12+ and writes
 `release/wattracker-macos-<arch>.dmg` plus its `.sha256` file. Open the DMG and
 copy `wattracker.app` to Applications. Packaging uses the
-`.[dev,ble,package]` extra, which pins PyInstaller 6.16.0. The default ad-hoc
-signing is suitable for local use but does not satisfy Gatekeeper; see
+`.[dev,ble,desktop,package]` extra, which pins PyInstaller 6.16.0. If your
+keychain holds a codesigning certificate ("Developer ID Application", else
+"Apple Development"), the build signs with it automatically; otherwise it falls
+back to ad-hoc. Prefer a certificate: macOS ties an ad-hoc app's Keychain access
+to that exact build, so every rebuild asks for your password and "Always Allow"
+again on launch. `WATTRACKER_MACOS_SIGNING_IDENTITY=-` (or set but empty) forces
+ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
+
+To keep such an app current without rebuilding it by hand, see
+[Automatic local updates](docs/macos-packaging.md#automatic-local-updates).
 
 ## Test
 
@@ -243,8 +256,8 @@ logged to the server log.
 Runtime variables include `WATTRACKER_DATA_DIR`, `WATTRACKER_DB`,
 `WATTRACKER_HOST`, `WATTRACKER_PORT`, `WATTRACKER_OPEN_BROWSER`, and
 `WATTRACKER_AUTO_SCAN`. The host is loopback-only: `127.0.0.1` (default),
-`localhost`, or `::1`; port must be 1–65535. Browser values accept
-`1/true/yes/on` and `0/false/no/off`. IPv6 URLs are bracketed correctly.
+`localhost`, or `::1`; port must be 1–65535. The legacy browser switch now selects
+the desktop window with `1/true/yes/on` or headless mode with `0/false/no/off`. IPv6 URLs are bracketed correctly.
 
 `WATTRACKER_ALLOW_REGISTRATION` (unset by default) decides whether `/register`
 may create an **additional** account. The first one is always allowed — an
@@ -442,7 +455,7 @@ Three things have to be true, and they are separate on purpose.
 **1. Bind an interface the network can reach.** Two variables, not one:
 
 ```sh
-WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker
+WATTRACKER_HOST=0.0.0.0 WATTRACKER_ALLOW_NON_LOOPBACK=1 python -m wattracker --headless
 ```
 
 The second is deliberately separate. Every other control here — the Host
@@ -494,7 +507,7 @@ close themselves as soon as there is something to protect:
 - **At least one account** → registration is refused unless you say otherwise:
 
 ```sh
-WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker
+WATTRACKER_ALLOW_REGISTRATION=1 python -m wattracker --headless
 ```
 
 Add the second rider, then restart without it. The refusal is a page that names
@@ -557,27 +570,30 @@ normally. See [docs/calendar-feed.md](docs/calendar-feed.md).
 
 Create backups in Settings. Stop the server before running `wattracker-restore`
 or `wattracker-restore --restore 1`; a frozen bundle uses
-`wattracker.exe restore [--restore N]`. Restore safety follows the configured
-loopback port.
+`wattracker-restore.exe [--restore N]` from the install folder. The console
+executable prints the backup list and restore result in PowerShell or Command
+Prompt. Restore safety follows the configured loopback port.
 
-CI is mixed. The suite runs on a self-hosted macOS runner (`cloud.yml`) on every
-push and pull request, while Windows-specific checks and packaging run on
-GitHub-hosted `windows-latest` runners (`windows.yml`) on every pull request:
-the wheel, the frozen application, the Inno Setup installer through a
-full install/upgrade/uninstall, and the frozen connector. A merge to `main`
+CI runs on GitHub-hosted runners. The full Python, Playwright, and offscreen Qt
+suite (`cloud.yml`) runs on `ubuntu-24.04` on every push and pull request, and
+`ios-tests` runs on `macos-26-intel` when iOS or cloud-contract files change.
+Windows-specific checks and packaging run on `windows-latest` (`windows.yml`)
+on every push and pull request: the wheel, the frozen application, the Inno
+Setup installer through a full install/upgrade/uninstall, and the frozen
+connector. A merge to `main` also builds the macOS DMG on `macos-latest` and
 uploads the wheel, the installer and the connector, best-effort — the account's
 artifact storage is full, so that step may go yellow on an otherwise green
 build.
 
 What stays disabled is deliberate. The Windows *test* job remains gated because
-the full suite already runs on the self-hosted macOS runner in the `Cloud`
-workflow; duplicating roughly six minutes of it on hosted Windows buys little
-for the wall time it costs. The signed-release
-workflows (`windows-release.yml`, `macos-release.yml`) fire only
-on a `v*` tag and are gated for want of a code-signing certificate, so every
-shipped binary is still an unsigned local build. The containerized cloud checks
-run on hosted ubuntu-latest Linux and build the linux/amd64 image, verify its
-cloud imports, and report image/base provenance; Azure-backed startup still
+the full suite already runs on `ubuntu-24.04` in the `Cloud` workflow;
+duplicating it on hosted Windows buys little for the wall time it costs. The
+signed-release workflows fire only on a `v*` tag. `windows-release.yml` is
+disabled for want of a code-signing certificate; `macos-release.yml` is enabled
+but stops at the certificate import until the signing secrets exist. So no
+shipped binary carries a publisher signature yet. The containerized cloud checks
+run on hosted `ubuntu-latest` Linux and build the `linux/amd64` image, verify
+its cloud imports, and report image/base provenance; Azure-backed startup still
 needs a protected deployment environment. Windows executables must be built on
 Windows. Real BLE hardware and production signing cannot be verified here; use
 [the Windows BLE checklist](docs/windows-ble-validation.md). The iOS camera,

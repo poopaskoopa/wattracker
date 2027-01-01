@@ -335,7 +335,7 @@ final class DashboardTssAndRecentRidesTests: XCTestCase {
             LoadPoint(date: "2026-11-05", tss: .infinity, ctl: nil, atl: nil, tsb: nil),
             LoadPoint(date: nil, tss: 40, ctl: nil, atl: nil, tsb: nil),
             LoadPoint(date: "2026-11-06", tss: 120.5, ctl: nil, atl: nil, tsb: nil),
-        ]
+        ].map { DatedLoadPoint(point: $0, date: DashboardData.date($0.date)) }
         let bars = DashboardData.tssBars(points)
         XCTAssertEqual(bars.map(\.tss), [80, 120.5])
     }
@@ -549,5 +549,195 @@ final class DashboardTssAndRecentRidesTests: XCTestCase {
             default: XCTFail("expected a terminal state, got \(model.state)")
             }
         }
+    }
+}
+
+/// The dashboard parses each load point's date once, when the snapshot arrives,
+/// and reads it the way it always did (#582).
+final class DashboardLoadDateTests: XCTestCase {
+    /// `DashboardData.date` as it was before #582: a formatter per attempt,
+    /// with the date-only format last.
+    private static func referenceDate(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        for format in [
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", "yyyy-MM-dd'T'HH:mm:ssXXXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd",
+        ] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) { return date }
+        }
+        return nil
+    }
+
+    private static let accepted = [
+        "2026-11-03T14:30:05.250Z", "2026-11-03T14:30:05.250-05:00",
+        "2026-11-03T14:30:05Z", "2026-11-03T23:30:05-04:00",
+        "2026-11-03T14:30:05.250", "2026-11-03T14:30:05",
+        "2026-11-03", "2024-02-29", "1999-12-31",
+    ]
+
+    func testEveryFormatParsesToTheSameInstantAsBefore() throws {
+        for value in Self.accepted {
+            XCTAssertEqual(DashboardData.date(value), try XCTUnwrap(Self.referenceDate(value), value), value)
+        }
+        // Absolute values too, so both being wrong together would show.
+        XCTAssertEqual(DashboardData.date("2026-11-03")?.timeIntervalSince1970, 1_793_664_000)
+        XCTAssertEqual(DashboardData.date("2026-11-03T14:30:05.250-05:00")?.timeIntervalSince1970,
+                       1_793_734_205.25)
+    }
+
+    func testInvalidAndOddInputIsTreatedAsBefore() {
+        XCTAssertNil(DashboardData.date(nil))
+        for value in ["", "garbage", "2026-13-01", "2026-11-03T25:00:00Z"] {
+            XCTAssertNil(DashboardData.date(value), value)
+        }
+        var odd = [
+            "2026-02-30",  // Rolls over to 2 March, then as now.
+            " ", "2026", "2026-11", "20261103", "2026/11/03", "03-11-2026", "26-11-03", "2026-1-3",
+            " 2026-11-03", "2026-11-03 ", "2026-11-03\n", "2026-11-03T", "2026-11-03Z", "2026-11-03x",
+            "2026-11-03 14:30:05", "2026-11-03T14:30", "2026-11-03T14:30:05+0000", "2026-11-03t14:30:05z",
+            "2026-11-03T14:30:05.2Z", "2026-11-03T14:30:05.123456Z", "2026-11-03T14:30:05.123456",
+            "2026-00-00", "0000-01-01", "-2026-11-03", "+2026-11-03", "12026-11-03", "٢٠٢٦-١١-٠٣",
+        ]
+        // Every way of cutting an accepted value short.
+        for value in Self.accepted {
+            odd += value.indices.map { String(value[..<$0]) }
+        }
+        for value in odd {
+            XCTAssertEqual(DashboardData.date(value), Self.referenceDate(value), "\"\(value)\"")
+        }
+    }
+
+    func testParsingFromManyThreadsAtOnce() {
+        let expected = Self.accepted.map(Self.referenceDate)
+        let lock = NSLock()
+        var wrong = 0
+        DispatchQueue.concurrentPerform(iterations: 2_000) { index in
+            let slot = index % Self.accepted.count
+            if DashboardData.date(Self.accepted[slot]) != expected[slot] {
+                lock.withLock { wrong += 1 }
+            }
+        }
+        XCTAssertEqual(wrong, 0)
+    }
+
+    private static func snapshot(_ points: [LoadPoint]) -> CloudSnapshot {
+        CloudSnapshot(
+            route: .dashboard, revision: 1,
+            items: points.enumerated().map {
+                CloudItem(id: "lp-\($0)", kind: .loadPoint, revision: 1, payload: .loadPoint($1))
+            },
+            source: .network, asOf: Date(timeIntervalSince1970: 0)
+        )
+    }
+
+    /// `count` days ending 2026-12-26, as the cloud publishes them: oldest
+    /// first, with no gaps.
+    private static func history(_ count: Int) -> [LoadPoint] {
+        let last = referenceDate("2026-12-26")!
+        return (0..<count).map { index in
+            let day = last.addingTimeInterval(Double(index - count + 1) * 86_400)
+            return LoadPoint(
+                date: day.formatted(.iso8601.year().month().day()),
+                tss: index % 3 == 0 ? 0 : Double(index % 150),
+                ctl: index % 7 == 0 ? nil : Double(index % 60),
+                atl: Double(index % 80), tsb: Double(index % 30) - 15
+            )
+        }
+    }
+
+    /// Out of order, with a repeated day, a timestamp, and days that are
+    /// missing, unreadable or carry no values.
+    private static let untidy = [
+        LoadPoint(date: "2026-12-20", tss: 40, ctl: 41, atl: 42, tsb: -1),
+        LoadPoint(date: nil, tss: 99, ctl: 99, atl: 99, tsb: 99),
+        LoadPoint(date: "2026-12-26", tss: 12, ctl: nil, atl: nil, tsb: nil),
+        LoadPoint(date: "2026-11-14", tss: 7, ctl: 6, atl: 5, tsb: 1),
+        LoadPoint(date: "2026-11-13", tss: 8, ctl: 7, atl: 6, tsb: 1),
+        LoadPoint(date: "unreadable", tss: 98, ctl: 98, atl: 98, tsb: 98),
+        LoadPoint(date: "2026-12-24T18:00:00Z", tss: 30, ctl: 31, atl: 32, tsb: -1),
+        LoadPoint(date: "2026-12-20", tss: 50, ctl: 51, atl: 52, tsb: -2),
+        LoadPoint(date: "2025-12-26", tss: 3, ctl: 2, atl: 1, tsb: 1),
+        LoadPoint(date: "2025-12-25", tss: 4, ctl: 3, atl: 2, tsb: 1),
+    ]
+
+    func testPointsBarsAndSeriesAreUnchanged() {
+        for input in [Self.history(366), Array(Self.history(366).reversed()), Self.untidy, []] {
+            let data = DashboardData(snapshot: Self.snapshot(input))
+
+            // What the screen worked out before #582, parsing at every step.
+            let sorted = input.sorted { lhs, rhs in
+                switch (Self.referenceDate(lhs.date), Self.referenceDate(rhs.date)) {
+                case let (left?, right?): return left < right
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return (lhs.date ?? "") < (rhs.date ?? "")
+                }
+            }
+            XCTAssertEqual(data.loadPoints.map(\.point), sorted)
+            let usable = sorted.filter {
+                Self.referenceDate($0.date) != nil && ($0.ctl != nil || $0.atl != nil || $0.tsb != nil)
+            }
+            XCTAssertEqual(data.latestLoadPoint, usable.max {
+                Self.referenceDate($0.date)! < Self.referenceDate($1.date)!
+            })
+
+            for window in LoadWindow.allCases {
+                let latest = sorted.compactMap { Self.referenceDate($0.date) }.max()
+                let expected = sorted.filter { point in
+                    guard let latest, let date = Self.referenceDate(point.date) else { return false }
+                    return date >= latest.addingTimeInterval(Double(-window.days) * 86_400)
+                }
+                let points = data.points(for: window)
+                XCTAssertEqual(points.map(\.point), expected)
+
+                let bars = expected.filter { ($0.tss ?? 0) > 0 }
+                XCTAssertEqual(DashboardData.tssBars(points).map(\.date),
+                               bars.map { Self.referenceDate($0.date)! })
+                XCTAssertEqual(DashboardData.tssBars(points).map(\.tss), bars.map { $0.tss! })
+
+                let lines = expected.flatMap { point in
+                    [("CTL", point.ctl), ("ATL", point.atl), ("TSB", point.tsb)].compactMap { name, value in
+                        value.map { "\(Self.referenceDate(point.date)!.timeIntervalSince1970)-\(name)=\($0)" }
+                    }
+                }
+                let series = LoadSeriesPoint.series(points)
+                XCTAssertEqual(series.map { "\($0.id)=\($0.value)" }, lines)
+                XCTAssertEqual(series.map { "\($0.date.timeIntervalSince1970)-\($0.metric.rawValue)" },
+                               series.map(\.id))
+            }
+        }
+    }
+
+    /// Counts calls rather than timing them. The dates handed back are wrong
+    /// on purpose: anything drawn that parsed a date for itself would land on
+    /// the real day instead of the shifted one.
+    func testEachDateIsParsedOnceAndNeverAgainToDraw() {
+        let history = Self.history(5 * 366)
+        let shift = 10_000.0 * 86_400
+        var parses = 0
+        let data = DashboardData(snapshot: Self.snapshot(history)) { value in
+            parses += 1
+            return Self.referenceDate(value)?.addingTimeInterval(shift)
+        }
+        XCTAssertEqual(parses, history.count)
+
+        let last = Self.referenceDate("2026-12-26")!.addingTimeInterval(shift)
+        for _ in 0..<3 {
+            XCTAssertTrue(data.hasAnyData)
+            XCTAssertEqual(data.latestLoadPoint?.date, "2026-12-26")
+            for window in LoadWindow.allCases {
+                let points = data.points(for: window)
+                XCTAssertEqual(points.count, window.days + 1)
+                XCTAssertEqual(points.last?.date, last)
+                XCTAssertEqual(LoadSeriesPoint.series(points).last?.date, last)
+                XCTAssertEqual(DashboardData.tssBars(points).last?.date, last)
+            }
+        }
+        XCTAssertEqual(parses, history.count)
     }
 }

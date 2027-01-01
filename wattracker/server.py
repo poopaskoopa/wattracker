@@ -15,7 +15,7 @@ import threading
 import time as _time
 import urllib.parse as _url
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from typing import List, Optional
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile, WebSocket
@@ -187,6 +187,13 @@ class _DesktopCloudSyncUnavailable:
 
     def request_sync(self, user_id):
         del user_id
+
+    def sync_unfinished(self):
+        return frozenset()
+
+    def sync_failed(self, user_ids):
+        del user_ids
+        return False
 
     def start(self):
         return None
@@ -837,8 +844,7 @@ templates.env.globals["default_audio_cue_volume"] = DEFAULT_AUDIO_CUE_VOLUME
 def _restore_command() -> str:
     if sys.platform.startswith("win"):
         if getattr(sys, "frozen", False):
-            executable = os.path.basename(sys.executable) or "wattracker.exe"
-            return f"{executable} restore"
+            return "wattracker-restore.exe"
         return "wattracker-restore"
     return ".venv/bin/python -m wattracker.restore_backup"
 
@@ -1366,20 +1372,6 @@ def _username(request: Request) -> Optional[str]:
 def _ctx(request: Request, **kw) -> dict:
     kw["request"] = request
     kw.setdefault("username", _username(request))
-    uid = _uid(request)
-    if uid is not None:
-        pending = []
-        for item in db.pending_ratings(uid):
-            if item["kind"] == "plan":
-                workout = db.get_plan_workout(uid, item["id"])
-                if not importer.plan_workout_completion_verified(uid, workout or {}):
-                    continue
-            pending.append(item)
-        kw.setdefault("pending_ratings", pending)
-        # What the rider's own ratings imply for a manually-set training FTP.
-        # Only the pages that already show the FTP render it (settings,
-        # profile); it lives here so both read the same one row.
-        kw.setdefault("ftp_suggestion", db.pending_ftp_suggestion(uid))
     return kw
 
 
@@ -1670,8 +1662,13 @@ def create_app() -> FastAPI:
         secret_key=config.session_secret(),
         session_cookie="wattracker_session",
         same_site="lax",
-        # same_site="lax" is the CSRF control and holds regardless: a
-        # cross-site POST carries no cookie at all. Secure is separate - it
+        # same_site="lax" is the CSRF control against other SITES and holds
+        # regardless: a cross-site POST carries no cookie at all. It does NOT
+        # cover a same-site, cross-ORIGIN page (http://localhost:3000 is the
+        # same site as http://localhost:8000, so its form post carries this
+        # cookie); _same_origin_or_absent on each state-changing route is what
+        # refuses that, and a route without it is open to such a page.
+        # Secure is separate - it
         # keeps the cookie off a plain-http hop - and defaults off because
         # this app speaks http. Turn it on the moment TLS is terminated in
         # front, or the cookie is readable by anyone on the same network.
@@ -2151,6 +2148,9 @@ def create_app() -> FastAPI:
             "dashboard.html",
             _ctx(
                 request,
+                pending_ratings=db.pending_ratings(
+                    uid, verify_plan=importer.plan_workout_completion_verified,
+                ),
                 state=state.to_dict(),
                 banner=banner,
                 onboarding_complete=complete,
@@ -2567,17 +2567,28 @@ def create_app() -> FastAPI:
         prefill = saved or (candidates[0]["path"] if candidates else "")
         activities = db.list_activities(uid)
         merged = db.primaries_with_duplicates(uid)
+        # First link wins (plan before standalone, then lowest id). An
+        # unverified plan still blocks dropping the ride but cannot own its RPE.
+        by_id = {a["id"]: a for a in activities}
         for a in activities:
-            # A verified completed workout owns the effort rating; an unlinked
-            # activity keeps its own subjective rating. Match the detail API's
-            # verified-link semantics so the list never presents stale activity
-            # feedback for a workout-backed ride.
-            link = db.linked_workout_for_activity(uid, a["id"])
-            a["linked_workout"] = link
-            if link:
-                target = importer.resolve_rpe_target(uid, a["id"])
-                if target and target.tunes_ftp:
-                    a["rpe"] = target.current
+            a["linked_workout"] = None
+        with closing(db.connect(read_only=True)) as conn:
+            for workout in db.completed_workouts_for_ratings(conn, uid, pending_only=False):
+                ride = by_id.get(workout["completed_activity_id"])
+                if ride is None or ride["linked_workout"] is not None:
+                    continue
+                ride["linked_workout"] = {
+                    k: workout[k] for k in ("kind", "id", "name", "rpe")
+                }
+                # When either owner would display the same rating, avoid
+                # decompressing and comparing the ride's power stream.
+                if ride["rpe"] == workout["rpe"]:
+                    continue
+                if workout["kind"] != "plan" or importer.plan_workout_completion_verified(
+                    uid, workout, conn=conn,
+                ):
+                    ride["rpe"] = workout["rpe"]
+        for a in activities:
             a["duration_fmt"] = races.format_duration(a.get("duration_s"))
             a["has_duplicate"] = a["id"] in merged
         return _ctx(
@@ -2628,6 +2639,7 @@ def create_app() -> FastAPI:
             "profile.html",
             _ctx(
                 request,
+                ftp_suggestion=db.pending_ftp_suggestion(uid),
                 profile=zones.rider_profile(uid),
                 power_profile=power_profile.for_user(uid),
                 # What the rider's workout targets are actually built on, and
@@ -2746,6 +2758,8 @@ def create_app() -> FastAPI:
         action: str = Form("save"),
         confirm_low_ftp: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if action == "reset":
             db.set_user_ftp_override(uid, None)
@@ -2782,6 +2796,8 @@ def create_app() -> FastAPI:
         does not immediately come back. A suggestion the input policy refuses
         is recorded as rejected rather than falsely accepted.
         """
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         target = next_path if next_path in ("/settings", "/profile") else "/settings"
         row = db.pending_ftp_suggestion_by_id(uid, suggestion_id)
@@ -2827,6 +2843,8 @@ def create_app() -> FastAPI:
         hr_max: str = Form(""),
         action: str = Form("save"),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if action == "reset":
             db.set_user_hr_max(uid, None)
@@ -3116,6 +3134,8 @@ def create_app() -> FastAPI:
         (``ftp_rescore.rescore_imported_activities``), never a side effect of
         accepting a test.
         """
+        if not _same_origin_or_absent(request):
+            return JSONResponse({"error": "Cross-origin request rejected."}, status_code=403)
         uid = _uid(request)
         act = db.get_activity(uid, activity_id)
         if act is None:
@@ -3189,15 +3209,21 @@ def create_app() -> FastAPI:
     def api_activity_rpe(
         request: Request, activity_id: int, rpe: object = Body(None, embed=True)
     ):
-        """Rate the activity or its eligible workout through the shared resolver."""
+        """Rate the activity or its eligible workout through the shared resolver.
+
+        ``id`` and ``rpe`` are the original contract; the rest reports the
+        FTP feedback the rating ran, for the ride page's post-ride prompt.
+        """
         uid = _uid(request)
         try:
-            target = importer.set_ride_rpe(uid, activity_id, rpe)
+            outcome = importer.rate_ride(
+                uid, activity_id, rpe, path=config.db_path(),
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
             return JSONResponse({"error": "activity not found"}, status_code=404)
-        return JSONResponse({"id": activity_id, "rpe": target.current})
+        return JSONResponse(outcome)
 
     @app.post("/api/activity/{activity_id}/weight")
     def api_activity_weight(
@@ -4308,6 +4334,9 @@ def create_app() -> FastAPI:
             "calendar.html",
             _ctx(
                 request,
+                pending_ratings=db.pending_ratings(
+                    uid, verify_plan=importer.plan_workout_completion_verified,
+                ),
                 year=y,
                 month=m,
                 month_name=data["month_name"],
@@ -4373,10 +4402,16 @@ def create_app() -> FastAPI:
         rpe: int = Form(...),
         next_path: str = Form("/"),
     ):
+        # A rating feeds FTP feedback (save_workout_rpe reruns it), so a
+        # cross-origin form post here can move the rider's FTP indirectly.
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if rpe < 1 or rpe > 10:
             return JSONResponse({"error": "rpe must be between 1 and 10"}, status_code=400)
-        ok = importer.save_workout_rpe(uid, kind, workout_id, rpe)
+        ok = importer.save_workout_rpe(
+            uid, kind, workout_id, rpe, path=config.db_path(),
+        )
         if not ok:
             return JSONResponse({"error": "workout not found or incomplete"}, status_code=404)
         target = next_path if next_path in ("/", "/calendar") else "/"
@@ -4706,6 +4741,7 @@ def create_app() -> FastAPI:
 
     def _settings_ctx(request: Request, uid: int, saved: bool,
                       cred_message: Optional[str] = None,
+                      cred_note: Optional[str] = None,
                       backup_message: Optional[str] = None,
                       dir_message: Optional[str] = None,
                       calendar_message: Optional[str] = None,
@@ -4764,6 +4800,7 @@ def create_app() -> FastAPI:
         pairing_code = pairing["code"] if pairing is not None else None
         return _ctx(
             request,
+            ftp_suggestion=db.pending_ftp_suggestion(uid),
             settings=settings,
             # A rejected FTP is echoed back in the field so the rider can see and
             # correct what they typed, rather than the stored value silently
@@ -4847,6 +4884,7 @@ def create_app() -> FastAPI:
             zwift_creds_saved=credstore.credentials_saved(uid),
             zwift_cred_backend=credstore.storage_backend(),
             cred_message=cred_message,
+            cred_note=cred_note,
             backups=backup.list_backups(),
             backup_message=backup_message,
             dir_message=dir_message,
@@ -5131,6 +5169,8 @@ def create_app() -> FastAPI:
         api_key: str = Form(""),
         anthropic_api_key: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         # The FTP field is a SCORING BASIS, so it gets the same policy as every
         # other place a rider types one (wattracker.ftp_input, issue #64). A
@@ -5334,11 +5374,26 @@ def create_app() -> FastAPI:
                 api_key=key_val or None,
                 clear_model=clear_model,
             )
-        # Zwift account credentials: only saved when both fields are supplied;
-        # the password is never redisplayed. Saving re-arms authenticated
-        # race fetching after a previous login failure.
+        # Zwift account credentials: optional, and only saved when both fields
+        # are supplied; the password is never redisplayed. Saving re-arms
+        # authenticated race fetching after a previous login failure.
+        #
+        # The page prefills the stored email but never the password, so a save
+        # that has nothing to do with Zwift posts the stored email and a blank
+        # password. That is "keep", not a half-typed login: reporting it as a
+        # rejection told the rider on every save that something was refused
+        # until they retyped their Zwift password (#601). A half-typed login
+        # that IS new is mentioned, but as a note rather than an alert, because
+        # an optional login left incomplete is not a failed save.
         cred_message = None
-        if zwift_email.strip() and zwift_password:
+        cred_note = None
+        new_email = zwift_email.strip()
+        if new_email and zwift_password and "@" not in new_email:
+            # The field is type=text so that it cannot block the whole form in
+            # the browser; the shape check lives here instead.
+            cred_message = ("Zwift credentials NOT saved - the Zwift email "
+                            "must be an email address.")
+        elif new_email and zwift_password:
             try:
                 backend = credstore.save_zwift_credentials(
                     uid, zwift_email, zwift_password
@@ -5351,12 +5406,17 @@ def create_app() -> FastAPI:
             else:
                 db.clear_race_auth_failure(uid)
                 cred_message = f"Zwift credentials saved ({backend})."
-        elif zwift_email.strip() or zwift_password:
-            cred_message = ("Zwift credentials NOT saved - both email and "
-                            "password are needed.")
+        elif zwift_password or (
+            new_email
+            and new_email != (db.get_user_settings(uid).get("zwift_email") or "")
+        ):
+            cred_note = ("Zwift credentials NOT saved - both email and "
+                         "password are needed. A Zwift account is optional; "
+                         "the other settings do not depend on it.")
         return templates.TemplateResponse(
             request, "settings.html",
             _settings_ctx(request, uid, not refusal, cred_message=cred_message,
+                          cred_note=cred_note,
                           dir_message="; ".join(dir_msgs) or None,
                           ftp_message=ftp_message,
                           ftp_confirm_required=ftp_confirm_required,
@@ -5656,6 +5716,8 @@ def create_app() -> FastAPI:
             "ftp": round(ftp, 1),
             "profile": profile,
         }
+
+    _RAMP_UNSET = object()
 
     def _ramp_test_result(controller) -> Optional[dict]:
         """The ramp-test result for a finished ride, or None if it was not one.
@@ -6590,6 +6652,7 @@ def create_app() -> FastAPI:
                 offline_s = 0.0
                 resumed = False
                 revoked = False
+                ramp_result = _RAMP_UNSET
                 while controller.status != "finished":
                     # Re-asked every tick, not just at the handshake. See
                     # _end_revoked_ride: without this a socket opened one
@@ -6752,7 +6815,18 @@ def create_app() -> FastAPI:
                                             ),
                                         }
                                     )
-                    await websocket.send_json(controller.state())
+                    frame = controller.state()
+                    if controller.status == "finished":
+                        # The ride just ended inside poll (the rider stopped
+                        # pedalling). This frame reaches the page about a
+                        # tick before the closing one, so it must already
+                        # carry the ramp-test result - the page presents the
+                        # end of the ride from the first finished frame.
+                        if ramp_result is _RAMP_UNSET:
+                            ramp_result = _ramp_test_result(controller)
+                        if ramp_result is not None:
+                            frame["ramp_test"] = ramp_result
+                    await websocket.send_json(frame)
                     if controller.current_power > 0:
                         inactive_s = 0.0
                     else:
@@ -6793,7 +6867,8 @@ def create_app() -> FastAPI:
                     # decide every workout they are prescribed from here on.
                     # It is only ever OFFERED - see the accept route, which is
                     # the only thing that writes.
-                    ramp_result = _ramp_test_result(controller)
+                    if ramp_result is _RAMP_UNSET:
+                        ramp_result = _ramp_test_result(controller)
                     if ramp_result is not None:
                         final_state["ramp_test"] = ramp_result
                     await websocket.send_json(final_state)
@@ -6868,10 +6943,13 @@ def create_app() -> FastAPI:
         # Simulated ride: pedal at a steady wattage, compressing time so the
         # whole session streams quickly. (Real hardware uses monotonic loop
         # intervals; connector replay uses one-second recorded samples.)
+        # autosave stays off: nobody pedalled this, so it must not become an
+        # activity, complete the selected workout or feed FTP and the profile
+        # (#602).
         trainer = bledevices.SimulatedTrainer()
         controller = RideController(
             session, ftp, trainer=trainer, user_id=uid,
-            workout_id=selected_workout_id, autosave=True
+            workout_id=selected_workout_id, autosave=False
         )
         step_dt = 30
         pedal = max(60, int(0.55 * ftp))
@@ -6896,7 +6974,9 @@ def create_app() -> FastAPI:
                     await _end_revoked_ride(websocket, controller)
                     return
                 controller.tick(power=pedal, dt=step_dt)
-                await websocket.send_json(controller.state())
+                # "simulated" tells the ride page not to ask for an RPE: a
+                # number nobody pedalled for must not feed FTP feedback.
+                await websocket.send_json({**controller.state(), "simulated": True})
                 frames += 1
                 await asyncio.sleep(0.01)
             if controller.status != "finished":
@@ -6904,7 +6984,7 @@ def create_app() -> FastAPI:
             # No ramp-test result here, deliberately. Simulate is a preview of
             # the ride screen at a fixed wattage; a number produced by nobody
             # pedalling must never be put in front of the rider as their FTP.
-            await websocket.send_json(controller.state())
+            await websocket.send_json({**controller.state(), "simulated": True})
         except Exception:
             pass
         finally:
@@ -7116,7 +7196,9 @@ def create_app() -> FastAPI:
                 {"error": "only verified completed workouts can be graded"},
                 status_code=400,
             )
-        importer.save_workout_rpe(uid, "plan", workout_id, rpe_val)
+        importer.save_workout_rpe(
+            uid, "plan", workout_id, rpe_val, path=config.db_path(),
+        )
         updated = db.get_plan_workout(uid, workout_id)
         return JSONResponse(
             {
@@ -7140,7 +7222,9 @@ def create_app() -> FastAPI:
             return JSONResponse({"error": "rpe must be an integer"}, status_code=400)
         if rpe_val < 1 or rpe_val > 10:
             return JSONResponse({"error": "rpe must be between 1 and 10"}, status_code=400)
-        if not importer.save_workout_rpe(uid, "standalone", workout_id, rpe_val):
+        if not importer.save_workout_rpe(
+            uid, "standalone", workout_id, rpe_val, path=config.db_path(),
+        ):
             return JSONResponse({"error": "workout not found or incomplete"}, status_code=404)
         return JSONResponse({"id": workout_id, "rpe": rpe_val})
 
@@ -7157,8 +7241,23 @@ def create_app() -> FastAPI:
         return JSONResponse(pipeline.curve_points(_uid(request)))
 
     @app.get("/api/activities")
-    def api_activities(request: Request):
-        return JSONResponse(db.list_activities(_uid(request)))
+    def api_activities(
+        request: Request,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ):
+        if limit is None and offset is None:
+            return JSONResponse(db.list_activities(_uid(request)))
+        if limit is not None and (limit < 1 or limit > 1000):
+            return JSONResponse({"error": "limit must be between 1 and 1000"}, status_code=400)
+        if offset is not None and offset < 0:
+            return JSONResponse({"error": "offset must be >= 0"}, status_code=400)
+        page_offset = offset or 0
+        page_limit = limit if limit is not None else 1000
+        return JSONResponse(
+            db.list_activities(_uid(request), limit=page_limit, offset=page_offset),
+            headers={"X-Activities-Paged": "1"},
+        )
 
     @app.get("/api/ftp")
     def api_ftp(request: Request, months: Optional[float] = None):

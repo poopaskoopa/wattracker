@@ -23,6 +23,8 @@
     <script src="{{ static_url('chart-theme.js') }}"></script>
 </head>
 <body>
+    <div id="navigation-status" role="status"></div>
+    <script src="{{ static_url('navigation.js') }}" defer></script>
     <header>
         <h1><a href="/">wattracker</a></h1>
         {% if username %}
@@ -37,6 +39,7 @@
             `aria-current` drives the CSS indicator. -#}
         {%- set nav_path = request.url.path if request else "" %}
         <nav>
+            <div class="nav-links">
             {%- for href, label, aliases in [
                 ("/", "Dashboard", []), ("/activities", "Activities", ["/activity"]),
                 ("/volume", "Volume", []), ("/plan", "Plan", []),
@@ -51,6 +54,7 @@
             {%- endfor %}
             <a href="{{ href }}"{% if ns.active %} aria-current="page"{% endif %}>{{ label }}</a>
             {%- endfor %}
+            </div>
             <span class="user">{{ username }}</span>
             <form action="/logout" method="post" class="logout-form">
                 <button type="submit" class="logout">Logout</button>

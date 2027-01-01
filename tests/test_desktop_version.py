@@ -478,8 +478,9 @@ def test_real_specs_encode_exact_release_tags_and_large_dev_distance(tmp_path, m
     class Analysis(Record):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.pure = []
-            self.scripts = self.binaries = self.datas = []
+            self.pure = [("cryptography.hazmat.primitives.asymmetric.ed25519", "", "PYMODULE")]
+            self.scripts = self.datas = []
+            self.binaries = [("QtWebEngineProcess", "", "BINARY")]
 
     hooks = types.ModuleType("PyInstaller.utils.hooks")
     hooks.collect_submodules = lambda _name: []

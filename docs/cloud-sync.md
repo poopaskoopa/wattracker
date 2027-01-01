@@ -54,6 +54,9 @@ contract is:
 
 ### One-time operator bootstrap
 
+Before every invitation, [check that the installation list has
+room](disaster-recovery.md#check-for-room-first).
+
 The operator runs `python -m wattracker.cloud.admin invite`. The tool reads
 `WATTRACKER_CLOUD_OPERATOR_TOKEN` or the `wattracker.cloud` OS keychain entry
 `operator-token`; it never accepts the token as an argument. Set the read
@@ -78,6 +81,10 @@ cold start takes about 20 seconds. If the service does not respond within 30
 seconds, it reports that it may be scaling up from zero and should be retried;
 it does not retry automatically. Other transport failures remain the generic
 `cloud admin request failed` message.
+
+When the deployment is restricted to Cloudflare
+([cloudflare-front-door.md](cloudflare-front-door.md)), the endpoint must be the
+custom domain. The Azure hostname answers `403`, and the CLI says so.
 
 The operator gives the printed, one-time invitation to the rider. The rider
 pastes it into the desktop cloud settings with the printed read endpoint. The
@@ -460,6 +467,39 @@ compare-and-set, rechecking its live status and scope on every retry. A
 concurrent revocation cannot be overwritten by a stale grant. The read
 identity already has the CloudAuth update permission, so this needs no Bicep
 change. Deployment and the owner's end-to-end drill are slice S5 of #497.
+
+### Edit queue
+
+The read plane stores phone edits as intents; it never changes the published
+snapshot. A phone with the live `annotate` capability submits and checks only
+its own edits. The desktop writer pulls the scope queue and acknowledges each
+result:
+
+```
+POST /api/v1/edits       phone submit
+GET  /api/v1/edits       phone status
+POST /api/v1/edits/pull  desktop pull
+POST /api/v1/edits/ack   desktop acknowledge
+```
+
+Submit bodies contain exactly a 32-character lowercase hexadecimal `edit_id`,
+an integer `activity_id`, an `rpe` from 1 to 10, and `base_rpe` from 1 to 10
+or `null`. The body is limited to 1 KiB. Idempotency is bound to `edit_id`;
+the same pending body is safe to retry, a changed body conflicts, and a retry
+whose settled status is retained returns that status instead of re-queuing.
+Settled statuses are capped at 100, so a high volume of settlements can evict
+an older status before its seven-day age limit. A newer edit for the same
+activity replaces its pending edit. A queue holds at most 50 pending edits,
+and durable daily limits allow 60 submissions per device and 200 per rider
+scope.
+
+The desktop pull is oldest first, contains at most 50 edits, and excludes
+submitter identity. Ack accepts up to 50 `applied`, `conflict`, or `rejected`
+results in an 8 KiB body; unknown ids are ignored. Phone status is bounded to
+50 pending and 100 settled entries and reports `pending`, `applied`, `conflict`,
+`rejected`, or `expired`. Pending entries expire after 14 days and settled
+status is retained for 7 days. Revoked or no-longer-annotating devices are
+filtered from pull and their pending edits settle as `rejected`.
 
 ## Revoking a lost device
 
@@ -1031,7 +1071,8 @@ require_persistent_security=True)` refuses a non-durable quota manager at boot,
 the same way it refuses an in-memory auth backend. The process-local manager
 remains for tests and local development.
 
-The unauthenticated admission guard is a process-local load shaper for each
+The admission guard runs only after a request has authenticated, so it does
+not limit anonymous traffic. It is a process-local load shaper for each
 replica; it is not a durable gateway rate policy. Durable daily counters apply
 after the request has passed the relevant authentication boundary, and
 exact-origin CORS constrains browsers but does not constrain non-browser

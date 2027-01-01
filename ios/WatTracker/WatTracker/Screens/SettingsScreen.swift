@@ -41,9 +41,8 @@ struct SettingsScreen: View {
             ZStack(alignment: .topTrailing) {
                 FTPScreen()
                 Button("Close") { showingFTPRoundTrip = false }
-                    .buttonStyle(.bordered)
-                    .tint(Palette.accent)
-                    .padding(16)
+                    .buttonStyle(.pillSecondary)
+                    .padding(Spacing.sp4)
             }
             .preferredColorScheme(.dark)
         }
@@ -52,30 +51,29 @@ struct SettingsScreen: View {
 
     private var backendPanel: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("Read data from")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
-                Picker("Read data from", selection: Binding(
-                    get: { gate.selection },
-                    set: { value in
-                        Task {
-                            await gate.select(value)
-                            await model.reload(session: gate.session, gate: gate)
+                    .heading(.md)
+                SegmentedPills(
+                    label: "Read data from",
+                    options: SessionGate.Selection.allCases,
+                    title: \.title,
+                    selection: Binding(
+                        get: { gate.selection },
+                        set: { value in
+                            Task {
+                                await gate.select(value)
+                                await model.reload(session: gate.session, gate: gate)
+                            }
                         }
-                    }
-                )) {
-                    ForEach(SessionGate.Selection.allCases) { selection in
-                        Text(selection.title).tag(selection)
-                    }
-                }
-                .pickerStyle(.segmented)
+                    )
+                )
                 Text("Dashboard, Calendar, Volume and Activities use this backend.")
-                    .font(.caption)
+                    .font(.manrope(.sm))
                     .foregroundStyle(Palette.muted)
                 if let lastSuccess = gate.lastSuccess {
                     Text("Last connection: \(SettingsModel.lastSeen(lastSuccess.timeIntervalSince1970))")
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(Palette.muted)
                 }
             }
@@ -89,29 +87,21 @@ struct SettingsScreen: View {
         } else {
             switch model.state {
             case .loading:
-                Panel {
-                    HStack(spacing: 10) {
-                        ProgressView().tint(Palette.accent)
-                        Text("Reading the device list")
-                            .font(.callout)
-                            .foregroundStyle(Palette.muted)
-                    }
-                }
+                StatusPanel(
+                    symbol: "iphone", title: "Reading the device list", showsProgress: true
+                )
             case let .failed(message):
-                Panel {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Could not read the device list")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(Palette.textBright)
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(Palette.alert)
-                        Button("Try again") {
-                            Task { await model.reload(session: gate.session, gate: gate) }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Palette.accent)
+                StatusPanel(
+                    symbol: "exclamationmark.triangle",
+                    title: "Could not read the device list",
+                    message: message,
+                    level: .alert
+                ) {
+                    Button("Try again") {
+                        Task { await model.reload(session: gate.session, gate: gate) }
                     }
+                    .buttonStyle(.pillSecondary)
+                    .padding(.top, Spacing.sp1)
                 }
             case let .loaded(devices):
                 thisDevicePanel(devices.first { $0.isSelf })
@@ -122,17 +112,16 @@ struct SettingsScreen: View {
 
     private var localPairingPanel: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("This desktop")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.md)
                 row("Address", model.localBaseURL ?? "—", monospaced: true)
                 row("Token", "Stored in this device's Keychain")
                 Text(
                     "To revoke this device, use the desktop web settings. Remove here clears "
                         + "the local token and cached data."
                 )
-                .font(.caption)
+                .font(.manrope(.sm))
                 .foregroundStyle(Palette.muted)
             }
         }
@@ -141,10 +130,9 @@ struct SettingsScreen: View {
     @ViewBuilder
     private func thisDevicePanel(_ device: CloudDevice?) -> some View {
         Panel {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("This device")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.md)
                 row("Name", device?.label ?? "Unnamed device")
                 row("Paired with", AppConfiguration.apiBaseURL.host ?? "—")
                 row("Last synced", SettingsModel.lastSeen(device?.lastSeenAt))
@@ -158,13 +146,12 @@ struct SettingsScreen: View {
     @ViewBuilder
     private func otherDevicesPanel(_ devices: [CloudDevice]) -> some View {
         Panel {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("Other devices on this account")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.md)
                 if devices.isEmpty {
                     Text("None. This is the only device paired to your account.")
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(Palette.muted)
                 } else {
                     ForEach(devices, id: \.credentialID) { device in
@@ -177,28 +164,26 @@ struct SettingsScreen: View {
 
     private var removalPanel: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("Remove this device")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.md)
                 Text(gate.backend == .local
                     ? "Deletes the local token and cached data. To revoke server access, use "
                         + "the desktop web settings."
                     : "Revokes this device's access on the server and deletes everything it has "
                         + "stored. You will need a new pairing code to use wattracker here again."
                 )
-                .font(.caption)
+                .font(.manrope(.sm))
                 .foregroundStyle(Palette.muted)
                 Button("Remove this device", role: .destructive) { confirmingRemoval = true }
-                    .buttonStyle(.bordered)
-                    .tint(Palette.alert)
+                    .buttonStyle(.pillDestructive)
                     .disabled(model.isRemoving)
                 if model.isRemoving {
                     ProgressView().tint(Palette.accent)
                 }
                 if let failure = model.removalFailure {
                     Text(failure)
-                        .font(.caption)
+                        .font(.manrope(.sm))
                         .foregroundStyle(Palette.alert)
                 }
             }
@@ -222,21 +207,19 @@ struct SettingsScreen: View {
 
     private var debugPanel: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
                 Text("Debug: FTP round-trip")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Palette.textBright)
+                    .heading(.md)
                 Text(
                     "Issue #171's walking skeleton. Pairs with a code, "
                     + "signs a refresh and reads one real FTP from the "
                     + "desktop database. Needs a local server; see "
                     + "ios/README.md. Not a shipping screen."
                 )
-                .font(.caption)
+                .font(.manrope(.sm))
                 .foregroundStyle(Palette.muted)
                 Button("Run FTP round-trip") { showingFTPRoundTrip = true }
-                    .buttonStyle(.bordered)
-                    .tint(Palette.accent)
+                    .buttonStyle(.pillSecondary)
             }
         }
     }
@@ -269,13 +252,13 @@ struct SettingsScreen: View {
         // Not a `Grid`: the value column is the one that has to wrap on a
         // narrow iPad window, and a grid would either clip it or force the
         // label column wider than it needs to be.
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.sp3) {
             Text(label)
-                .font(.caption)
+                .font(.manrope(.sm, .semibold))
                 .foregroundStyle(Palette.muted)
                 .frame(width: 96, alignment: .leading)
             Text(value)
-                .font(monospaced ? .caption.monospaced() : .callout)
+                .font(monospaced ? .code(.sm) : .manrope(.base, .medium))
                 .foregroundStyle(style ?? Palette.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)

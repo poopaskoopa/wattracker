@@ -400,8 +400,9 @@ def test_plan_workout_preview_hides_just_ride_controls(page, live_server,
     _assert_clean(console_errors, "/ride Plan workout preview")
 
 
+@pytest.mark.parametrize("kind", WORKOUT_TYPE_KEYS)
 def test_just_ride_variant_cards_render_and_select(page, live_server,
-                                                   console_errors):
+                                                   console_errors, kind):
     """Every Just Ride focus renders all of its accessible, drawn variants."""
     page.goto(f"{live_server.base}/ride")
     page.get_by_role("button", name="Just ride", exact=True).click()
@@ -410,74 +411,73 @@ def test_just_ride_variant_cards_render_and_select(page, live_server,
     # The reported failure was a 60-minute preview, so exercise that exact
     # duration across every focus rather than only the long-ride boundary.
     page.select_option("#rideDurationSelect", "60")
-    for kind in WORKOUT_TYPE_KEYS:
-        expected = VARIANTS[kind]
-        page.select_option("#rideTypeSelect", kind)
-        page.wait_for_function(
-            """(expected) => {
-                const grid = document.querySelector('#rideVariantGrid');
-                if (!grid || grid.closest('[hidden]')) return false;
-                const actual = Array.from(grid.querySelectorAll(
-                    '.ride-variant-card')).map(card => card.dataset.variant);
-                return JSON.stringify(actual) === JSON.stringify(expected);
-            }""",
-            arg=expected, timeout=10_000,
-        )
+    expected = VARIANTS[kind]
+    page.select_option("#rideTypeSelect", kind)
+    page.wait_for_function(
+        """(expected) => {
+            const grid = document.querySelector('#rideVariantGrid');
+            if (!grid || grid.closest('[hidden]')) return false;
+            const actual = Array.from(grid.querySelectorAll(
+                '.ride-variant-card')).map(card => card.dataset.variant);
+            return JSON.stringify(actual) === JSON.stringify(expected);
+        }""",
+        arg=expected, timeout=10_000,
+    )
 
-        cards = page.locator("#rideVariantGrid .ride-variant-card")
-        variants = [cards.nth(i).get_attribute("data-variant")
-                    for i in range(cards.count())]
-        assert variants == expected, f"{kind}: unexpected variant cards {variants}"
-        assert len(set(variants)) == len(expected), f"{kind}: duplicate variants"
-        assert page.locator("#rideVariantPicker").is_visible()
-        assert page.locator("#rideVariantGrid").is_visible()
+    cards = page.locator("#rideVariantGrid .ride-variant-card")
+    variants = [cards.nth(i).get_attribute("data-variant")
+                for i in range(cards.count())]
+    assert variants == expected, f"{kind}: unexpected variant cards {variants}"
+    assert len(set(variants)) == len(expected), f"{kind}: duplicate variants"
+    assert page.locator("#rideVariantPicker").is_visible()
+    assert page.locator("#rideVariantGrid").is_visible()
 
-        states = page.evaluate(
-            """() => Array.from(document.querySelectorAll(
-                '#rideVariantGrid .ride-variant-card')).map(card => {
-                const svg = card.querySelector('svg.profile-svg');
-                const paths = svg ? svg.querySelectorAll('path') : [];
-                const lines = svg ? svg.querySelectorAll('line') : [];
-                let dLen = 0;
-                paths.forEach(path => {
-                    dLen = Math.max(dLen, (path.getAttribute('d') || '').length);
-                });
-                const box = svg ? svg.getBoundingClientRect() : {width: 0, height: 0};
-                return {
-                    visible: !!(svg && card.getBoundingClientRect().width > 0 &&
-                        svg.getBoundingClientRect().width > 0),
-                    label: card.getAttribute('aria-label') || '',
-                    content: (card.innerText || '').trim(),
-                    geometry: !!(svg && paths.length && dLen > 20 && lines.length &&
-                        box.width > 10 && box.height > 10),
-                };
-            })"""
-        )
-        assert all(state["visible"] for state in states), f"{kind}: hidden card"
-        assert all(state["label"].strip() and state["content"]
-                   for state in states), f"{kind}: unreadable card"
-        assert all(state["geometry"] for state in states), f"{kind}: undrawn card"
-        selected_cards = page.locator(
-            '#rideVariantGrid .ride-variant-card[aria-selected="true"]'
-        )
-        assert selected_cards.count() == 1
+    states = page.evaluate(
+        """() => Array.from(document.querySelectorAll(
+            '#rideVariantGrid .ride-variant-card')).map(card => {
+            const svg = card.querySelector('svg.profile-svg');
+            const paths = svg ? svg.querySelectorAll('path') : [];
+            const lines = svg ? svg.querySelectorAll('line') : [];
+            let dLen = 0;
+            paths.forEach(path => {
+                dLen = Math.max(dLen, (path.getAttribute('d') || '').length);
+            });
+            const box = svg ? svg.getBoundingClientRect() : {width: 0, height: 0};
+            return {
+                visible: !!(svg && card.getBoundingClientRect().width > 0 &&
+                    svg.getBoundingClientRect().width > 0),
+                label: card.getAttribute('aria-label') || '',
+                content: (card.innerText || '').trim(),
+                geometry: !!(svg && paths.length && dLen > 20 && lines.length &&
+                    box.width > 10 && box.height > 10),
+            };
+        })"""
+    )
+    assert all(state["visible"] for state in states), f"{kind}: hidden card"
+    assert all(state["label"].strip() and state["content"]
+               for state in states), f"{kind}: unreadable card"
+    assert all(state["geometry"] for state in states), f"{kind}: undrawn card"
+    selected_cards = page.locator(
+        '#rideVariantGrid .ride-variant-card[aria-selected="true"]'
+    )
+    assert selected_cards.count() == 1
 
-        for index, variant in enumerate(variants):
-            card = page.locator(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
-            )
-            card.click()
-            page.wait_for_selector(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
-                '[aria-selected="true"]', timeout=10_000,
-            )
-            next_variant = variants[(index + 1) % len(variants)]
-            card.press("ArrowRight")
-            page.wait_for_selector(
-                f'#rideVariantGrid .ride-variant-card[data-variant="{next_variant}"]'
-                '[aria-selected="true"]', timeout=10_000,
-            )
-    _assert_clean(console_errors, "/ride Just Ride variants")
+    for index, variant in enumerate(variants):
+        card = page.locator(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
+        )
+        card.click()
+        page.wait_for_selector(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{variant}"]'
+            '[aria-selected="true"]', timeout=10_000,
+        )
+        next_variant = variants[(index + 1) % len(variants)]
+        card.press("ArrowRight")
+        page.wait_for_selector(
+            f'#rideVariantGrid .ride-variant-card[data-variant="{next_variant}"]'
+            '[aria-selected="true"]', timeout=10_000,
+        )
+    _assert_clean(console_errors, f"/ride Just Ride variants ({kind})")
 
 
 def test_just_ride_incomplete_variant_payload_does_not_make_a_card(
@@ -519,6 +519,55 @@ def test_dashboard_charts_render_without_console_errors(page, live_server,
         assert state["ok"], f"#{canvas_id} did not render: {state}"
 
     _assert_clean(console_errors, "dashboard")
+
+
+def test_dashboard_hero_shows_readiness_once_as_a_ring_beside_the_banner(
+        page, live_server, console_errors):
+    """Readiness moved out of the tiles into the hero ring, so the ring must
+    carry the real score - in its accessible name and in the arc length - and
+    the tiles must not repeat it. The banner keeps its level class, and the
+    charts below still paint."""
+    want = httpx.get(
+        f"{live_server.base}/api/state",
+        cookies={"wattracker_session": live_server.session_cookie},
+    ).json()["readiness"]
+    page.goto(f"{live_server.base}/")
+    _wait_for_charts(page, "mainChart", "curveChart")
+
+    ring = page.evaluate("""() => {
+        const svg = document.querySelector('.dash-hero #readinessRing');
+        if (!svg) return null;
+        const arc = svg.querySelector('.readiness-arc');
+        const r = Number(arc.getAttribute('r'));
+        const dash = (arc.getAttribute('stroke-dasharray') || '').split(/[ ,]+/).map(Number);
+        const box = svg.getBoundingClientRect();
+        return {role: svg.getAttribute('role'), label: svg.getAttribute('aria-label'),
+                dash: dash, circ: 2 * Math.PI * r, w: box.width,
+                text: document.querySelector('.dash-readiness .readiness-value').innerText};
+    }""")
+    assert ring, "no readiness ring in the dashboard hero"
+    assert ring["role"] == "img"
+    assert ring["label"] == f"Readiness {want} out of 100", ring
+    assert ring["dash"][0] == pytest.approx(want / 100 * ring["circ"], abs=0.05), ring
+    assert ring["dash"][1] == pytest.approx(ring["circ"], abs=0.05), ring
+    assert ring["w"] > 60, ring
+    assert ring["text"].replace("\n", "") == f"{want}/100", ring
+
+    tile_labels = page.locator(".dash-tiles .card .label").all_inner_texts()
+    assert "Training FTP" in tile_labels and "TSB (Form)" in tile_labels
+    assert not any("Readiness" in t for t in tile_labels), tile_labels
+    assert page.locator("text=/100").count() == 1
+
+    level = page.evaluate("""() => {
+        const b = document.querySelector('.dash-hero .status-banner');
+        return b ? [...b.classList].filter((c) => /^status-(ok|warn|danger)$/.test(c)) : [];
+    }""")
+    assert len(level) == 1, level
+
+    for canvas_id in ("mainChart", "curveChart"):
+        state = _canvas_is_painted(page, canvas_id)
+        assert state["ok"], f"#{canvas_id} did not render: {state}"
+    _assert_clean(console_errors, "dashboard hero")
 
 
 def test_dashboard_curve_series_toggle_independently(page, live_server,
@@ -1116,6 +1165,505 @@ def test_ride_ramp_test_accept_dismisses_the_result_dialog(
     _assert_clean(console_errors, "/ride ramp test accept")
 
 
+# The post-ride prompt. The socket is wrapped as in the ramp test so a real
+# ride's finished frame (not a simulation's) can be delivered; the RPE route is
+# answered from a queue so the working state, the outcome and a failure can
+# each be observed.
+_RIDE_DONE_INIT = """
+(() => {
+    const NativeWebSocket = window.WebSocket;
+    function Tracked(url, protocols) {
+        const socket = protocols === undefined
+            ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+        let handler = null;
+        Object.defineProperty(socket, 'onmessage', {
+            configurable: true,
+            get() { return handler; },
+            set(fn) { handler = fn; },
+        });
+        socket.__deliver = (frame) => {
+            if (handler) handler({data: JSON.stringify(frame)});
+        };
+        // The real simulation behind this socket ends and closes within a
+        // second; keep that close from the page so frames delivered after a
+        // realistic tick gap are still read, as they are on a live ride.
+        let closeHandler = null;
+        Object.defineProperty(socket, 'onclose', {
+            configurable: true,
+            get() { return closeHandler; },
+            set(fn) { closeHandler = fn; },
+        });
+        window.__rideSocket = socket;
+        return socket;
+    }
+    Tracked.prototype = NativeWebSocket.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (key) => { Tracked[key] = NativeWebSocket[key]; });
+    window.WebSocket = Tracked;
+
+    const nativeFetch = window.fetch;
+    window.__rpeRequests = [];
+    window.__rpeReplies = [];
+    window.__releaseRpe = null;
+    window.fetch = (input, init) => {
+        if (typeof input === 'string' && /^\\/api\\/activity\\/\\d+\\/rpe$/.test(input)) {
+            window.__rpeRequests.push({url: input, body: JSON.parse(init.body)});
+            const reply = window.__rpeReplies.shift() || {status: 200, body: {}};
+            return new Promise((resolve) => {
+                window.__releaseRpe = () => resolve(new Response(
+                    typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body),
+                    {status: reply.status, headers: {
+                        'Content-Type': reply.contentType || 'application/json'}}));
+            });
+        }
+        return nativeFetch(input, init);
+    };
+})();
+"""
+
+_FINISHED_FRAME = {
+    "status": "finished", "elapsed": 2712, "power": 0, "target_watts": 0,
+    "cadence": None, "hr": None, "progress": 1, "segment_index": 0,
+    "segment_count": 1, "name": "Threshold 3x10", "activity_id": 42,
+    "workout_id": 7, "started": True,
+}
+
+_FTP_MOVED = {
+    "id": 42, "rpe": 6, "rated": "plan", "tunes_ftp": True,
+    "ftp_feedback_applied": True, "ftp_before": 200.0, "ftp_after": 210.0,
+    "ftp_changed": True, "ftp_suggestion": None,
+}
+
+
+def _open_ride_for_finish(page, live_server):
+    page.add_init_script(_RIDE_DONE_INIT)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rideSocket && window.__rideSocket.__deliver")
+
+
+def _deliver(page, frame):
+    page.evaluate("(f) => window.__rideSocket.__deliver(f)", frame)
+
+
+def test_ride_finish_prompts_for_rpe_and_shows_the_recalculation(
+    page, live_server, console_errors
+):
+    """A finished ride opens "Ride complete"; an RPE saves and recalculates."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", _FTP_MOVED)
+    # The loop's own finished frame, then the closing one: one prompt.
+    _deliver(page, _FINISHED_FRAME)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneTitle").inner_text() == "Ride complete"
+    assert "Threshold 3x10" in page.locator("#rideDoneSummary").inner_text()
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    assert page.locator("#rideDoneCloseBtn").is_visible()
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert page.locator("#rideDoneWorking").is_hidden()
+
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    # Held in flight: the working state with its animation is on screen.
+    page.wait_for_selector("#rideDoneWorking:not([hidden])")
+    assert "recalculating" in page.locator("#rideDoneWorking").inner_text().lower()
+    assert page.evaluate(
+        "getComputedStyle(document.querySelector('.ride-done-pulse .spinner'))"
+        ".animationName") == "ride-spin"
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="1"]').is_disabled()
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneWorking[hidden]", state="attached")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "RPE 6/10 saved." in status
+    assert "200 W \u2192 210 W" in status
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]').get_attribute(
+        "aria-pressed") == "true"
+    assert page.evaluate("window.__rpeRequests") == [
+        {"url": "/api/activity/42/rpe", "body": {"rpe": 6}}]
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
+    page.click("#rideDoneSkipBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _assert_clean(console_errors, "/ride finish rpe")
+
+
+def test_ride_finish_prompt_closes_from_the_corner_x_without_rating(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click("#rideDoneCloseBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _deliver(page, _FINISHED_FRAME)  # a late duplicate must not reopen it
+    page.wait_for_timeout(800)
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    assert page.evaluate("window.__rpeRequests") == []
+    _assert_clean(console_errors, "/ride finish close")
+
+
+def test_ride_finish_rpe_failure_offers_a_retry(page, live_server, console_errors):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate(
+        "(r) => { window.__rpeReplies.push({status: 500, body: {error: 'boom'}});"
+        " window.__rpeReplies.push({status: 200, body: r}); }", _FTP_MOVED)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    assert page.locator("#rideDoneStatus").inner_text() == "boom"
+    page.click("#rideDoneRetryBtn")
+    page.wait_for_function("() => window.__rpeRequests.length === 2")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert [r["body"] for r in page.evaluate("window.__rpeRequests")] == [
+        {"rpe": 6}, {"rpe": 6}]
+    _assert_clean(console_errors, "/ride finish retry")
+
+
+def test_ride_finish_prompt_follows_the_ramp_test_result(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    frame = dict(_FINISHED_FRAME, ramp_test={
+        "offer": True, "ftp": 211.5, "activity_id": 42, "completed_ramp": True,
+        "disagreement": False, "message": "Ramp test complete."})
+    _deliver(page, _FINISHED_FRAME)
+    _deliver(page, frame)  # only the closing frame carries the result
+    page.wait_for_selector("#rampTestDialog[open]")
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    _assert_clean(console_errors, "/ride ramp then rpe")
+
+
+_RAMP_RESULT = {
+    "offer": True, "ftp": 211.5, "activity_id": 42, "completed_ramp": True,
+    "disagreement": False, "message": "Ramp test complete."}
+
+
+def test_ride_finish_late_ramp_result_still_shows_and_defers_the_prompt(
+    page, live_server, console_errors
+):
+    """A ramp test that ends on a stop sends a plain finished frame from the
+    tick, then the closing frame about a second later. If the result only
+    rides on the second, the prompt is already up: the ramp-test offer must
+    still appear, and the unanswered RPE prompt must come back after it."""
+    _open_ride_for_finish(page, live_server)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.wait_for_timeout(1000)  # the server's tick gap, past the settle window
+    _deliver(page, dict(_FINISHED_FRAME, ramp_test=_RAMP_RESULT))
+    page.wait_for_selector("#rampTestDialog[open]")
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is False
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rideDoneDialog[open]")
+    assert page.locator("#rideDoneRpeButtons .rpe-btn").count() == 10
+    _assert_clean(console_errors, "/ride late ramp before rating")
+
+
+def test_ride_finish_late_ramp_result_after_rating_keeps_the_outcome(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", _FTP_MOVED)
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    page.wait_for_timeout(1000)
+    _deliver(page, dict(_FINISHED_FRAME, ramp_test=_RAMP_RESULT))
+    page.wait_for_selector("#rampTestDialog[open]")
+    # The rated prompt stays, under the ramp-test dialog, with its outcome.
+    assert page.locator("#rideDoneDialog").evaluate("d => d.open") is True
+    page.click("#rampTestDismissBtn")
+    page.wait_for_selector("#rampTestDialog:not([open])", state="attached")
+    assert "200 W \u2192 210 W" in page.locator("#rideDoneStatus").inner_text()
+    _assert_clean(console_errors, "/ride late ramp after rating")
+
+
+def test_ride_finish_suggestion_copy_covers_ramp_tested_ftp(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, ftp_after=200.0, ftp_changed=False,
+        ftp_suggestion={"id": 3, "current_ftp": 200.0, "suggested_ftp": 210.0}))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('suggests 210 W')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "ramp test" in status
+    assert "yourself" not in status
+    _assert_clean(console_errors, "/ride suggestion copy")
+
+
+def test_ride_finish_login_page_reply_is_not_reported_as_saved(
+    page, live_server, console_errors
+):
+    """An expired session is redirected to the login page: a 200 of HTML.
+    That is not a saved rating, and must offer Retry rather than claim one."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("""() => window.__rpeReplies.push({status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!DOCTYPE html><title>Sign in</title>'})""")
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert "saved" not in status
+    assert "undefined" not in status
+    _assert_clean(console_errors, "/ride rpe login reply")
+
+
+def test_ride_finish_reply_for_another_value_is_not_reported_as_saved(
+    page, live_server, console_errors
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})",
+                  dict(_FTP_MOVED, rpe=3))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_selector("#rideDoneRetryBtn:not([hidden])")
+    assert "saved" not in page.locator("#rideDoneStatus").inner_text()
+    _assert_clean(console_errors, "/ride rpe mismatched reply")
+
+
+def test_ride_finish_late_failure_from_a_previous_ride_cannot_retry_it(
+    page, live_server, console_errors
+):
+    """Rider rates, closes the dialog and starts another ride while that
+    request is still out. Its late failure must not put a Retry for the old
+    activity into the new ride's dialog."""
+    _open_ride_for_finish(page, live_server)
+    page.evaluate(
+        "() => window.__rpeReplies.push({status: 500, body: {error: 'boom'}})")
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.click("#rideDoneCloseBtn")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+
+    # The first ride's socket closed as rides do; hand the page that close
+    # (the wrapper holds it back) so Simulate opens a fresh ride.
+    page.evaluate("() => { const s = window.__rideSocket;"
+                  " window.__firstSocket = s; if (s.onclose) s.onclose({}); }")
+    page.wait_for_selector("#simBtn:not([disabled])")
+    page.click("#simBtn")
+    page.wait_for_function("() => window.__rideSocket !== window.__firstSocket")
+    _deliver(page, dict(_FINISHED_FRAME, activity_id=43, name="Second ride"))
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.evaluate("window.__releaseRpe()")  # the first ride's failure lands
+    page.wait_for_timeout(1000)
+    assert page.locator("#rideDoneRetryBtn").is_hidden()
+    assert "boom" not in page.locator("#rideDoneStatus").inner_text()
+    assert page.locator('#rideDoneRpeButtons .rpe-btn[data-rpe="1"]').is_enabled()
+    assert page.evaluate("window.__rpeRequests.length") == 1
+    _assert_clean(console_errors, "/ride stale retry")
+
+
+@pytest.mark.parametrize("banked", [False, True])
+def test_ride_finish_says_banked_only_for_eligible_evidence(
+    page, live_server, console_errors, banked
+):
+    _open_ride_for_finish(page, live_server)
+    page.evaluate("(r) => window.__rpeReplies.push({status: 200, body: r})", dict(
+        _FTP_MOVED, ftp_feedback_applied=False, ftp_after=200.0,
+        ftp_changed=False, ftp_evidence_banked=banked))
+    _deliver(page, _FINISHED_FRAME)
+    page.wait_for_selector("#rideDoneDialog[open]")
+    page.click('#rideDoneRpeButtons .rpe-btn[data-rpe="6"]')
+    page.wait_for_function("() => window.__rpeRequests.length === 1")
+    page.evaluate("window.__releaseRpe()")
+    page.wait_for_function(
+        "() => document.getElementById('rideDoneStatus').textContent"
+        ".includes('RPE 6/10 saved.')")
+    status = page.locator("#rideDoneStatus").inner_text()
+    assert ("counts toward FTP" in status) is banked
+    assert "banked" not in status
+    assert "unchanged" in status
+    _assert_clean(console_errors, "/ride banked copy")
+
+
+def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
+    page, live_server, console_errors
+):
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_selector("#rideDoneDialog[open]", timeout=20_000)
+    assert page.locator("#rideDoneRate").is_hidden()
+    assert "Simulated" in page.locator("#rideDoneStatus").inner_text()
+    assert "nothing was saved" in page.locator("#rideDoneStatus").inner_text()
+    summary = page.locator("#rideDoneSummary").inner_text()
+    assert "simulated" in summary
+    assert "ridden" not in summary and "saved" not in summary
+    assert page.locator("#rideDoneActivityLink").is_hidden()
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
+    _assert_clean(console_errors, "/ride sim finish")
+
+
+# A ride socket with no server behind it, so a simulation and a real ride can
+# each be held open, stopped and closed in turn on the same page.
+_FAKE_RIDE_SOCKET_JS = """
+(() => {
+    const Native = window.WebSocket;
+    window.__rideSockets = [];
+    function Fake(url) {
+        this.url = url;
+        this.readyState = Native.OPEN;
+        this.sent = [];
+        window.__rideSockets.push(this);
+    }
+    Fake.prototype.send = function (data) { this.sent.push(data); };
+    Fake.prototype.close = function () {
+        if (this.readyState === Native.CLOSED) return;
+        this.readyState = Native.CLOSED;
+        if (this.onclose) this.onclose({});
+    };
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Fake[k] = Native[k]; });
+    window.WebSocket = Fake;
+})();
+"""
+
+_REAL_STOP_WORDING = (
+    "End the ride now?",
+    "The rest of the workout is discarded and the ride is saved.",
+    "Finishing the ride and saving...",
+)
+_SIM_STOP_WORDING = (
+    "End the simulation now?",
+    "The simulation ends here. Nothing is saved.",
+    "Ending the simulation...",
+)
+
+
+@pytest.mark.parametrize("native_dialog", [True, False])
+def test_ride_stop_wording_says_whether_the_ride_is_saved(
+    page, live_server, console_errors, monkeypatch, native_dialog
+):
+    """Stopping a simulation must not promise a save, and a real ride started
+    afterwards on the same page must get its own wording back."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    confirms = []
+    page.on("dialog", lambda d: (confirms.append(d.message), d.accept()))
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    if not native_dialog:
+        page.evaluate(
+            "document.getElementById('endRideDialog').showModal = undefined")
+
+    rides = [
+        ("#simBtn", True, _SIM_STOP_WORDING),
+        ("#connectBtn", False, _REAL_STOP_WORDING),
+        ("#simBtn", True, _SIM_STOP_WORDING),
+    ]
+    for start, simulated, (title, text, status) in rides:
+        page.click(start)
+        page.wait_for_selector("#stopBtn:not([disabled])")
+        assert page.evaluate(
+            "window.__rideSockets.at(-1).url.includes('sim=1')") is simulated
+        page.click("#stopBtn")
+        if native_dialog:
+            page.wait_for_selector("#endRideDialog[open]")
+            assert page.locator("#endRideDialogTitle").inner_text() == title
+            assert page.locator("#endRideDialogText").inner_text() == text
+            page.click("#endRideConfirmBtn")
+        page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+        assert page.locator("#connectionStatus").inner_text() == status
+        page.evaluate("window.__rideSockets.at(-1).close()")
+        page.wait_for_selector("#stopBtn[disabled]")
+    expected = [] if native_dialog else [
+        f"{title} {text}" for _start, _sim, (title, text, _status) in rides]
+    assert confirms == expected
+    _assert_clean(console_errors, "/ride stop wording")
+
+
+@pytest.mark.parametrize("first, wording", [
+    ("#simBtn", _SIM_STOP_WORDING),
+    ("#connectBtn", _REAL_STOP_WORDING),
+])
+def test_ride_stop_dialog_does_not_outlive_the_ride_it_asked_about(
+    page, live_server, console_errors, monkeypatch, first, wording
+):
+    """A stop dialog left open while a queued connection takes over must close
+    without ending the new ride, so its answer and wording cannot carry over."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+
+    def deliver(frame):
+        page.evaluate(
+            "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+            frame)
+
+    connected = {"status": "connected", "devices": {"power": "FakePM"},
+                 "erg_available": False, "erg_enabled": False, "warnings": []}
+    running = {"status": "running", "elapsed": 5, "power": 180,
+               "target_watts": 100, "segment_index": 0, "segment_count": 3,
+               "progress": 0.1, "intensity_bias": 1}
+
+    page.click(first)
+    if first == "#connectBtn":
+        deliver(connected)
+    deliver(running)
+    page.click("#connectBtn")
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogText").inner_text() == wording[1]
+
+    # The first ride's socket closes and the queued connection opens.
+    page.evaluate("window.__rideSockets.at(-1).close()")
+    page.wait_for_function("() => window.__rideSockets.length === 2")
+    deliver(connected)
+    deliver(running)
+    page.wait_for_selector("#endRideDialog:not([open])", state="attached")
+    assert page.evaluate("window.__rideSockets[1].sent") == []
+    assert page.evaluate("window.__rideSockets[1].readyState") == 1
+    assert page.locator("#rStatus").inner_text() == "running"
+
+    # Asking again is about the real ride, and does end it.
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogTitle").inner_text() == _REAL_STOP_WORDING[0]
+    assert page.locator("#endRideDialogText").inner_text() == _REAL_STOP_WORDING[1]
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets[1].sent.length === 1")
+    assert json.loads(page.evaluate("window.__rideSockets[1].sent[0]")) == {
+        "action": "stop"}
+    _assert_clean(console_errors, "/ride stop dialog across a handover")
+
+
 # The ride socket is the only way a "connected" frame reaches the page, and a
 # simulated ride never produces one. This wraps the real WebSocket so the real
 # ride handler receives a real "connected" frame -- carrying the real workout
@@ -1131,10 +1679,20 @@ def _inject_connected_frame(page, warnings):
             function Tracked(url, protocols) {
                 const socket = protocols === undefined
                     ? new Native(url) : new Native(url, protocols);
+                // The simulation is over in about a second. Hold back what
+                // follows the injected frame, so that on a slow machine the
+                // ride does not end while the test is still looking at it.
+                socket.addEventListener('close', (event) => {
+                    if (window.__injected) event.stopImmediatePropagation();
+                });
                 socket.addEventListener('message', (event) => {
+                    if (window.__injected) {
+                        event.stopImmediatePropagation();
+                        return;
+                    }
                     let frame;
                     try { frame = JSON.parse(event.data); } catch (e) { return; }
-                    if (frame.status !== 'workout' || window.__injected) return;
+                    if (frame.status !== 'workout') return;
                     window.__injected = true;
                     window.setTimeout(() => {
                         socket.onmessage({data: JSON.stringify({
@@ -1311,7 +1869,7 @@ def test_ride_sensor_setup_failures_render_a_dismissible_notice(
     geometry = page.evaluate(
         """() => {
             const notice = document.getElementById('sensorNotice');
-            const cards = document.querySelector('.ride-live .cards');
+            const cards = document.getElementById('rideReadouts');
             // Hit-testing only answers for points inside the viewport.
             notice.scrollIntoView({block: 'center'});
             const n = notice.getBoundingClientRect();
@@ -1537,20 +2095,17 @@ def _record_sends_and_answer_intensity(page):
     )
 
 
-# Both badges, as the rider sees them: the text of each, or None when it does
+# The intensity badge, as the rider sees it: its text, or None when it does
 # not render at all. Read in one page-side pass, because a hidden attribute
 # toggling under a live ride makes two separate Playwright queries disagree.
 _BADGE_STATE_JS = """() => {
-    const read = (id) => {
-        const el = document.getElementById(id);
-        if (!el || el.hidden) return null;
-        const style = getComputedStyle(el);
-        const box = el.getBoundingClientRect();
-        if (style.display === 'none' || style.visibility === 'hidden') return null;
-        if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
-        return el.textContent;
-    };
-    return {chart: read('rIntensityBiasChart'), card: read('rIntensityBias')};
+    const el = document.getElementById('rIntensityBias');
+    if (!el || el.hidden) return null;
+    const style = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    if (style.display === 'none' || style.visibility === 'hidden') return null;
+    if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
+    return el.textContent;
 }"""
 
 
@@ -1651,10 +2206,9 @@ def _wait_for(page, expression, timeout=10_000):
 
 
 def _wait_for_badge(page, text, timeout=10_000):
-    """Wait until BOTH badges render exactly `text` and are really visible."""
+    """Wait until the badge renders exactly `text` and is really visible."""
     page.wait_for_function(
-        "(want) => { const s = (" + _BADGE_STATE_JS + ")();"
-        " return s.chart === want && s.card === want; }",
+        "(want) => (" + _BADGE_STATE_JS + ")() === want",
         arg=text, timeout=timeout, polling=100)
 
 
@@ -1692,9 +2246,8 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
 ):
     """+/- in full screen is the only way to change intensity mid-ride.
 
-    Full screen hides the cards row, so the badge is asserted where the rider
-    actually is -- on the chart chip -- and the keys are asserted to be inert
-    before full screen, where they would otherwise fight ordinary page use.
+    The keys are asserted to be inert before full screen, where they would
+    otherwise fight ordinary page use.
     """
     _record_sends_and_answer_intensity(page)
     page.goto(f"{live_server.base}/ride")
@@ -1707,10 +2260,10 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -1723,17 +2276,17 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     # Down through neutral: the badge disappears at 0% and comes back negative.
     for _ in range(3):
         page.keyboard.press("-")
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     page.keyboard.press("-")
     _wait_for_ride_badge(page, "-1%")
 
     # Back out of full screen: the badge the rider set is still on the card.
     page.keyboard.press("Escape")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'false'")
-    assert _badge_state(page)["card"] == "-1%"
+    assert _badge_state(page) == "-1%"
 
     _assert_clean(console_errors, "/ride intensity nudge")
 
@@ -1748,8 +2301,8 @@ def test_ride_fullscreen_equals_and_underscore_are_aliases_for_plus_minus(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -1774,8 +2327,8 @@ def test_ride_fullscreen_intensity_key_prevents_default_only_for_itself(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -1805,8 +2358,8 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -1822,7 +2375,7 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
     assert page.evaluate(
         "document.getElementById('probeTypingInput').value"
     ) == "+-"
@@ -1841,8 +2394,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_the_status_reply_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate("window.__suppressRunningFrames = true")
@@ -1865,8 +2418,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_a_state_frame_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Bypass the send/reply machinery entirely: hand the socket a synthetic
@@ -1892,10 +2445,10 @@ _LOCK_NOTE = "Intensity locked during a ramp test"
 def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page, live_server, console_errors
 ):
-    """A ramp test refuses the nudge, so the chip must explain the dead key.
+    """A ramp test refuses the nudge, so the badge must explain the dead key.
 
     A `+0%` badge would be the wrong answer twice over: it reads as a bias the
-    rider set, and 0% is precisely the state the chip is meant to be absent
+    rider set, and 0% is precisely the state the badge is meant to be absent
     for. The note is transient -- the 1 Hz state frames must not wipe it the
     instant it appears, and it must not sit there for the rest of the ride.
     """
@@ -1904,12 +2457,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Nothing is badged on an ordinary ride at 0%, before any key is pressed.
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
     page.evaluate("window.__lockIntensity = true")
     page.keyboard.press("+")
@@ -1918,12 +2471,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     # It survives the state frames arriving underneath it...
     page.wait_for_timeout(1_500)
     shown = _badge_state(page)
-    assert shown["chart"] == shown["card"] == _LOCK_NOTE
-    assert "%" not in shown["chart"]
+    assert shown == _LOCK_NOTE
+    assert "%" not in shown
 
     # ...and then clears itself, back to the no-badge state of an unbiased ride.
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     # The keys are not broken by the refusal: an unlocked ride still nudges.
     page.evaluate("window.__lockIntensity = false")
@@ -2076,6 +2629,107 @@ def test_settings_sticky_save_submits_the_form_from_the_top_of_the_page(
     _assert_clean(console_errors, "/settings sticky save submit")
 
 
+def test_a_stray_value_in_the_zwift_email_does_not_block_saving_settings(
+        page, live_server, console_errors):
+    """#601: Zwift is optional, so its fields must not veto the form.
+
+    As a type=email input, a value with no "@" (a login username filled in by
+    the browser or a password manager) made the browser refuse to submit, and
+    nothing on the page was saved. Only a real browser enforces that, so this
+    cannot be seen by posting to the route.
+    """
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    page.fill("input[name=zwift_email]", USERNAME)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    uid = db.get_user_by_username(USERNAME)["id"]
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert "Settings saved." in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, "/settings stray Zwift email")
+
+
+@pytest.mark.parametrize("field, stored, refused", [
+    ("weight_kg", 72.57, None),
+    ("weight_kg", 12.5, "Weight not saved."),
+    ("weight_kg", 320, "Weight not saved."),
+    ("ftp", 219.4, None),
+    ("ftp", 12, "FTP not saved."),
+    ("ftp", 900, "FTP not saved."),
+])
+def test_a_stored_number_never_blocks_saving_other_settings(
+        page, live_server, console_errors, field, stored, refused):
+    """#601: Settings prefills these numbers, and a browser applies step, min
+    and max to a prefilled value too, refusing to submit the whole form.
+
+    Whatever is stored, an unrelated change has to reach the server. A value
+    the server will not take is still refused there, by itself and by name.
+    """
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        # How a Zwift-supplied weight arrives.
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+    assert float(page.input_value(f"input[name={field}]")) == stored
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    settings = db.get_user_settings(uid)
+    assert settings["timezone"] == "Asia/Tokyo"
+    assert settings[field] == stored
+    alerts = page.inner_text("#settings-alerts")
+    assert "Settings saved." in alerts
+    if refused:
+        assert refused in alerts
+    else:
+        assert "not saved" not in alerts
+    _assert_clean(console_errors, f"/settings with stored {field}={stored}")
+
+
+@pytest.mark.parametrize("field, stored, typed", [
+    ("weight_kg", 70, "72.57"),
+    ("ftp", 250, "219.4"),
+])
+def test_a_typed_number_the_server_accepts_is_never_blocked(
+        page, live_server, console_errors, field, stored, typed):
+    """Typed, not stored: with no min, a browser counts steps from the value
+    the page prefilled, so a step limit only bites once the rider types."""
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.fill(f"input[name={field}]", typed)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    assert db.get_user_settings(uid)[field] == pytest.approx(float(typed))
+    assert "not saved" not in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, f"/settings typed {field}={typed}")
+
+
 def test_a_rejected_setting_scrolls_its_message_into_view(
         page, live_server, console_errors):
     """Submitting from the bottom must not leave the reason off-screen above.
@@ -2087,8 +2741,7 @@ def test_a_rejected_setting_scrolls_its_message_into_view(
     """
     page.goto(f"{live_server.base}/settings")
     page.wait_for_load_state("networkidle")
-    # 30 W passes the input's own min/max (so the browser really submits) and
-    # is rejected server-side as implausible without a confirmation tick.
+    # 30 W is rejected server-side as implausible without a confirmation tick.
     page.fill("input[name=ftp]", "30")
     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
     page.click("#settings-save")
@@ -2388,3 +3041,326 @@ def test_the_wizard_is_gone_once_the_install_has_an_account(
     assert page.url.endswith("/login"), page.url
     assert page.locator("input[name=password]").is_visible()
     assert "has not been set up yet" not in page.content()
+
+
+def test_navigation_feedback(page, live_server):
+    """Inspect the departing page while each request is still in flight."""
+    page.goto(f"{live_server.base}/activities")
+    feedback = page.locator("#navigation-status")
+    calendar = page.locator('nav a[href="/calendar"]')
+    calendar.evaluate("a => a.addEventListener('click', e => e.preventDefault(), {once:true})")
+    calendar.click()
+    assert not feedback.is_visible()
+
+    def record_on_departure():
+        page.evaluate("""() => window.addEventListener('pagehide', () => {
+            const status = document.querySelector('#navigation-status');
+            sessionStorage.feedback = status?.offsetWidth ? status.textContent : '';
+        }, {once:true})""")
+
+    record_on_departure()
+    calendar.click()
+    page.wait_for_url("**/calendar")
+    assert page.evaluate("sessionStorage.feedback") == "Loading…"
+    assert not feedback.is_visible()
+
+    # Browser validation blocks the empty form before any submit event.
+    add = page.get_by_role("button", name="Add OOTO")
+    add.click()
+    assert not feedback.is_visible()
+    page.locator(".ooto-form [name=start_date]").fill("2040-01-01")
+    record_on_departure()
+    with page.expect_navigation():
+        add.click()
+    assert page.evaluate("sessionStorage.feedback") == "Working…"
+    assert not feedback.is_visible()
+
+
+def test_ride_preview_paints_the_prescribed_blocks_on_first_draw(
+    page, live_server, console_errors
+):
+    """The prescription must be on the plot the moment the chart exists.
+
+    The blocks behind the ride chart's traces are painted by a canvas plugin
+    that needs its colours resolved. With animation off, Chart.js draws
+    synchronously inside ``new Chart(...)``, so colours assigned after the
+    constructor returned arrived too late: the Just ride preview opened as an
+    empty plot, and stayed empty until a sample or a resize forced a redraw.
+    Nothing here triggers either - the pixels come from the first draw.
+    """
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click('[data-ride-mode="just"]')
+    page.wait_for_function(
+        "() => { const c = window.Chart && Chart.getChart('rideChart');"
+        " return !!(c && c.chartArea && c.data.datasets[0].data.length); }",
+        timeout=10_000,
+    )
+    filled = page.evaluate(
+        """() => {
+            const c = Chart.getChart('rideChart');
+            const a = c.chartArea, r = c.currentDevicePixelRatio || 1;
+            // One row just above the zero line: every targeted block covers
+            // it, and no gridline or trace does.
+            const y = Math.round((a.bottom - 4) * r);
+            const x0 = Math.round(a.left * r), w = Math.round((a.right - a.left) * r);
+            const px = c.ctx.getImageData(x0, y, w, 1).data;
+            let n = 0;
+            for (let i = 3; i < px.length; i += 4) if (px[i] > 0) n++;
+            return n / w;
+        }"""
+    )
+    assert filled > 0.5, f"prescribed blocks not painted on first draw ({filled:.0%} of row)"
+    _assert_clean(console_errors, "/ride just-ride preview blocks")
+
+
+# Holds the simulated ride open on a synthetic frame stream: the server's own
+# simulation streams a fixed wattage with no cadence or heart rate and finishes
+# in about a second, which leaves nothing live to assert on. Frames up to the
+# workout handshake pass through; after that only window.__deliver() speaks.
+_HOLD_RIDE_OPEN_JS = """
+(() => {
+    const Native = window.WebSocket;
+    function Held(url, protocols) {
+        const socket = protocols === undefined
+            ? new Native(url) : new Native(url, protocols);
+        let handler = null, held = false;
+        socket.addEventListener('message', (event) => {
+            let frame;
+            try { frame = JSON.parse(event.data); } catch (e) { return; }
+            if (held || !handler) return;
+            if (frame.status === 'workout' || frame.status === 'connected') {
+                held = true;
+                window.__workout = frame.workout;
+            }
+            handler(event);
+        });
+        Object.defineProperty(socket, 'onmessage', {configurable: true,
+            get() { return handler; }, set(fn) { handler = fn; }});
+        Object.defineProperty(socket, 'readyState',
+            {configurable: true, get: () => Native.OPEN});
+        Object.defineProperty(socket, 'onclose', {configurable: true,
+            get() { return null; }, set(fn) {}});
+        window.__deliver = (frame) => handler({data: JSON.stringify(frame)});
+        return socket;
+    }
+    Held.prototype = Native.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Held[k] = Native[k]; });
+    window.WebSocket = Held;
+})();
+"""
+
+
+def test_ride_readouts_show_live_values_windowed_and_in_full_screen(
+    page, live_server, console_errors
+):
+    """The hero and tiles carry the live numbers, and full screen keeps them."""
+    page.add_init_script(_HOLD_RIDE_OPEN_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => !!window.__workout", timeout=_RIDE_WAIT_TIMEOUT)
+
+    # Mid-way through the second block of the default 45-minute endurance
+    # workout, with every sensor reporting.
+    page.evaluate(
+        """() => {
+            const w = window.__workout;
+            const block = w.profile[1];
+            const t = block.start + 120;
+            for (let s = 0; s <= t; s += 30) {
+                window.__deliver({status: 'running', elapsed: s, total: w.duration_s,
+                    power: 213, cadence: 91, hr: 147, target_watts: block.watts_start,
+                    target_free: false, segment_index: 1,
+                    segment_count: w.profile.length, progress: s / w.duration_s,
+                    intensity_bias: 1});
+            }
+            window.__expect = {
+                block: block.end - t, left: w.duration_s - t, elapsed: t,
+                segments: w.profile.length,
+            };
+        }"""
+    )
+    expect = page.evaluate("window.__expect")
+
+    def hms(sec):
+        h, rem = divmod(int(sec), 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+    readouts = {
+        "#rPower": "213",
+        "#rCad": "91",
+        "#rHr": "147",
+        "#rBlockLeft": hms(expect["block"]),
+        "#rWorkoutLeft": hms(expect["left"]),
+        "#rElapsed": f"{expect['elapsed'] // 60}:{expect['elapsed'] % 60:02d}",
+        "#rSeg": "2",
+        "#rSegCount": str(expect["segments"]),
+    }
+
+    def assert_readouts():
+        for selector, want in readouts.items():
+            assert page.locator(selector).is_visible(), f"{selector} is not shown"
+            assert page.inner_text(selector).strip() == want, (
+                selector, page.inner_text(selector))
+
+    assert_readouts()
+    # The hero number is the big one on the page.
+    hero = page.evaluate(
+        "() => parseFloat(getComputedStyle("
+        "document.querySelector('.ride-hero-value')).fontSize)")
+    assert hero >= 72, f"hero power is not at-a-glance size: {hero}px"
+    assert "next" in page.inner_text("#rNextBlock")
+
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
+                         ".getAttribute('aria-pressed') === 'true'")
+    assert_readouts()
+    # The rider can still end the ride and toggle ERG from full screen.
+    assert page.locator("#endWorkoutBtn").is_visible()
+    assert page.locator("#endWorkoutBtn").is_enabled()
+    assert page.locator("#ergBtn").is_visible()
+
+    page.keyboard.press("Escape")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
+                         ".getAttribute('aria-pressed') === 'false'")
+    _assert_clean(console_errors, "/ride readouts")
+
+
+# What the rider reads or presses mid-ride. All of it has to be inside the
+# viewport at once: full screen exists so that nobody scrolls from the saddle.
+_FULLSCREEN_ESSENTIALS = (
+    "#rideFullscreenBtn", "#rStatus", "#rPower", "#rTarget", "#rBlockLeft",
+    "#rProgress", "#rCad", "#rHr", "#rElapsed", "#rWorkoutLeft", "#rideChart",
+    "#ergBtn", "#endWorkoutBtn",
+)
+
+_FULLSCREEN_LAYOUT_JS = """(selectors) => {
+    const panel = document.getElementById('rideFullscreenPanel');
+    const outside = selectors.filter((selector) => {
+        const el = document.querySelector(selector);
+        const b = el.getBoundingClientRect();
+        return !panel.contains(el) || b.height <= 0 || b.top < 0 || b.left < 0
+            || b.bottom > innerHeight + 0.5 || b.right > innerWidth + 0.5;
+    });
+    // The unit ends the hero number; its box moves with overflowing text,
+    // which the shrunken column around it would not show.
+    const unit = document.querySelector('.ride-hero-value .unit').getBoundingClientRect();
+    const side = document.querySelector('.ride-hero-side').getBoundingClientRect();
+    return {
+        outside: outside,
+        scrolls: panel.scrollHeight > panel.clientHeight
+            || panel.scrollWidth > panel.clientWidth,
+        fills: panel.clientHeight === innerHeight && panel.clientWidth === innerWidth,
+        heroOverlap: unit.right > side.left + 0.5,
+        chart: document.getElementById('rideChart').getBoundingClientRect().height
+            / innerHeight,
+    };
+}"""
+
+_NO_FULLSCREEN_API_JS = """
+Element.prototype.requestFullscreen = undefined;
+Element.prototype.webkitRequestFullscreen = undefined;
+"""
+
+
+def _start_held_ride(page, live_server):
+    page.add_init_script(_HOLD_RIDE_OPEN_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => !!window.__workout", timeout=_RIDE_WAIT_TIMEOUT)
+    page.evaluate(
+        """() => window.__deliver({status: 'running', elapsed: 700,
+            total: window.__workout.duration_s, power: 1213, cadence: 91, hr: 147,
+            target_watts: 185, target_free: false, segment_index: 1,
+            segment_count: window.__workout.profile.length, progress: 0.25,
+            intensity_bias: 1.03})"""
+    )
+
+
+def _wait_for_fullscreen(page, on):
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
+                         f".getAttribute('aria-pressed') === '{str(on).lower()}'")
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "fallback"])
+def test_ride_fullscreen_fits_readouts_and_chart_without_scrolling(
+    page, live_server, console_errors, native
+):
+    """Power, clocks, chart and End ride share one screen at every laptop size.
+
+    The chart is sized by what the readouts leave over, so it also has to
+    follow the viewport down again: Chart.js writes a pixel height on the
+    canvas, and a canvas left in flow would hold the old height open.
+    """
+    if not native:
+        page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    assert page.evaluate("!!document.fullscreenElement") is native
+    assert page.inner_text("#rideFullscreenBtn") == "Exit full screen"
+
+    # Largest first, so every later size has to shrink the chart.
+    sizes = [
+        (1512, 982, 0.4), (1440, 900, 0.4), (1512, 860, 0.4), (1280, 720, 0.4),
+        (390, 844, 0.2), (844, 390, 0.3),
+    ]
+    if native:
+        # Chromium refuses to resize a window that is natively full screen,
+        # so that mode is measured at the one size it was entered at.
+        sizes = [(None, None, 0.4)]
+    for width, height, min_chart in sizes:
+        if width:
+            page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_timeout(250)
+        layout = page.evaluate(_FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS))
+        where = f"{width}x{height}: {layout}"
+        assert layout["fills"], where
+        assert not layout["outside"], where
+        assert not layout["scrolls"], where
+        assert not layout["heroOverlap"], where
+        assert layout["chart"] >= min_chart, where
+
+    _assert_clean(console_errors, "/ride full-screen layout")
+
+
+def test_ride_fullscreen_shows_the_sensor_notice_and_yields_escape_to_dialogs(
+    page, live_server, console_errors
+):
+    page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+
+    # A sensor that failed to bind is reported inside the full-screen view.
+    page.evaluate("window.__deliver({status: 'connected', devices: {},"
+                  " workout: window.__workout,"
+                  " warnings: ['HR strap did not answer.']})")
+    page.wait_for_selector("#sensorNotice")
+    page.wait_for_timeout(200)
+    layout = page.evaluate(
+        _FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS) + ["#sensorNotice"])
+    assert not layout["outside"] and not layout["scrolls"], layout
+
+    # Escape answers an open dialog first and leaves full screen second.
+    page.evaluate("document.getElementById('endRideDialog').showModal()")
+    page.keyboard.press("Escape")
+    _wait_for(page, "!document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "true"
+    page.keyboard.press("Escape")
+    _wait_for_fullscreen(page, False)
+    assert page.inner_text("#rideFullscreenBtn") == "Full screen"
+
+    # End ride from full screen comes back to the page and asks.
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    page.click("#endWorkoutBtn")
+    _wait_for(page, "document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "false"
+    page.click("#endRideCancelBtn")
+
+    _assert_clean(console_errors, "/ride full-screen escape")
