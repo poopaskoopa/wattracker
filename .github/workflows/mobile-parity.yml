@@ -1,9 +1,10 @@
 name: Mobile parity
 
-# A pull request that changes ios/, wattracker/cloud/ or tests/vectors/ must
-# carry an `Android:` line in its description - where the Android note was
-# posted, or why none is needed. docs/mobile-parity.md explains the rule; the
-# logic and its tests live in scripts/check_android_parity.py.
+# A pull request that changes product code must carry `Desktop:`, `Cloud:`,
+# `iOS:` and `Android:` lines in its description - each one `this PR`, the
+# issue that carries the work, or why none is needed. docs/mobile-parity.md
+# explains the rule; the logic is scripts/check_android_parity.py and its tests
+# are tests/test_android_parity_check.py.
 #
 # `edited` is in the types so that fixing the description re-runs the check
 # without a new push. Hosted, no secrets, read-only token: safe on fork PRs.
@@ -13,6 +14,9 @@ on:
 
 permissions:
   contents: read
+  # To look up whether each referenced #N exists; it may be either kind.
+  issues: read
+  pull-requests: read
 
 # Several quick edits to the description each fire `edited`; only the last
 # one's verdict matters.
@@ -21,6 +25,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The name predates the other three lines. Branch protection on `main`
+  # requires a status check called exactly `android-line`: renaming this job
+  # would leave every pull request waiting on a check that never reports.
   android-line:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -33,9 +40,11 @@ jobs:
 
       # The body is attacker-controllable text. It reaches the script through
       # env only; interpolating it into `run:` would be shell injection.
-      - name: Require an Android line
+      - name: Require an answer for all four components
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check_android_parity.py
