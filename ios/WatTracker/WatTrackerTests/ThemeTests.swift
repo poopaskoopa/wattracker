@@ -327,19 +327,218 @@ final class ThemeTests: XCTestCase {
         inEveryZone { _, locale, what in
             let spans = DashboardData.spoken(loadPoints, locale: locale)
             XCTAssertEqual(spans.count, 7, what)
-            XCTAssertEqual(spans.first, SpokenSpan(
-                label: "Oct 26, 2026 to Oct 27, 2026",
-                value: "TSS 50 in total, CTL 40 to 41, ATL 50, TSB -10"
-            ), what)
-            XCTAssertEqual(spans.last?.label, "Nov 7, 2026 to Nov 8, 2026", what)
-            XCTAssertEqual(DashboardData.spoken(Array(loadPoints.prefix(1)), locale: locale), [
-                SpokenSpan(label: "Oct 26, 2026", value: "TSS 20, CTL 40, ATL 50, TSB -10"),
-            ], what)
+            XCTAssertEqual(spans.first?.label, "Oct 26, 2026 to Oct 27, 2026", what)
             XCTAssertEqual(
-                DateTicks.spoken(DashboardData.date("2026-11-02")!, locale: locale), "Nov 2, 2026", what
+                spans.first?.value, "TSS 50 in total, CTL 40 to 41, ATL 50, TSB -10", what
+            )
+            XCTAssertEqual(spans.last?.label, "Nov 7, 2026 to Nov 8, 2026", what)
+            let day = DashboardData.spoken(Array(loadPoints.prefix(1)), locale: locale)
+            XCTAssertEqual(day.map(\.label), ["Oct 26, 2026"], what)
+            XCTAssertEqual(day.map(\.value), ["TSS 20, CTL 40, ATL 50, TSB -10"], what)
+            XCTAssertEqual(
+                VolumeChart.spoken(volumeWeeks, metric: .hours, locale: locale).map(\.label),
+                ["Week of Oct 19, 2026", "Week of Oct 26, 2026", "Week of Nov 2, 2026"], what
             )
         }
         XCTAssertEqual(DashboardData.spoken([]), [])
+    }
+
+    /// `count` Mondays from 5 January 2026, of 1, 2, 3... hours.
+    private func weeks(_ count: Int) -> [VolumeWeek] {
+        let monday = DashboardData.date("2026-01-05")!
+        return (0..<count).map {
+            let start = monday.addingTimeInterval(Double($0) * 7 * 86_400)
+            return VolumeWeek(
+                weekStart: start.formatted(.iso8601.year().month().day()),
+                hours: Double($0 + 1), tss: 7, distanceKm: 0, calories: 0
+            )
+        }
+    }
+
+    func testALongVolumeRangeIsReadInRunsAndAShortOneWeekByWeek() {
+        let locale = Locale(identifier: "en_US")
+        func spoken(_ count: Int, _ metric: VolumeMetric = .hours) -> [SpokenSpan] {
+            VolumeChart.spoken(weeks(count), metric: metric, locale: locale)
+        }
+        XCTAssertEqual(spoken(12).map(\.value), (1...12).map { "\($0).0 h" })
+        XCTAssertEqual(spoken(13).count, 13)
+        for count in 14...53 { XCTAssertTrue((7...13).contains(spoken(count).count), "\(count)") }
+        XCTAssertEqual(spoken(52).count, 13)
+        XCTAssertEqual(spoken(52).first?.label, "Weeks of Jan 5, 2026 to Jan 26, 2026")
+        XCTAssertEqual(spoken(52).first?.value, "10.0 h in total, 1.0 h to 4.0 h a week")
+        XCTAssertEqual(spoken(52, .tss).first?.value, "28 TSS in total, 7 TSS a week")
+        // 53 weeks are read five at a time, which leaves three in the last run.
+        XCTAssertEqual(spoken(53).last?.label, "Weeks of Dec 21, 2026 to Jan 4, 2027")
+        XCTAssertEqual(spoken(0), [])
+    }
+
+    // MARK: - The spoken elements of the charts as drawn
+
+    /// SwiftUI builds its accessibility tree only while an assistive technology
+    /// is on. There is no public switch for that, so this uses the one UI tests
+    /// rely on, and puts it back after the test.
+    private func turnOnAccessibility() throws {
+        let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+        let set = try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilitySetEnabled"))
+        let get = try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilityEnabled"))
+        let setEnabled = unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self)
+        let before = unsafeBitCast(get, to: (@convention(c) () -> Int32).self)()
+        setEnabled(1)
+        addTeardownBlock { setEnabled(before) }
+    }
+
+    private struct Spoken {
+        let identifier: String?
+        let label: String
+        let value: String
+        let frame: CGRect
+        let children: [Spoken]
+
+        /// This and everything in it.
+        var all: [Spoken] { [self] + children.flatMap(\.all) }
+    }
+
+    /// The tree VoiceOver walks.
+    @MainActor private func spoken(in root: NSObject) -> Spoken {
+        var children = (root.accessibilityElements as? [NSObject]) ?? []
+        if children.isEmpty, let view = root as? UIView { children = view.subviews }
+        // SwiftUI's nodes answer this without declaring the protocol it is in.
+        let key = "accessibilityIdentifier"
+        return Spoken(
+            identifier: root.responds(to: NSSelectorFromString(key))
+                ? root.value(forKey: key) as? String : nil,
+            label: root.accessibilityLabel ?? "", value: root.accessibilityValue ?? "",
+            frame: root.accessibilityFrame, children: children.map(spoken(in:))
+        )
+    }
+
+    /// The horizontal extent of each bar drawn in `window`, along a line just
+    /// above `base`.
+    @MainActor private func bars(
+        in window: UIWindow, base: CGFloat, from start: CGFloat, to end: CGFloat
+    ) throws -> [ClosedRange<CGFloat>] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image {
+            window.layer.render(in: $0.cgContext)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let width = cgImage.width, row = Int((base - 3) * 2)
+        var pixels = [UInt8](repeating: 0, count: width * 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: 1, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(cgImage, in: CGRect(
+            x: 0, y: row + 1 - cgImage.height, width: width, height: cgImage.height
+        ))
+        func colour(_ x: Int) -> [Int] { (0..<3).map { Int(pixels[x * 4 + $0]) } }
+        let gap = colour(Int(start * 2) + 1)
+        var runs: [ClosedRange<CGFloat>] = []
+        var runStart: Int?
+        for x in Int(start * 2)...Int(end * 2) {
+            let isBar = x < Int(end * 2)
+                && zip(colour(x), gap).contains { abs($0 - $1) > 8 }
+            if isBar, runStart == nil { runStart = x }
+            if !isBar, let from = runStart {
+                runs.append(CGFloat(from) / 2...CGFloat(x) / 2)
+                runStart = nil
+            }
+        }
+        return runs
+    }
+
+    @MainActor private func settle() {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    }
+
+    /// Hosts `chart`, and checks each of its spoken elements covers exactly the
+    /// bars it speaks for.
+    @MainActor private func assertSpoken(
+        _ chart: some View, _ identifier: String, _ expected: [SpokenSpan], barsPerSpan: [Int],
+        in window: UIWindow, _ what: String
+    ) throws {
+        window.rootViewController = UIHostingController(rootView: AnyView(
+            chart.frame(width: 800, height: 420).background(Color.black)
+        ))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        settle()
+        let tree = spoken(in: window).all
+        let elements = tree.first { $0.identifier == identifier }?.children ?? []
+        // Nothing but these speaks a day: the marks' own text is gone.
+        XCTAssertEqual(
+            tree.filter { $0.label.contains(", 2026") }.map(\.label), expected.map(\.label), what
+        )
+        XCTAssertEqual(elements.map(\.label), expected.map(\.label), what)
+        XCTAssertEqual(elements.map(\.value), expected.map(\.value), what)
+        guard let first = elements.first, let last = elements.last else {
+            return XCTFail("no spoken elements: \(what)")
+        }
+        let bars = try bars(
+            in: window, base: first.frame.maxY, from: first.frame.minX, to: last.frame.maxX
+        )
+        XCTAssertEqual(bars.count, barsPerSpan.reduce(0, +), what)
+        for (element, count) in zip(elements, barsPerSpan) {
+            let under = bars.filter {
+                element.frame.minX <= $0.lowerBound && $0.upperBound <= element.frame.maxX
+            }
+            XCTAssertEqual(under.count, count, "\(what): \(element)")
+        }
+    }
+
+    @MainActor func testSpokenElementsLieOverTheBarsTheyDescribe() throws {
+        try turnOnAccessibility()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 900, height: 500))
+        defer { window.isHidden = true }
+        for (count, perSpan) in [(1, [1]), (3, [1, 1, 1]), (15, [2, 2, 2, 2, 2, 2, 2, 1])] {
+            try assertSpoken(
+                VolumeChart(weeks: weeks(count), metric: .hours), "volume-chart",
+                VolumeChart.spoken(weeks(count), metric: .hours), barsPerSpan: perSpan,
+                in: window, "\(count) weeks"
+            )
+        }
+        // Training stress only, so that bars are all there is to see.
+        for (count, perSpan) in [(3, [1, 1, 1]), (13, [2, 2, 2, 2, 2, 2, 1])] {
+            let points = loadPoints.prefix(count).map {
+                DatedLoadPoint(
+                    point: LoadPoint(date: $0.point.date, tss: $0.point.tss, ctl: nil, atl: nil, tsb: nil),
+                    date: $0.date
+                )
+            }
+            try assertSpoken(
+                LoadChart(points: points, window: .constant(.sixWeeks)), "dashboard-load-chart",
+                DashboardData.spoken(points), barsPerSpan: perSpan, in: window, "\(count) days"
+            )
+        }
+    }
+
+    @Observable final class Shown { var metric = VolumeMetric.hours }
+
+    private struct MetricSwitcher: View {
+        let shown: Shown
+        let weeks: [VolumeWeek]
+        var body: some View { VolumeChart(weeks: weeks, metric: shown.metric) }
+    }
+
+    @MainActor func testSpokenElementsFollowTheMetric() throws {
+        try turnOnAccessibility()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 900, height: 500))
+        defer { window.isHidden = true }
+        let shown = Shown()
+        window.rootViewController = UIHostingController(
+            rootView: MetricSwitcher(shown: shown, weeks: weeks(2))
+        )
+        window.isHidden = false
+        settle()
+        func chart() -> Spoken? { spoken(in: window).all.first { $0.identifier == "volume-chart" } }
+        XCTAssertEqual(chart()?.label, "Hours by week, average 1.5 h")
+        XCTAssertEqual(chart()?.children.map(\.value), ["1.0 h", "2.0 h"])
+        shown.metric = .tss
+        settle()
+        XCTAssertEqual(chart()?.label, "TSS by week, average 7 TSS")
+        XCTAssertEqual(chart()?.children.map(\.value), ["7 TSS", "7 TSS"])
     }
 
     func testTheAudioGraphFollowsItsData() throws {

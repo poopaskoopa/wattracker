@@ -311,16 +311,32 @@ struct VolumeChart: View {
         }
     }
 
-    private var spoken: [SpokenSpan] {
-        let weeks = points.map {
-            SpokenSpan(
-                label: "Week of " + DateTicks.spoken($0.weekStart),
-                value: VolumeFormat.value($0.value, metric: metric)
+    /// What VoiceOver reads for a volume chart: each week, or at most `limit`
+    /// runs of them when there are more.
+    static func spoken(
+        _ weeks: [VolumeWeek], metric: VolumeMetric, limit: Int = 13, locale: Locale = .current
+    ) -> [SpokenSpan] {
+        let dated = weeks.compactMap { week in
+            DashboardData.date(week.weekStart).map { (start: $0, value: metric.value(from: week)) }
+        }
+        return SpokenSpan.runs(dated, limit: limit).compactMap { run in
+            guard let first = run.first, let last = run.last,
+                  let days = DateTicks.domain(of: [first.start, last.start], barDays: 7)
+            else { return nil }
+            func text(_ value: Double) -> String { VolumeFormat.value(value, metric: metric) }
+            let name = DateTicks.spoken(first.start, locale: locale)
+            guard run.count > 1 else {
+                return SpokenSpan(days: days, label: "Week of " + name, value: text(first.value))
+            }
+            let values = run.map(\.value)
+            let low = text(values.min() ?? 0), high = text(values.max() ?? 0)
+            return SpokenSpan(
+                days: days,
+                label: "Weeks of \(name) to \(DateTicks.spoken(last.start, locale: locale))",
+                value: "\(text(values.reduce(0, +))) in total, "
+                    + (low == high ? low : "\(low) to \(high)") + " a week"
             )
         }
-        return weeks + (average.map {
-            [SpokenSpan(label: "Weekly average", value: VolumeFormat.value($0, metric: metric))]
-        } ?? [])
     }
 
     private var average: Double? {
@@ -333,6 +349,8 @@ struct VolumeChart: View {
             EmptyChart(message: "No weeks in this range")
         } else {
             let weekStarts = points.map(\.weekStart)
+            let label = "\(metric.title) by week"
+                + (average.map { ", average \(VolumeFormat.value($0, metric: metric))" } ?? "")
             let domain = DateTicks.domain(of: weekStarts, barDays: 7)
                 ?? .distantPast ... .distantFuture
             Chart {
@@ -362,7 +380,8 @@ struct VolumeChart: View {
             .chartYAxisLabel { AxisTitle(metric.unit) }
             .chartXScale(domain: domain)
             .fittedXAxis { DateTicks.weekTicks(for: weekStarts, plotWidth: $0, measure: $1) }
-            .spokenSpans(spoken, audioGraph: DayAudioGraph(
+            .spokenSpans(Self.spoken(weeks, metric: metric), in: domain, label: label,
+                         identifier: "volume-chart", audioGraph: DayAudioGraph(
                 title: metric.title, unit: metric.unit,
                 series: [.init(
                     name: metric.title, isContinuous: false,
@@ -371,7 +390,6 @@ struct VolumeChart: View {
             ))
             .chartYAxis { gridYAxis() }
             .frame(minHeight: 230)
-            .accessibilityIdentifier("volume-chart")
         }
     }
 }

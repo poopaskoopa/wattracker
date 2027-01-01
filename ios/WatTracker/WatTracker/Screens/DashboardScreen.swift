@@ -400,10 +400,9 @@ struct DashboardData: Sendable, Equatable {
         _ points: [DatedLoadPoint], limit: Int = 8, locale: Locale = .current
     ) -> [SpokenSpan] {
         let dated = points.filter { $0.date != nil }
-        let size = max(1, (dated.count + limit - 1) / limit)
-        return stride(from: 0, to: dated.count, by: size).compactMap { start in
-            let span = dated[start..<min(start + size, dated.count)]
-            guard let first = span.first?.date, let last = span.last?.date else { return nil }
+        return SpokenSpan.runs(dated, limit: limit).compactMap { span in
+            guard let first = span.first?.date, let last = span.last?.date,
+                  let days = DateTicks.domain(of: [first, last]) else { return nil }
             func line(_ name: String, _ key: KeyPath<LoadPoint, Double?>) -> String? {
                 let values = span.compactMap { $0.point[keyPath: key] }.filter(\.isFinite)
                 guard let from = values.first, let to = values.last else { return nil }
@@ -412,6 +411,7 @@ struct DashboardData: Sendable, Equatable {
             }
             let stress = tssBars(Array(span)).reduce(0) { $0 + $1.tss }
             return SpokenSpan(
+                days: days,
                 label: first == last
                     ? DateTicks.spoken(first, locale: locale)
                     : DateTicks.spoken(first, locale: locale) + " to "
@@ -709,7 +709,8 @@ struct LoadChart: View {
         // By the days drawn, not the window asked for: a new rider's year may
         // hold a fortnight.
         .fittedXAxis { DateTicks.ticks(for: dates, plotWidth: $0, measure: $1) }
-        .spokenSpans(DashboardData.spoken(points), audioGraph: DayAudioGraph(
+        .spokenSpans(DashboardData.spoken(points), in: domain, label: "Daily training load",
+                     identifier: "dashboard-load-chart", audioGraph: DayAudioGraph(
             title: "Fitness / Fatigue / Form", unit: "Load",
             series: LoadSeriesPoint.Metric.allCases.map { metric in
                 DayAudioGraph.Series(
@@ -722,7 +723,6 @@ struct LoadChart: View {
             }
         ))
         .frame(minHeight: 240)
-        .accessibilityIdentifier("dashboard-load-chart")
     }
 }
 
