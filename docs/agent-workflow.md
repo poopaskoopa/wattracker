@@ -126,20 +126,26 @@ These have all cost real time here before.
 - **This repository is public.** No credentials, no signing material, no real
   email addresses in commits, issues, or code.
 
-## 8. Changes the Android client must hear about
+## 8. Changes the other components must hear about
 
-iOS and Android are two clients of one read plane, and Android is built by a
-human contributor, taksmon, who cannot see what an agent changed on the iOS
-side unless someone tells him. `docs/mobile-parity.md` is the full rule. For
-any PR that touches `ios/`, `wattracker/cloud/` or `tests/vectors/`:
+A feature usually starts in one component, and the others fall behind unless
+someone asks. Android most of all: it is built by a human contributor, taksmon,
+who cannot see what an agent changed elsewhere unless someone tells him.
+`docs/mobile-parity.md` is the full rule and lists the paths. For any PR that
+touches product code:
 
+- **End the PR body with four lines**: `Desktop:`, `Cloud:`, `iOS:` and
+  `Android:`, each `this PR`, `#N`, or `n/a <reason>`. The last line for each
+  component counts. CI fails without them, and `gh pr create --body` skips the
+  PR template, so they have to be typed.
+- **File the follow-up issue before referencing it.** `AGENTS.md` says who
+  queues it.
 - **Post an Android note** on the matching Android issue (#195 pairing, #196
   Dashboard, #197 Activities, #198 Calendar and Volume, #199 release, #282
-  backend selection) — not on the epic. Those issues are assigned to taksmon:
+  backend selection), not on the epic. Those issues are assigned to taksmon:
   post notes only. Never implement, relabel or reassign them.
-- **Put an `Android:` line in the PR body** — `Android: posted on #N`, or
-  `Android: n/a <reason>`. CI fails without it, and `gh pr create --body`
-  skips the PR template, so it has to be typed.
+- **When reviewing, challenge each `n/a`.** The check only proves a reason was
+  given.
 - **Update `docs/mobile-parity.md`** in the same PR when the change alters
   user-visible behaviour on either client.
 - **Add or extend a vector** in `tests/vectors/` when the change introduces a

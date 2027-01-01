@@ -477,6 +477,15 @@ is the right outcome.
   #219 did this correctly against #217.
 - Do not start the next item while your PR is unreviewed *if* the next item
   touches the same files. Otherwise carry on; note the dependency in the PR.
+- Answer for all four components at the end of the PR body: `Desktop:`,
+  `Cloud:`, `iOS:` and `Android:`, each `this PR`, `#N` or `n/a <reason>`
+  (`docs/mobile-parity.md`; the `android-line` check enforces it).
+  - File the follow-up issues those lines reference before the merge, not after.
+  - iOS and cloud issues join the work queue through the integrator. Do not
+    queue them yourself.
+  - Android issues are assigned to taksmon, and we post notes only: on the
+    specific existing screen issue where there is one, never on the epic.
+  - Reviewers challenge each `n/a`. The check proves only that a reason exists.
 - iOS app changes ship to TestFlight automatically on merge to `main`
   (`docs/ios-testflight.md`), so do not bump versions or push `ios-v*` tags by
   hand.
