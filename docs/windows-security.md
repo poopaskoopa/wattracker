@@ -52,10 +52,10 @@ already clean, three to five for one that other accounts can reach, and two for
 a non-ASCII path, which is reset without a probe. So the checks that run on every
 database connection and config load apply it once per file per process.
 It is applied again when the path names a different file (by file ID), at the next
-use after an attempt that did not fully succeed (after two in a row, at the next use
-once a minute has passed), and always right after the app writes `config.json`, a
-backup or a key. An ACL that something else widens on an
-unchanged file while the app runs is not looked at again until the next start. A
+use after an attempt that did not fully succeed (after two in a row, or one that hung,
+at the next use once a minute has passed), and always right after the app writes
+`config.json`, a backup or a key. An ACL that something else widens on an unchanged
+file while the app runs is not looked at again until the next start. A
 file moved into the data folder by hand while the app runs can also keep its old
 permissions until a restart. The database and `config.json` are the exceptions: a
 replacement is noticed and restricted the next time the app opens it.
@@ -71,9 +71,12 @@ The database's `-wal` and `-shm` files are covered in one of two ways:
   closes it. The same applies if the data folder itself could not be restricted.
 
 If Windows refuses, the app carries on and tries again on the next connection. After
-a second refusal in a row it leaves that file alone for a minute at a time. A replaced
-file is tried at once. Each file counts separately: a refusal on the database does not
-keep the app from restricting its `-wal` and `-shm`.
+a second refusal in a row, or if `icacls` hangs once, it leaves that file alone for a
+minute at a time. If a hang left a file with its folder's permissions, the next
+connection still tries again. A replaced file is tried at once, except on a drive that
+gives no file IDs: the app cannot tell there, so such a file can wait for up to a minute
+too. Each file counts separately: a refusal on the database does not keep the app from
+restricting its `-wal` and `-shm`.
 Windows checks access when a file is opened, so a program that already has a file
 open keeps the access it has.
 

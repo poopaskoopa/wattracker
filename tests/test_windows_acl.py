@@ -1064,6 +1064,10 @@ def _targets(calls):
     return out
 
 
+def _raise_refused(argv):
+    raise subprocess.CalledProcessError(5, argv)
+
+
 def _swap_in(path, text="{}"):
     """Put a different file at ``path``. The old one stays on disk under another
     name, so that a filesystem that reuses inodes cannot hand its number out."""
@@ -1309,10 +1313,7 @@ def test_windows_a_volume_that_refuses_everything_is_tried_twice_per_file(
 ):
     from wattracker import db
 
-    def refuse(argv):
-        raise subprocess.CalledProcessError(5, argv)
-
-    calls = _capture_run(monkeypatch, stdout=refuse)
+    calls = _capture_run(monkeypatch, stdout=_raise_refused)
     for _ in range(2):
         db.connect().close()
         assert _targets(calls) == _files(nt_relocated)
@@ -1868,7 +1869,6 @@ def test_windows_every_backup_is_restricted(nt_data_dir, monkeypatch):
     "exc",
     [
         pytest.param(subprocess.CalledProcessError(5, ["icacls"]), id="nonzero-exit"),
-        pytest.param(subprocess.TimeoutExpired(["icacls"], 15), id="timeout"),
         pytest.param(FileNotFoundError("icacls"), id="missing-icacls"),
     ],
 )
@@ -1900,6 +1900,59 @@ def test_windows_a_failed_attempt_is_retried(
     failing[0] = False
     assert config._restrict(str(f), 0o600, once=True) is True
     assert _targets(calls) == [str(f)]
+    config._restrict(str(f), 0o600, once=True)
+    assert calls == []
+
+
+@pytest.mark.parametrize("hangs", [("/reset",), ("/grant:r",), ("/reset", "/grant:r")])
+def test_windows_an_attempt_that_hangs_is_retried_after_the_wait(
+    tmp_path, monkeypatch, wait, hangs
+):
+    """It can hold the caller for 45 seconds, so there is no immediate retry.
+
+    Unless the reset went through: then the file has the permissions of its
+    folder until the grant succeeds.
+    """
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+    hanging = [True]
+
+    def out(argv):
+        if hanging[0] and any(step in argv for step in hangs):
+            raise subprocess.TimeoutExpired(argv, 15)
+        return _findsid_match(str(f))
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    attempts = 2 if "/reset" not in hangs else 1
+    for _ in range(attempts):
+        assert config._restrict(str(f), 0o600, once=True) is False
+        assert _targets(calls) == [str(f)]
+    assert config._restrict(str(f), 0o600, once=True) is False
+    assert calls == []
+    wait(config._ACL_RETRY_AFTER - 1)
+    assert config._restrict(str(f), 0o600, once=True) is False
+    assert calls == []
+
+    hanging[0] = False
+    wait(1)
+    assert config._restrict(str(f), 0o600, once=True) is True
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_hang_without_a_reset_waits_too(tmp_path, monkeypatch, wait):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+
+    def out(argv):
+        if "/grant:r" in argv:
+            raise subprocess.TimeoutExpired(argv, 15)
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)] and not _resets(calls)
     config._restrict(str(f), 0o600, once=True)
     assert calls == []
 
@@ -1969,10 +2022,11 @@ def test_windows_a_write_does_not_wait_and_its_success_ends_the_wait(
     assert str(f) not in config._acl_refused
 
 
-def test_windows_a_hanging_icacls_is_tried_twice_per_file_for_all_threads(
+def test_windows_a_hanging_icacls_is_tried_once_per_file_for_all_threads(
     nt_relocated, monkeypatch
 ):
-    """The others wait for those attempts, and then do not make their own."""
+    """The others wait for those attempts, and then do not make their own. The
+    sidecars are still tried: they are decided on their own."""
     from wattracker import db
 
     with closing(sqlite3.connect(nt_relocated)) as conn:
@@ -1994,8 +2048,7 @@ def test_windows_a_hanging_icacls_is_tried_twice_per_file_for_all_threads(
     for thread in threads:
         thread.join()
 
-    # Two attempts for each of three files: a probe, a reset and a grant.
-    assert len(db_calls) == 2 * 3 * 3
+    assert len(db_calls) == 3 * 3  # three files: a probe, a reset and a grant
 
 
 def test_windows_a_later_failure_forgets_an_earlier_success(tmp_path, monkeypatch):
@@ -2118,20 +2171,59 @@ def test_windows_restricting_may_log_through_a_handler_that_restricts(
     assert held and not any(held)
 
 
-def test_windows_a_file_without_an_id_is_always_restricted(tmp_path, monkeypatch):
+def test_windows_a_file_without_an_id_is_never_taken_as_restricted(
+    tmp_path, monkeypatch
+):
     """Some network filesystems report no file ID, so a swap would not show."""
     monkeypatch.setattr(os, "name", "nt")
     f = tmp_path / "wattracker.db"
     f.write_text("x")
     monkeypatch.setattr(config, "_file_identity", lambda path: None)
-    _refuse_everything(monkeypatch)
-    for _ in range(2):
-        config._restrict(str(f), 0o600, once=True)
-
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    for once in (True, True, False, True):
+        config._restrict(str(f), 0o600, once=once)
+        assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_refused_path_without_an_id_waits_as_well(
+    tmp_path, monkeypatch, wait
+):
+    """Even if the file there is another one by now. A write never waits."""
+    monkeypatch.setattr(os, "name", "nt")
+    f, other = tmp_path / "wattracker.db", tmp_path / "config.json"
+    f.write_text("x")
+    other.write_text("x")
+    monkeypatch.setattr(config, "_file_identity", lambda path: None)
+    calls = _capture_run(monkeypatch, stdout=_raise_refused)
     for _ in range(2):
         config._restrict(str(f), 0o600, once=True)
         assert _targets(calls) == [str(f)]
+    _swap_in(f)
+    config._restrict(str(f), 0o600, once=True)
+    assert calls == []
+    config._restrict(str(other), 0o600, once=True)
+    config._restrict(str(f), 0o600)
+    assert _targets(calls) == [str(other), str(f)]
+    wait()
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_refusing_volume_without_ids_is_tried_twice_per_path(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    for module in (config, db):
+        monkeypatch.setattr(module, "_file_identity", lambda path: None)
+    calls = _capture_run(monkeypatch, stdout=_raise_refused)
+    for _ in range(2):
+        db.connect().close()
+        assert _targets(calls) == _files(nt_relocated)
+    for _ in range(3):
+        db.connect().close()
+        db.init_db()
+    assert calls == []
 
 
 def test_file_identity_covers_volume_id_and_creation_time(monkeypatch):

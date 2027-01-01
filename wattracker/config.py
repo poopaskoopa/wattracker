@@ -165,13 +165,15 @@ def _acl_needs_reset(icacls: str, path: str, spawn: dict) -> bool:
     return False
 
 
-def _restrict_windows_acl(path: str, is_dir: bool) -> bool:
+def _restrict_windows_acl(path: str, is_dir: bool) -> Optional[bool]:
     """Best-effort owner-only NTFS ACL on Windows.
 
     True when every step that was needed succeeded: the grant, and the reset if
     the probe asked for one. Not proof that only the owner is left: the probe
     looks for ``_FOREIGN_SIDS`` and no others, so an explicit ace for any other
     account goes unnoticed. False keeps ``_restrict`` from remembering the path.
+    None is a failure because ``icacls`` hung, so the next try would probably
+    take as long. Not if the reset went through: that file needs its grant.
 
     POSIX modes are inert on Windows: ``os.chmod`` only toggles the read-only
     attribute and sets no ACL. So when the data dir is relocated off the user
@@ -244,13 +246,14 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> bool:
         "timeout": _ACL_SPAWN_TIMEOUT,
         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
     }
-    reset = False
+    reset = hung = False
     needs_reset = _acl_needs_reset(icacls, path, spawn)
     if needs_reset:
         try:
             subprocess.run([icacls, path, "/reset"], **spawn)
             reset = True
-        except (subprocess.SubprocessError, OSError, ImportError):
+        except (subprocess.SubprocessError, OSError, ImportError) as exc:
+            hung = isinstance(exc, subprocess.TimeoutExpired)
             # Nothing is lost by carrying on: without the reset this is exactly
             # what the function did before, so the grant is still worth trying.
             _log.debug("could not clear explicit aces on %s", path, exc_info=True)
@@ -258,26 +261,30 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> bool:
         subprocess.run(
             [icacls, path, "/inheritance:r", "/grant:r", grant], **spawn
         )
-    except (subprocess.SubprocessError, OSError, ImportError):
+    except (subprocess.SubprocessError, OSError, ImportError) as exc:
         _log.debug("could not set owner-only ACL on %s", path, exc_info=True)
         if reset:
             _warn_refused(path, widened=True)
-        return False
-    return reset or not needs_reset
+            return False
+        return None if hung or isinstance(exc, subprocess.TimeoutExpired) else False
+    if reset or not needs_reset:
+        return True
+    return None if hung else False
 
 
 #: Absolute path -> identity of the file that was there when it was last
 #: restricted, or a placeholder while an attempt is running. Windows only.
 _acl_done: "dict[str, object]" = {}
 #: Absolute path -> (identity, when, how many in a row) of the last failed
-#: attempt. Windows only.
+#: attempt. A hang counts as two. Windows only.
 _acl_refused: "dict[str, tuple]" = {}
 #: Absolute path -> (identity, widened) of the last warning. Windows only.
 _acl_warned: "dict[str, tuple]" = {}
-#: Seconds before ``once`` tries the same file again after it failed twice in a
-#: row. One failure can be a passing one, so the next use tries again. Some
-#: volumes refuse every grant, and a stalled one holds each attempt for several
-#: ``_ACL_SPAWN_TIMEOUT``, which must not be paid on every database connection.
+#: Seconds before ``once`` tries the same file again after it was refused twice
+#: in a row, or hung once. One refusal can be a passing one, so the next use tries
+#: again. Some volumes refuse every grant, and a stalled one holds each attempt
+#: for several ``_ACL_SPAWN_TIMEOUT``, which must not be paid on every database
+#: connection.
 _ACL_RETRY_AFTER = 60
 _now = time.monotonic
 #: Guards writes to all three. Never held across a spawn or a log call: a log
@@ -310,11 +317,15 @@ def _is_restricted(path: str) -> bool:
 
 
 def _was_just_refused(key: str, identity: Optional[tuple]) -> bool:
-    """Whether this very file failed too recently for ``once`` to try again."""
+    """Whether this very file failed too recently for ``once`` to try again.
+
+    Without an identity the path alone decides, or a volume that has none and
+    refuses everything would be asked on every use. A file replaced there can
+    therefore wait too.
+    """
     refused, when, failures = _acl_refused.get(key, (None, 0.0, 0))
     return (
-        identity is not None
-        and refused == identity
+        refused == identity
         and failures >= 2
         and _now() - when < _ACL_RETRY_AFTER
     )
@@ -353,9 +364,9 @@ def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
     badly may have undone another's grant, so a failure always forgets the path
     and a success is recorded only by the attempt that started last.
 
-    The second failure in a row makes ``once`` wait ``_ACL_RETRY_AFTER`` seconds
-    before it tries that file again, and so does every further one. A file it
-    has not tried twice, or cannot identify, never waits.
+    The second failure in a row, or the first hang, makes ``once`` wait
+    ``_ACL_RETRY_AFTER`` seconds before it tries that file again, and so does
+    every further one. The first attempt on a file never waits.
     """
     if once and _is_restricted(path):
         return True
@@ -369,15 +380,16 @@ def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
     applied = ok = False
     try:
         applied = _restrict_windows_acl(path, is_dir)
-        ok = applied and _file_identity(path) == before
+        ok = bool(applied) and _file_identity(path) == before
     finally:
         with _acl_lock:
             if applied:
                 _acl_refused.pop(key, None)
             else:
                 last, _, failures = _acl_refused.get(key, (None, 0.0, 0))
+                failures = failures if last == before else 0
                 _acl_refused[key] = (
-                    before, _now(), failures + 1 if last == before else 1
+                    before, _now(), failures + (2 if applied is None else 1)
                 )
             if not ok:
                 _acl_done.pop(key, None)
@@ -402,7 +414,7 @@ def _restrict(
     ``once`` is for callers that only re-check a path on every use. On Windows
     each application starts several processes, so it then runs once per file
     per process, and again if the path names another file, or the last
-    try failed (after a minute, if it failed twice in a row).
+    try failed (after a minute, if it failed twice in a row or hung).
     Leave it off right after writing a file. It has no effect on POSIX.
 
     Returns whether it worked; False also when there is nothing at ``path``.
