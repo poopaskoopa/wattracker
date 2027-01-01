@@ -298,6 +298,28 @@ value, from an older version, is always somebody else's. A missing table counts
 as a fault, not as a missing row. A wipe that fails after it started answers 503
 without `Retry-After`, because the writer credential is deleted first.
 
+A batch and a wipe hold a 60-second lease on their scope and renew it between
+storage calls. Before each write, a lease with less than 45 seconds left is
+renewed, and if that fails the writer stops. The storage clients' timeouts and
+retries are limited to fit in those 45 seconds. That makes a write that lands
+after the lease has ended unlikely, not impossible.
+
+A batch that lost its lease answers 503, and sending the same batch again
+finishes it. A batch that meets somebody else's lease also answers 503. Both say
+`Retry-After: 60`, which outlasts a lease left by a process that died. Once a
+batch is committed, failing to release the lease is only logged.
+
+A wipe cannot be sent again, so its purge takes the lease back and carries on. It
+gives up after 65 seconds without deleting anything. It also breaks a lease it
+meets, so a sync that is still running stops at its next renewal instead of
+keeping the purge out. A purge that gave up is logged as
+`cloud scope wipe stopped part-way`, and an operator has to finish it.
+
+The desktop waits at least as long as the `Retry-After` of a 429 or 503 before it
+sends the batch again, up to an hour. A new ride is still tried at once. The
+pull of phone edits waits as well, up to an hour after a 503 and a day after a
+429.
+
 Because refresh consumes replay nonces, the read plane now claims them
 durably. It writes those claims to the `CloudAuth` table its managed identity
 already writes; it still never touches `CloudReplay`, for which it holds no

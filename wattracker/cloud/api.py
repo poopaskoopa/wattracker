@@ -58,7 +58,15 @@ from .security import (
     validate_public_key,
     verify_signature,
 )
-from .storage import MAX_QUERY_LIMIT, MemoryTenantStore, StorageConflict, StaleRevision
+from .storage import (
+    MAX_QUERY_LIMIT,
+    SCOPE_LEASE_SECONDS,
+    MemoryTenantStore,
+    ScopeLeaseUnavailable,
+    StaleRevision,
+    StorageConflict,
+    TenantStoreUnavailable,
+)
 from .wipe import wipe_capability_proven, wipe_scope
 
 _NOT_FOUND_BODY = {"detail": "not found"}
@@ -441,6 +449,13 @@ def _etag(namespace: str, scope: str, body: bytes) -> str:
     # The scope is included in the cache validator but is never returned.
     material = namespace.encode() + b"\0" + scope.encode() + b"\0" + body
     return '"' + hashlib.sha256(material).hexdigest() + '"'
+
+
+def _root_cause(exc: BaseException) -> tuple[str, object]:
+    """What to log about a failure: storage messages can carry row keys."""
+    while exc.__cause__ is not None:
+        exc = exc.__cause__
+    return type(exc).__name__, getattr(exc, "status_code", None)
 
 
 async def _bounded_body(request: Request, maximum: int) -> bytes:
@@ -1005,25 +1020,26 @@ def create_cloud_app(
         return _error(exc.status_code, exc.reason, retry_after=exc.retry_after)
 
     @app.exception_handler(SecurityStateUnavailable)
-    async def _security_state_unavailable(
-        _request: Request, exc: SecurityStateUnavailable
+    @app.exception_handler(TenantStoreUnavailable)
+    async def _storage_unavailable(
+        _request: Request, exc: SecurityStateUnavailable | TenantStoreUnavailable
     ) -> Response:
-        """Keep unreadable authorization state neutral and retryable."""
+        """Keep unreadable cloud state neutral and retryable."""
 
         # The response says nothing, so this line is all an operator gets.
-        # Types and a status only: storage messages can carry row keys.
-        cause: BaseException = exc
-        while cause.__cause__ is not None:
-            cause = cause.__cause__
         _log.warning(
-            "security state unavailable: %s status=%s",
-            type(cause).__name__,
-            getattr(cause, "status_code", None),
+            "cloud storage unavailable: %s: %s status=%s",
+            type(exc).__name__, *_root_cause(exc),
         )
+        # Only a signed sync request can meet the lease, so the shorter wait
+        # tells an anonymous caller nothing.
         return _error(
             503,
             PUBLIC_UNAVAILABLE_DETAIL,
-            retry_after=PUBLIC_UNAVAILABLE_RETRY_AFTER,
+            retry_after=(
+                SCOPE_LEASE_SECONDS if isinstance(exc, ScopeLeaseUnavailable)
+                else PUBLIC_UNAVAILABLE_RETRY_AFTER
+            ),
         )
 
     if config.allowed_origins:
@@ -2131,11 +2147,15 @@ def create_cloud_app(
                     store=state.store,
                     security_backend=security_backend,
                 )
-            except Exception:
+            except Exception as exc:
                 # A partial or unavailable destructive operation must not be
                 # reported as success and must not expose storage details.
                 # No Retry-After: the writer credential goes first, so a
-                # repeat may only find a 404.
+                # repeat may only find a 404.  Finishing is up to an operator.
+                _log.error(
+                    "cloud scope wipe stopped part-way: %s status=%s",
+                    *_root_cause(exc),
+                )
                 return _error(503, "cloud wipe unavailable")
             if not report.complete:
                 return _error(503, "cloud wipe incomplete")

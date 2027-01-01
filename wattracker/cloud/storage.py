@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import threading
@@ -19,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Final, Iterable, Optional, Sequence
 
 from .models import MAX_PAYLOAD_BYTES, CloudObject, SyncBatch
+
+_log = logging.getLogger(__name__)
 
 #: How long a *tombstoned* object stays recoverable through
 #: :meth:`MemoryTenantStore.recover_deleted`.  This window belongs to ordinary
@@ -61,21 +64,43 @@ def _wipe_probe_token() -> str:
 
 
 #: The scope lease's duration.  Every holder -- the sync writers, the probe and
-#: the purge -- takes it for this long, and a holder that dies without
-#: releasing it loses it when it expires.
+#: the purge -- takes it for this long and renews it as it works.  A holder that
+#: dies without releasing it loses it when it expires.
 SCOPE_LEASE_SECONDS: Final = 60
-#: How long :meth:`AzureTenantStore.purge_scope` keeps asking for a scope lease
-#: somebody else holds (#170).  The purge runs *after* the wipe has deleted the
-#: rider's credentials, so giving up at the first conflict would strand the
-#: data with nobody able to ask again.  One full lease plus a margin outlasts
-#: any single sync write, and even a writer that died holding the lease.  It
-#: is a bound, not a hope: past it the purge raises exactly as it did before.
+#: The time allowed for one storage call, its retry included.  The lease fences
+#: nothing by itself: a write still under way when it expires lands among the
+#: next holder's.  So a write starts only with this much of the lease left, and
+#: ``_STORAGE_CLIENT_BOUNDS`` sets the SDKs' timeouts and retries to fit, where
+#: their own defaults add up to ten minutes.  This makes a late write unlikely,
+#: not impossible: those settings do not limit a call's total time.
+STORAGE_CALL_SECONDS: Final = 45
+_STORAGE_CLIENT_BOUNDS: Final = {
+    "connection_timeout": 5,
+    "read_timeout": 15,
+    "retry_total": 1,
+}
+#: The Blob client's wait before that retry, at most three seconds.
+_BLOB_RETRY_WAIT: Final = {
+    "initial_backoff": 1, "increment_base": 1, "random_jitter_range": 1,
+}
+#: The Table client may be told by the service how long to wait before the
+#: retry.  Past this many seconds it gives up instead.
+_TABLE_RETRY_DEADLINE_SECONDS: Final = 20
+#: How long :meth:`AzureTenantStore.purge_scope` keeps trying without deleting
+#: anything (#170).  The purge runs *after* the wipe has deleted the rider's
+#: credentials, so giving up at the first conflict would strand the data with
+#: nobody able to ask again.  One full lease plus a margin outlasts a writer
+#: that died holding the lease.  It is a bound, not a hope: past it the purge
+#: raises.
 PURGE_LEASE_DEADLINE_SECONDS: Final = SCOPE_LEASE_SECONDS + 5.0
 _PURGE_LEASE_FIRST_BACKOFF_SECONDS: Final = 0.25
 _PURGE_LEASE_MAX_BACKOFF_SECONDS: Final = 4.0
-#: The Blob service's ``x-ms-error-code`` for "this blob already has an active
-#: lease" (a 409).  The SDK carries it as ``error_code`` on the exception.
-_LEASE_ALREADY_PRESENT: Final = "LeaseAlreadyPresent"
+#: The Blob service's ``x-ms-error-code`` values (both a 409) for "somebody
+#: else has this lease": held, or broken by a purge and running out.  The SDK
+#: carries it as ``error_code`` on the exception.
+_LEASE_HELD_CODES: Final = (
+    "LeaseAlreadyPresent", "LeaseIsBreakingAndCannotBeAcquired",
+)
 
 
 class StorageConflict(RuntimeError):
@@ -84,6 +109,18 @@ class StorageConflict(RuntimeError):
 
 class StaleRevision(StorageConflict):
     """A write would move a scope or object backwards in time."""
+
+
+class TenantStoreUnavailable(RuntimeError):
+    """The object store cannot answer now; the same request may work later.
+
+    A write that raised this may have committed.  Sending the same batch again
+    is safe: it resumes, or is answered as a replay.
+    """
+
+
+class ScopeLeaseUnavailable(TenantStoreUnavailable):
+    """Another writer holds the scope, or this one could not keep its lease."""
 
 
 @dataclass(frozen=True)
@@ -456,6 +493,84 @@ def _azure_core_error(name: str) -> type:
     return _AbsentAzureError
 
 
+class _ScopeLease:
+    """One writer's hold on a scope, renewed between its storage calls.
+
+    Renewed by the writer itself, not by a timer thread: a stuck writer then
+    loses the lease instead of holding it for ever, and nothing is left running
+    when the process stops.  ``lease`` is ``None`` for storage doubles.
+    """
+
+    def __init__(self, lease: object | None, monotonic: Callable[[], float]):
+        self._lease = lease
+        self._monotonic = monotonic
+        # When the request that last granted the lease was *sent*, so the
+        # service's own count always ends later than this one.
+        self._granted = monotonic()
+
+    def acquire(self, *, stop_holder: bool) -> None:
+        if self._lease is None:
+            return
+        try:
+            self._lease.acquire(lease_duration=SCOPE_LEASE_SECONDS)
+        except Exception as exc:
+            if not AzureTenantStore._is_lease_conflict(exc):
+                raise
+            if stop_holder:
+                self._stop_holder()
+            raise ScopeLeaseUnavailable("the scope is being written") from exc
+
+    def _stop_holder(self) -> None:
+        """Let the holder finish the term it has, but not renew it.
+
+        That is what a break without a period means.  The holder's next
+        renewal then fails, and it stops.
+        """
+        try:
+            self._lease.break_lease()
+        except Exception as exc:
+            _log.warning(
+                "scope lease not broken: %s status=%s",
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+            )
+
+    def hold(self) -> None:
+        """Have enough of the lease left for one more storage call, or raise.
+
+        Call it before every write.  A lease that ran out during a slow call
+        can still be renewed, but only if nobody took it in between, so a
+        renewal also says that the scope had no other holder until then.
+        """
+        if self._lease is None or self._has_time_for_a_call():
+            return
+        sent = self._monotonic()
+        try:
+            self._lease.renew()
+        except Exception as exc:
+            raise ScopeLeaseUnavailable("the scope lease was not renewed") from exc
+        self._granted = sent
+        if not self._has_time_for_a_call():
+            raise ScopeLeaseUnavailable("the scope lease was renewed too slowly")
+
+    def _has_time_for_a_call(self) -> bool:
+        age = self._monotonic() - self._granted
+        return age <= SCOPE_LEASE_SECONDS - STORAGE_CALL_SECONDS
+
+    def release(self) -> None:
+        """Let go, without ever failing the work that was done under the lease."""
+        if self._lease is None:
+            return
+        try:
+            self._lease.release()
+        except Exception as exc:
+            _log.warning(
+                "scope lease not released, it will expire: %s status=%s",
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+            )
+
+
 class AzureTenantStore:
     """Blob/Table-backed tenant store using managed identity data-plane clients.
 
@@ -476,8 +591,8 @@ class AzureTenantStore:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        # ``monotonic`` and ``sleep`` pace only the purge's wait for a held
-        # scope lease; tests inject a fake pair so that wait costs no time.
+        # ``monotonic`` times the scope lease and ``sleep`` paces the purge's
+        # retries; tests inject a fake pair so that neither costs time.
         self._monotonic = monotonic
         self._sleep = sleep
         self._blob_service = blob_service
@@ -529,10 +644,14 @@ class AzureTenantStore:
         blob_service = BlobServiceClient(
             account_url=f"https://{storage_account_name}.blob.core.windows.net",
             credential=credential,
+            **_STORAGE_CLIENT_BOUNDS,
+            **_BLOB_RETRY_WAIT,
         )
         table_service = TableServiceClient(
             endpoint=f"https://{storage_account_name}.table.core.windows.net",
             credential=credential,
+            **_STORAGE_CLIENT_BOUNDS,
+            timeout=_TABLE_RETRY_DEADLINE_SECONDS,
         )
         return cls(
             blob_service,
@@ -603,14 +722,14 @@ class AzureTenantStore:
 
         Structured, as :meth:`_is_conflict` is: a 409 whose service error code
         (the ``x-ms-error-code`` header, which the SDK exposes as
-        ``error_code``) is ``LeaseAlreadyPresent``.  Both are required.  A 409
+        ``error_code``) is in :data:`_LEASE_HELD_CODES`.  Both are required.  A 409
         with any other code, a 409 with no code, a 403, and anything without
         a structured status are not a held lease, and waiting would not help.
         """
         if AzureTenantStore._http_status(exc) != 409:
             return False
         code = getattr(exc, "error_code", None)
-        return isinstance(code, str) and code == _LEASE_ALREADY_PRESENT
+        return isinstance(code, str) and code in _LEASE_HELD_CODES
 
     @staticmethod
     def _partition(namespace: str, local_user_scope: str) -> str:
@@ -693,33 +812,8 @@ class AzureTenantStore:
             return None
         return BlobLeaseClient(lock_blob)
 
-    def _acquire_lease_waiting(self, lease: object) -> None:
-        """Acquire ``lease``, waiting out a holder for a bounded time.
-
-        Only :meth:`purge_scope` asks for this.  A lease conflict
-        (:meth:`_is_lease_conflict`) backs off -- a quarter second, doubling,
-        capped at four -- and asks again until
-        :data:`PURGE_LEASE_DEADLINE_SECONDS` have passed; the last sleep is
-        trimmed to the deadline, and one final attempt is made there.  Any
-        other error raises at once, and so does a conflict at the deadline.
-        """
-        deadline = self._monotonic() + PURGE_LEASE_DEADLINE_SECONDS
-        delay = _PURGE_LEASE_FIRST_BACKOFF_SECONDS
-        while True:
-            try:
-                lease.acquire(lease_duration=SCOPE_LEASE_SECONDS)
-                return
-            except Exception as exc:
-                if not self._is_lease_conflict(exc):
-                    raise
-                remaining = deadline - self._monotonic()
-                if remaining <= 0:
-                    raise
-            self._sleep(min(delay, remaining))
-            delay = min(delay * 2, _PURGE_LEASE_MAX_BACKOFF_SECONDS)
-
     @contextmanager
-    def _scope_lock(self, partition: str, *, wait_for_lease: bool = False):
+    def _scope_lock(self, partition: str, *, stop_holder: bool = False):
         """Serialize a scope across replicas with a short Blob lease.
 
         The sync app is configured with one replica, but the lease also keeps
@@ -727,12 +821,13 @@ class AzureTenantStore:
         checks.  A pending marker remains recoverable if a process dies after
         a blob write and before the marker is committed.
 
-        By default a held lease fails the caller at once, which is what the
-        sync writers and the wipe probe want: the sync client retries a
-        failed batch, and a probe that meets a held lease answers "not now"
-        with nothing deleted.  ``wait_for_lease`` is for :meth:`purge_scope`
-        alone, which runs after the rider's credentials are gone and so has
-        no caller left to retry it (see :meth:`_acquire_lease_waiting`).
+        Yields the :class:`_ScopeLease`; call its ``hold`` before every write.
+
+        A held lease fails the caller at once, which is what the sync writers
+        and the wipe probe want: the sync client retries a failed batch, and a
+        probe that meets a held lease answers "not now" with nothing deleted.
+        Only :meth:`purge_scope` asks again, and it sets ``stop_holder`` so that
+        a sync that keeps renewing cannot keep it out.
         """
         lock_blob = self._container.get_blob_client(self._lock_blob_name(partition))
         try:
@@ -740,25 +835,23 @@ class AzureTenantStore:
         except Exception as exc:
             if not self._is_conflict(exc):
                 raise
-        lease = self._new_lease(lock_blob)
-        if lease is None:
-            yield
-            return
-        if wait_for_lease:
-            self._acquire_lease_waiting(lease)
-        else:
-            lease.acquire(lease_duration=SCOPE_LEASE_SECONDS)
+        lease = _ScopeLease(self._new_lease(lock_blob), self._monotonic)
+        lease.acquire(stop_holder=stop_holder)
         try:
-            yield
+            yield lease
         finally:
             lease.release()
 
-    def _put_object(self, partition: str, value: CloudObject, batch_id: str) -> int:
+    def _put_object(
+        self, partition: str, value: CloudObject, batch_id: str, lease: _ScopeLease
+    ) -> int:
         payload = json.dumps(
             value.wire(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
         name = self._blob_name(partition, value.object_id)
+        lease.hold()
         self._container.get_blob_client(name).upload_blob(payload, overwrite=True)
+        lease.hold()
         self._table.upsert_entity({
             "PartitionKey": partition,
             "RowKey": self._row_key(value.object_id),
@@ -783,7 +876,7 @@ class AzureTenantStore:
         partition = self._partition(namespace, local_user_scope)
         digest = hashlib.sha256(batch.digest_material()).hexdigest()
         marker_row = self._batch_row(batch.batch_id)
-        with self._scope_lock(partition):
+        with self._scope_lock(partition) as lease:
             marker = self._entity(partition, marker_row)
             if marker is not None:
                 if marker.get("Digest") != digest:
@@ -805,6 +898,7 @@ class AzureTenantStore:
                     "Digest": digest,
                     "Committed": False,
                 }
+                lease.hold()
                 try:
                     self._table.create_entity(marker)
                 except Exception as exc:
@@ -834,8 +928,11 @@ class AzureTenantStore:
                         stored_bytes += int(prior.get("Bytes", 0))
                         continue
                     raise StaleRevision("object revision is stale")
-                stored_bytes += self._put_object(partition, value, batch.batch_id)
+                stored_bytes += self._put_object(
+                    partition, value, batch.batch_id, lease
+                )
 
+            lease.hold()
             self._table.upsert_entity({
                 "PartitionKey": partition,
                 "RowKey": self._scope_row(),
@@ -844,6 +941,7 @@ class AzureTenantStore:
             })
             marker["Bytes"] = stored_bytes
             marker["Committed"] = True
+            lease.hold()
             self._table.upsert_entity(marker)
             return ApplyResult(batch.revision, len(batch.objects), stored_bytes)
 
@@ -952,7 +1050,7 @@ class AzureTenantStore:
         Deliberately lock-free.  ``_scope_lock`` is the *writer's* exclusive
         blob lease: taking it here would charge every phone read an extra blob
         PUT plus a lease acquire/release, turn a second concurrent read (or a
-        read overlapping ``apply``) into a lease-conflict 500, and -- worst --
+        read overlapping ``apply``) into a lease-conflict 503, and -- worst --
         let a read-only credential stall desktop writes for the full 60s lease
         if the reading process died mid-read.  A read must never be able to
         block a write.
@@ -1113,16 +1211,42 @@ class AzureTenantStore:
         The scope lease is held for the deletions so a concurrent ``apply``
         cannot interleave a new object into a partition being emptied, and the
         lock blob itself is removed afterwards, once its lease is released.
+
+        The rider cannot ask twice, because the wipe deleted the credentials
+        first.  So a purge that cannot get the lease, or loses it, starts again
+        on whatever is left, until :data:`PURGE_LEASE_DEADLINE_SECONDS` pass
+        without a single deletion.
         """
 
         partition = self._partition(namespace, local_user_scope)
+        deleted = {"objects": 0, "blobs": 0, "markers": 0, "orphans": 0}
+        # Names, not a count: a second pass meets the same ones again.
+        skipped: set[object] = set()
+        progress = -1
+        while True:
+            try:
+                self._purge_pass(partition, deleted, skipped)
+                return ScopePurge(skipped=len(skipped), **deleted)
+            except ScopeLeaseUnavailable:
+                now = self._monotonic()
+                if sum(deleted.values()) != progress:
+                    progress = sum(deleted.values())
+                    deadline = now + PURGE_LEASE_DEADLINE_SECONDS
+                    delay = _PURGE_LEASE_FIRST_BACKOFF_SECONDS
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise
+            self._sleep(min(delay, remaining))
+            delay = min(delay * 2, _PURGE_LEASE_MAX_BACKOFF_SECONDS)
+
+    def _purge_pass(
+        self, partition: str, deleted: dict[str, int], skipped: set[object]
+    ) -> None:
+        """Empty the partition once, counting into ``deleted`` and ``skipped``."""
+
         prefix = f"{partition}/"
         lock_name = self._lock_blob_name(partition)
-        objects = blobs = markers = skipped = orphans = 0
-        # Wait out a sync that holds the lease right now: the wipe deleted the
-        # rider's credentials before calling this, so a purge that gave up at
-        # the first conflict would strand the data with no way to ask again.
-        with self._scope_lock(partition, wait_for_lease=True):
+        with self._scope_lock(partition, stop_holder=True) as lease:
             entities = list(self._table.query_entities(
                 query_filter=f"PartitionKey eq '{partition}'"
             ))
@@ -1136,16 +1260,20 @@ class AzureTenantStore:
                         # The row key is not a well-formed object id, so no
                         # name can be derived for it and none is guessed.  The
                         # row stays; the prefix pass below takes the blob.
-                        skipped += 1
+                        skipped.add(row_key)
                         continue
                     if entity.get("BlobName") != expected:
-                        skipped += 1
+                        skipped.add(row_key)
+                    lease.hold()
                     if self._delete_blob(expected):
-                        blobs += 1
+                        deleted["blobs"] += 1
+                    lease.hold()
                     if self._delete_entity(partition, row_key):
-                        objects += 1
-                elif self._delete_entity(partition, row_key):
-                    markers += 1
+                        deleted["objects"] += 1
+                else:
+                    lease.hold()
+                    if self._delete_entity(partition, row_key):
+                        deleted["markers"] += 1
             # What the rows did not account for.  The lease blob is left for
             # the release below; everything else under this rider's prefix is
             # this rider's and goes.
@@ -1154,7 +1282,7 @@ class AzureTenantStore:
                     # A listed entry that is not a name inside this partition
                     # is not a coordinate this purge will act on, any more
                     # than ``BlobName`` is.  It is reported, not swallowed.
-                    skipped += 1
+                    skipped.add(name)
                     continue
                 if ".." in name[len(prefix):].split("/"):
                     # ``startswith`` alone is not containment: the service
@@ -1162,18 +1290,20 @@ class AzureTenantStore:
                     # back out of the prefix it appears to sit inside.  The
                     # rider's own names never carry one -- ``_blob_name``
                     # builds them from a validated object id.
-                    skipped += 1
+                    skipped.add(name)
                     continue
-                if name != lock_name and self._delete_blob(name):
-                    orphans += 1
-        self._delete_blob(lock_name)
-        return ScopePurge(
-            objects=objects,
-            blobs=blobs,
-            markers=markers,
-            skipped=skipped,
-            orphans=orphans,
-        )
+                if name == lock_name:
+                    continue
+                lease.hold()
+                if self._delete_blob(name):
+                    deleted["orphans"] += 1
+        try:
+            self._delete_blob(lock_name)
+        except Exception as exc:
+            if not self._is_conflict(exc):
+                raise
+            # Leased again already, so a sync may be writing: look once more.
+            raise ScopeLeaseUnavailable("the scope is being written") from exc
 
     def can_purge_scope(self, namespace: str, local_user_scope: str) -> bool:
         """Prove, without deleting anything real, that a purge can finish.

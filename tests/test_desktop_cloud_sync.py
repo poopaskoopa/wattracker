@@ -2036,6 +2036,119 @@ def test_failed_edit_pull_after_publishing_is_not_reported_as_unsent(tmp_path):
         sync.stop()
 
 
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("header, attempt, delay", [
+    (None, 1, 5), ("300", 1, 300), ("2", 1, 5), ("60", 6, 160),
+    ("86400", 1, 3_600), ("soon", 1, 5),
+])
+def test_a_refused_publish_waits_as_long_as_the_server_asks(
+    tmp_path, status, header, attempt, delay,
+):
+    def transport(url, headers, body):
+        if url.endswith("/sync/batches"):
+            return status, b"{}", {} if header is None else {"Retry-After": header}
+        return _accept(url, headers, body)
+
+    path, user_id = _fixture_db(tmp_path, count=1)
+    sync = _configured_edit_sync(path, user_id, transport, clock=lambda: 1_000.0)
+    db.save_cloud_sync_state(
+        user_id, {"retry_count": attempt - 1}, path=str(path),
+    )
+    try:
+        assert sync.sync_once(user_id)[0].status_code == status
+        state = db.get_cloud_sync_state(user_id, path=str(path))
+        assert state["next_retry_at"] == 1_000.0 + delay
+    finally:
+        sync.stop()
+
+
+def test_a_503_on_the_edit_pull_defers_the_next_pull_only(tmp_path):
+    pulls, answers, now = [], [(503, b"{}", {"Retry-After": "300"})], [1_000.0]
+
+    def transport(url, headers, body):
+        if url.endswith("/edits/pull"):
+            pulls.append(now[0])
+            if answers:
+                return answers.pop()
+        return _accept(url, headers, body)
+
+    path, user_id = _fixture_db(tmp_path, count=1)
+    sync = _configured_edit_sync(path, user_id, transport, clock=lambda: now[0])
+    try:
+        assert sync.sync_once(user_id)[0].ok
+        assert sync._edit_schedule(user_id).next_due(now[0]) == 1_300.0
+        # Publishing is not held back, and the cycle settles instead of being
+        # due again at once for the rest of those five minutes.
+        now[0] = db.get_cloud_sync_state(user_id, path=str(path))["next_retry_at"]
+        assert now[0] == 1_005.0
+        sync.sync_once(user_id)
+        state = db.get_cloud_sync_state(user_id, path=str(path))
+        assert state["next_retry_at"] is None
+        # The publish above had already put the next pull at ten minutes.
+        now[0] = 1_300.0
+        sync.sync_once(user_id)
+        now[0] = sync._edit_schedule(user_id).next_due(now[0])
+        sync.sync_once(user_id)
+        assert pulls == [1_000.0, 1_600.0]
+    finally:
+        sync.stop()
+
+
+@pytest.mark.parametrize("status, header, delay", [
+    (503, "300", 300), (503, "3600", 3_600), (503, "86400", 3_600),
+    (429, "86400", 86_400), (429, "999999", 86_400),
+])
+@pytest.mark.parametrize("refused", ["/edits/pull", "/edits/ack"])
+def test_only_a_429_can_defer_the_edit_pull_past_an_hour(
+    tmp_path, refused, status, header, delay,
+):
+    edit = {
+        "edit_id": "e" * 32, "activity_id": 1, "rpe": 6,
+        "base_rpe": None, "created_at": 1_000.0,
+    }
+
+    def transport(url, headers, body):
+        if url.endswith(refused):
+            return status, b"{}", {"Retry-After": header}
+        if url.endswith("/edits/pull"):
+            return 200, json.dumps({"edits": [edit]}).encode()
+        return 200, b"{}"
+
+    path, user_id = _fixture_db(tmp_path, count=1)
+    sync = _configured_edit_sync(path, user_id, transport, clock=lambda: 1_000.0)
+    try:
+        assert sync.sync_once(user_id)[0].ok
+        assert sync._edit_schedule(user_id).retry_until == 1_000.0 + delay
+    finally:
+        sync.stop()
+
+
+def test_quitting_does_not_wait_out_a_503(tmp_path):
+    """A new ride still gets its own attempt at once, whatever the header said."""
+    attempts = []
+
+    def transport(url, headers, body):
+        if url.endswith("/sync/batches"):
+            attempts.append(url)
+            return 503, b"{}", {"Retry-After": "300"}
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    sync.start()
+    try:
+        _wait_until(lambda: sync.sync_failed({user_id}))
+        assert not sync.sync_unfinished()
+        _wait_until(lambda: user_id in sync._scheduled)
+        assert sync._scheduled[user_id] > time.time() + 200
+        assert len(attempts) == 1
+
+        sync.request_sync(user_id)
+        _wait_until(lambda: len(attempts) == 2 and sync.sync_failed({user_id}))
+        assert not sync.sync_unfinished()
+    finally:
+        sync.stop()
+
+
 def test_stop_with_an_unfinished_sync_is_bounded_and_logged(tmp_path, caplog):
     entered, release = threading.Event(), threading.Event()
 

@@ -1343,8 +1343,8 @@ def test_azure_mobile_read_never_takes_the_writer_scope_lease():
             raise RuntimeError("lease conflict")
         taken.append(partition)
         try:
-            with real_scope_lock(partition):
-                yield
+            with real_scope_lock(partition) as lease:
+                yield lease
         finally:
             held.release()
 
