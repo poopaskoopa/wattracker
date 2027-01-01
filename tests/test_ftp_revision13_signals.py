@@ -739,6 +739,71 @@ def test_all_the_rides_together_must_also_clear_the_band_after_drift():
     assert sig.estimate == CURRENT and "too small to count" in sig.reason
 
 
+def _stepped(days, watts, mean, drift, rpe=None):
+    """An hour averaging about ``mean`` bpm whose heart rate steps up by
+    ``drift`` percent at 1,950 s."""
+    return _halves(days, mean * (1 - drift / 200), mean * (1 + drift / 200),
+                   rpe, watts)
+
+
+@pytest.mark.parametrize("rides", [
+    pytest.param([(18, 191, 130, 14), (1, 187, 131.2, 7, 8),
+                  (2, 190, 133.7, 7, 8)], id="bpm"),
+    pytest.param([(18, 161, 130, 8), (1, 164, 134.3, 5, 8),
+                  (2, 166, 134.7, 8, 8)], id="watts per heartbeat"),
+])
+def test_a_vote_after_drift_needs_both_measures(rides):
+    """After drift one ride points down by one measure and not the other."""
+    est = _estimate([_stepped(*r) for r in rides])
+    _assert_drift_hold(est, agreeing=1)
+    assert "allowing for HR drift only 1 of the 2 rides" in _hr(est).reason
+
+
+def test_the_clean_rides_must_clear_the_per_heartbeat_band_after_drift():
+    """Two of three still point down, but the three average under 0.3%; only
+    the anomalous ride takes the whole average past it."""
+    est = fe.estimate_ftp_from_rides(
+        [_stepped(*r) for r in [
+            (18, 228, 150, 0), (1, 232, 153.9, 0, 8), (2, 230, 152.6, 0, 8),
+            (3, 231, 151.5, -2, 8), (4, 224, 160, 0)]], 300.0, _NOW)
+    assert _hr(est).estimate == 300.0 and _hr(est).agreeing == 2
+    assert "on the 3 rides with normal heart rate" in _hr(est).reason
+    assert est.proposed_ftp == 300
+
+
+def test_all_the_rides_together_must_clear_the_per_heartbeat_band_after_drift():
+    """Well over 1 bpm lower, on 5 W less: with the anomalous ride and its
+    drift, under 0.3% better per heartbeat."""
+    sig = _hr(_estimate([_stepped(*r) for r in [
+        (18, 165, 130, 0), (1, 160, 125, 0, 2), (2, 160, 125, 0, 2),
+        (3, 170, 139, 15)]]))
+    assert sig.estimate == CURRENT and sig.agreeing == 2
+    assert "too small to count; holding" in sig.reason
+
+
+def test_anomalous_drift_cannot_turn_a_raise_into_a_drop():
+    """Two clean rides 4 bpm lower; two anomalous ones bring the average near
+    zero, and their drift is worth more than what is left of it."""
+    sig = fe.hr_efficiency_signal([_stepped(*r) for r in [
+        (18, 340, 137, 0), (19, 360, 163, 0), (1, 350, 146, 0),
+        (2, 350, 146, 0), (3, 350, 161.5, 30), (4, 350, 161.5, 30)]],
+        400.0, _NOW)
+    assert "bpm lower" in sig.reason and "too small to count" in sig.reason
+    assert sig.estimate == 400.0
+
+
+def test_a_hold_the_clean_rides_decide_quotes_their_drift():
+    """Their drift fell; the average with the anomalous ride's rose, which
+    read as "less HR drift ... 0.7% vs 0.0% before"."""
+    est = _estimate([_stepped(*r) for r in [
+        (18, 165, 130, 0), (1, 165, 131.05, -0.6, 8), (2, 165, 131.05, -0.6, 8),
+        (3, 165, 140, 12.5)]])
+    _assert_drift_hold(est)
+    assert "with less HR drift" in _hr(est).reason
+    assert "HR drift on those rides -0.6% vs 0.0% before" in _hr(est).reason
+    assert "0.7%" not in _hr(est).reason
+
+
 def test_less_drift_still_reduces_a_capped_move():
     est = _hr(_estimate(_drifting_base(_DIRECTION_BASE["matched power"], 14)
                         + _harder(138)))

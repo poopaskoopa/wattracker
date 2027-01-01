@@ -762,13 +762,21 @@ def hr_efficiency_signal(
     # still pointing that way.
     if shift != 0:
         left_resid, final, _, drift = _after_drift(kept, mean_resid, shift)
-        clean_left, clean_final, clean_nudge, _ = _after_drift(
+        clean_left, clean_final, clean_nudge, clean_drift = _after_drift(
             supporting, clean_resid, clean_shift)
-        if drift is not None:
+
+        def _drift_note(value: Optional[float], where: str) -> str:
+            if value is None:
+                return ""
             before = float(np.mean(base_dec))
-            if abs(before - drift) >= 0.5:
-                dec_note = (f"; HR drift on long steady rides "
-                            f"{drift:.1f}% vs {before:.1f}% before")
+            if abs(before - value) < 0.5:
+                return ""
+            return f"; HR drift on {where} {value:.1f}% vs {before:.1f}% before"
+
+        dec_note = _drift_note(drift, "long steady rides")
+        # A hold the clean rides decide quotes their drift, not the average
+        # with the anomalous rides in it.
+        clean_note = _drift_note(clean_drift, "those rides")
 
         def _still_points(r) -> bool:
             resid = r[3] + clean_left - clean_resid
@@ -788,9 +796,11 @@ def hr_efficiency_signal(
             held = (f"with {less_more} HR drift on long steady rides that is "
                     f"too small to count on the {clean} rides with normal "
                     f"heart rate")
+            dec_note = clean_note
         elif agreeing < MIN_AGREEING_RIDES:
             held = (f"allowing for HR drift only {agreeing} of the {clean} "
                     f"rides with normal heart rate point that way")
+            dec_note = clean_note
         if held:
             return Signal("hr_efficiency", float(current), 0.5 * conf,
                           f"Heart rate: {detail}, but {held}; "
