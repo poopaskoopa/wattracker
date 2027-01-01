@@ -1153,6 +1153,65 @@ def test_however_a_ride_ends_all_of_it_is_stored_somewhere(
     assert all(conn._catching_up is None for conn in conns)
 
 
+@pytest.mark.parametrize("older_connector", [False, True])
+@pytest.mark.parametrize("end", ["stop", "close", "offline for good"])
+def test_a_ride_begun_while_the_link_was_down_is_not_lost(
+    rig, monkeypatch, end, older_connector
+):
+    """Here it never began, so there is nothing to save, and much to keep."""
+    monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 0.1)
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0.5)
+    pc, radio = rig.pc, blemod.bledevices
+    pc.older = older_connector
+    asked = []
+
+    async def refuse(since=0):
+        asked.append(since)
+        raise RuntimeError("no")
+
+    pc.connector._handlers["ble.catchup"] = refuse
+    radio.latest_power = lambda: 0
+    pc.dial()
+    with _page(rig) as ws:
+        _receive_until(ws, lambda m: m.get("started") is False, "the wait")
+        pc.cut()
+        _offline(ws)
+        del radio.latest_power
+        _until(lambda: radio.power > 30, "the riding")
+        if end == "offline for good":
+            monkeypatch.setattr(servermod, "CONNECTOR_OFFLINE_TIMEOUT_S", 0.05)
+            _receive_until(
+                ws, lambda m: m.get("status") == "finished", "the end")
+            pc.dial()
+        else:
+            pc.dial()
+            _until(lambda: asked, "the request")
+            if end == "stop":
+                ws.send_json({"action": "stop"})
+            else:
+                ws.close()
+        _until(lambda: not pc.state.riding, "the release")
+    _until(lambda: _copies(rig), "the ride")
+    [(_start, power, counts)] = _copies(rig)
+    assert set(range(1, 30)) <= set(power) and counts
+
+
+def test_a_ride_is_whole_only_when_nothing_is_on_its_way():
+    conn = remote_ble.RemoteConnection(
+        lambda: None, remote_ble.RemoteSampleSink())
+    conn.attach()
+    assert conn.whole
+    conn._catching_up = object()
+    assert not conn.whole
+    conn._catching_up = None
+    conn.fetched.append((200, 90, 140))
+    assert not conn.whole
+    conn.fetched.clear()
+    assert conn.whole
+    conn.ride_on_without()
+    assert not conn.whole
+
+
 def test_the_request_for_missed_seconds_ends_with_the_ride(rig, monkeypatch):
     monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 0.1)
     pc, tasks = rig.pc, []
