@@ -273,6 +273,60 @@ struct CombinedChartSeries: Identifiable {
     }
 }
 
+/// Everything the ride chart draws from one stream load, so that selecting a
+/// sample or hiding a series does not work it out again.
+final class StreamChartData {
+    let series: [CombinedChartSeries]
+    let powerAxis: ChartAxis?
+    let sharedAxis: ChartAxis?
+    /// Where the x axis ends, in minutes.
+    let xEnd: Double
+    let xTicks: [Double]
+    /// Every selectable sample. See `StreamSelection`.
+    let xs: [Double]
+
+    init(streams: ActivityStreams, durationSeconds: Double?) {
+        series = CombinedChartSeries.build(from: streams, durationSeconds: durationSeconds)
+        let all = StreamSeries.all(in: streams)
+        powerAxis = CombinedChartSeries.axis(.power, in: all)
+        sharedAxis = CombinedChartSeries.axis(.shared, in: all)
+        let extent = CombinedChartSeries.extent(series)
+        xTicks = ChartTicks.minutes(upTo: extent)
+        xEnd = max(extent, 1.0 / 60)
+        xs = StreamSelection.xs(in: series)
+    }
+
+    /// What the selected time reads, or nil with nothing selected.
+    func readout(at minutes: Double?, hidden: Set<String>) -> StreamReadout? {
+        guard let minutes, let index = StreamSelection.nearestIndex(xs: xs, at: minutes)
+        else { return nil }
+        return StreamReadout(series: series, xs: xs, index: index, hidden: hidden)
+    }
+}
+
+/// Keeps the last `StreamChartData`, and makes a new one only for other
+/// streams or another duration. A view holds one in `@State`.
+class StreamChartCache {
+    private var last: (streams: ActivityStreams, durationSeconds: Double?, data: StreamChartData)?
+
+    func data(for streams: ActivityStreams, durationSeconds: Double?) -> StreamChartData {
+        if let last, last.durationSeconds == durationSeconds, last.streams == streams {
+            return last.data
+        }
+        let data = StreamChartData(streams: streams, durationSeconds: durationSeconds)
+        last = (streams, durationSeconds, data)
+        return data
+    }
+}
+
+/// The selected time on the ride chart. Only the views drawn over and under
+/// the plot read it, so selecting a sample does not redraw the plot.
+@MainActor
+@Observable
+final class StreamSelectionState {
+    var minutes: Double?
+}
+
 /// Selection uses the union of plotted sample positions, never a second clock.
 enum StreamSelection {
     static func xs(in series: [CombinedChartSeries]) -> [Double] {
@@ -304,8 +358,8 @@ struct StreamReadout {
     let minutes: Double
     let text: String
 
-    init?(series: [CombinedChartSeries], index: Int, hidden: Set<String>) {
-        let xs = StreamSelection.xs(in: series)
+    /// `xs` is `StreamSelection.xs(in: series)`.
+    init?(series: [CombinedChartSeries], xs: [Double], index: Int, hidden: Set<String>) {
         guard xs.indices.contains(index) else { return nil }
         let selected = xs[index]
         minutes = selected
