@@ -30,6 +30,7 @@ from conftest import _receive_until  # noqa: E402
 from conftest_connector import FakeRadio  # noqa: E402
 from wattracker import connectorauth, connectorhub, db, transfergate  # noqa: E402
 from wattracker import server as servermod  # noqa: E402
+from wattracker.backend import remote_ble  # noqa: E402
 from wattracker.ingest import importer  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector import buffer as buffermod  # noqa: E402
@@ -52,10 +53,15 @@ def _until(ready, what):
 class CountingRadio(FakeRadio):
     def __init__(self):
         super().__init__(power=0)
+        self.stops = 0
 
     def latest_power(self):
         self.power += 1
         return self.power
+
+    async def async_stop(self):
+        self.stops += 1
+        await super().async_stop()
 
 
 class Http:
@@ -461,6 +467,9 @@ def _older_server(rig, monkeypatch):
         return save(*args[:7], **kwargs)
 
     monkeypatch.setattr(importer, "save_ride_record", without_id)
+    # It takes every connector to have the ride it was driving.
+    monkeypatch.setattr(
+        remote_ble.RemoteConnection, "keeps_every_ride", True, raising=False)
 
 
 def _offline(ws):
@@ -680,10 +689,11 @@ def test_a_ride_that_never_began_is_not_kept(rig):
     assert _stored(rig) == {} and rig.http.seen == [] and _waiting() == []
 
 
-def test_a_stop_before_the_server_has_caught_up_loses_no_seconds(
-    rig, monkeypatch
-):
-    """The link was down between two looks at it. The server has a hole."""
+def _blink_then_end(rig, monkeypatch, leave):
+    """The link is down between two looks at it, and then the ride ends.
+
+    Returns the ride's name and the power of the seconds the server missed.
+    """
     pc = rig.pc
     pc.dial()
     with _page(rig) as ws:
@@ -695,11 +705,81 @@ def test_a_stop_before_the_server_has_caught_up_loses_no_seconds(
         count = pc.state.buffer.count
         _until(lambda: pc.state.buffer.count > count + 5, "offline samples")
         pc.dial()
-        _stop(ws)
-    _until(lambda: start in _stored(rig), "the ride")
-    pc.settled()
+        if leave == "stop":
+            _stop(ws)
+        else:
+            ws.close()
+        _until(lambda: not pc.state.riding, "the release")
+    return start, set(range(count + 1, count + 6))
+
+
+@pytest.mark.parametrize("older_connector", [False, True])
+@pytest.mark.parametrize("leave", ["stop", "close"])
+def test_a_ride_that_ends_right_after_a_lost_link_is_saved_whole(
+    rig, monkeypatch, leave, older_connector
+):
+    """An older connector would upload it only when it next dials in."""
+    rig.pc.older = older_connector
+    _start, missed = _blink_then_end(rig, monkeypatch, leave)
+    _until(lambda: len(_stored(rig)) == 1, "the ride")
+    rig.pc.settled()
     [power] = _stored(rig).values()
-    assert len(power) > count + 5 and power == list(range(1, len(power) + 1))
+    assert missed <= set(power)
+    assert rig.http.seen == [] and _waiting() == []
+
+
+@pytest.mark.parametrize("trouble", ["refused", "silent"])
+@pytest.mark.parametrize("older_connector", [False, True])
+@pytest.mark.parametrize("leave", ["stop", "close"])
+def test_a_ride_that_cannot_be_caught_up_with_at_its_end_is_not_lost(
+    rig, monkeypatch, leave, older_connector, trouble
+):
+    stopped = []
+
+    async def catchup(since=0):
+        stopped.append(blemod.bledevices.stops)
+        if trouble == "refused":
+            raise RuntimeError("no")
+        await asyncio.sleep(WAIT)
+
+    monkeypatch.setattr(servermod, "_LAST_CATCHUP_WAIT_S", 0.2)
+    rig.pc.older = older_connector
+    rig.pc.connector._handlers["ble.catchup"] = catchup
+    start, missed = _blink_then_end(rig, monkeypatch, leave)
+    assert stopped == [1]  # the trainer does not wait for this
+    if older_connector:
+        # Here at once, as its own copy may never come. This one's does.
+        _until(lambda: set(_stored(rig)) - {start}, "the server's copy")
+    _until(lambda: start in _stored(rig), "the connector's copy")
+    assert missed <= set(_stored(rig)[start])
+    assert len(_stored(rig)) == 1 + older_connector
+
+
+@pytest.mark.parametrize("leave", ["stop", "close"])
+def test_a_ride_an_older_connector_has_overwritten_is_saved_here(rig, leave):
+    """It has one file, and another ride is in it by now."""
+    pc = rig.pc
+    pc.older = True
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        start = pc.state.ride["started_at"]
+        with _page(rig) as second:
+            _running(second)
+            for path in _waiting():
+                if path != pc.state.buffer.path:
+                    os.unlink(path)
+            pc.cut()
+            _offline(first)
+            _stop(first) if leave == "stop" else first.close()
+            _until(lambda: len(_stored(rig)) == 1, "the first ride")
+            assert start not in _stored(rig)
+            pc.dial()
+            _receive_until(
+                second, lambda m: m.get("status") == "connector_resumed",
+                "the rest")
+            _stop(second)
+    _until(lambda: len(_stored(rig)) == 2, "both rides")
 
 
 def test_a_ride_goes_on_after_the_link_was_down_between_two_looks(
@@ -775,6 +855,17 @@ def test_a_ride_with_a_hole_does_not_stand_in_for_the_whole_one(
     _until(lambda: start in _stored(rig), "the whole ride")
     power = _stored(rig)[start]
     assert power == list(range(1, len(power) + 1))
+
+
+@pytest.mark.parametrize("named", [EARLIER, "2020-01-01T00:00:00", ""])
+def test_a_release_deletes_no_ride_but_the_one_it_names(rig, named):
+    pc = rig.pc
+    _leave_rides(rig, 1)  # its name is EARLIER
+    pc.call("ble.connect", started_at=LATER, name="Later", ftp=200.0)
+    _until(lambda: pc.state.buffer.count, "a sample")
+    pc.call("ble.release", discard_buffer=True, ride=named)
+    left = {ride.started_at for ride in pc.state.store.rides()}
+    assert LATER in left and (EARLIER in left) == (named != EARLIER)
 
 
 # ---------------------------------------------------------- when it may upload

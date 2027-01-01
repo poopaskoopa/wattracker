@@ -1667,6 +1667,9 @@ _MAX_RIDE_ACTIONS = 100
 
 # How long a connector's trainer may take to accept its last target and a stop.
 _TRAINER_STOP_WAIT_S = 10.0
+# How long the end of a ride may wait for samples that were missed. The
+# connector only has to read them from its disk.
+_LAST_CATCHUP_WAIT_S = 3.0
 
 
 class _RidePage:
@@ -6568,18 +6571,75 @@ def create_app() -> FastAPI:
         })
         return still_riding
 
-    def _connector_is_buffering(conn: Optional[dict]) -> bool:
+    def _connector_is_buffering(
+        conn: Optional[dict], hold: transfergate.RideHold
+    ) -> bool:
         """Has the connector demonstrably been recording this ride?
 
         Every sample it sends carries its index in its own buffer, so an index
         having arrived is proof there is a file on the far end holding the
         ride. If none ever did - the buffer failed to open, or it is an older
-        connector - then handing it the record would hand it to nobody.
+        connector - then handing it the record would hand it to nobody. So it
+        would if an older one has recorded another ride since, over this one.
         """
         return (
             isinstance(conn, remote_ble.RemoteConnection)
             and conn.sink.index is not None
+            and (hold.has_radio or conn.keeps_every_ride)
         )
+
+    def _can_catch_up(
+        conn: Optional[dict], hold: transfergate.RideHold
+    ) -> bool:
+        return (
+            _connector_has_more(conn) and _connector_live(conn)
+            and hold.has_radio
+        )
+
+    async def _leave_to_connector(
+        conn: Optional[dict], controller: RideController,
+        hold: transfergate.RideHold,
+    ) -> bool:
+        """Is the connector's copy of a ride that now ends the one to keep?
+
+        With the link up, what was missed is fetched and the ride saved here:
+        an older connector would not upload it before its next ride is over it.
+        The trainer is to be stopped first, as this takes time.
+        """
+        if not _connector_has_more(conn):
+            return False
+        if not _connector_is_buffering(conn, hold):
+            controller.ride_id = None  # if it has one after all, keep both
+            return False
+        if not _can_catch_up(conn, hold):
+            return True
+        try:
+            rows, still_riding = await asyncio.wait_for(
+                remote_ble.resume_ride(conn), _LAST_CATCHUP_WAIT_S
+            )
+        except Exception as exc:
+            _log.warning("could not fetch the missed ride samples: %s", exc)
+            if conn.keeps_every_ride or not _connector_live(conn):
+                return True
+            controller.ride_id = None
+            return False
+        if not still_riding:
+            return True
+        for power, cadence, hr in rows:
+            controller.tick(
+                power=int(power or 0), cadence=cadence, hr=hr, dt=1
+            )
+        return False
+
+    async def _trainer_stopped(conn: "remote_ble.RemoteConnection") -> bool:
+        try:
+            await asyncio.wait_for(
+                _stop_ble_trainer(conn), _TRAINER_STOP_WAIT_S
+            )
+        except asyncio.TimeoutError:
+            _log.warning("the trainer did not answer a stop")
+            return False
+        return True
 
     async def _release_connector(
         conn: "remote_ble.RemoteConnection", hold: transfergate.RideHold,
@@ -6588,12 +6648,7 @@ def create_app() -> FastAPI:
         """Have the connector let go of the trainer and stop recording."""
         if driven:
             # The release stops the trainer too, so this may not hold it up.
-            try:
-                await asyncio.wait_for(
-                    _stop_ble_trainer(conn), _TRAINER_STOP_WAIT_S
-                )
-            except asyncio.TimeoutError:
-                _log.warning("the trainer did not answer a stop")
+            await _trainer_stopped(conn)
         live = conn.live_session
         hold.still_recording = True
         if live is not None:
@@ -6605,9 +6660,9 @@ def create_app() -> FastAPI:
 
     async def _defer_ride_to_connector(
         websocket: WebSocket, controller: RideController,
-        conn: Optional[dict], offline_s: float,
+        conn: Optional[dict], offline_s: float, hold: transfergate.RideHold,
     ) -> bool:
-        """End a ride whose connector is not here, and save nothing.
+        """End a ride whose record is the connector's, and save nothing.
 
         The connector still holds the whole ride - every second of it,
         including the ones this end never saw - and uploads it the moment it
@@ -6627,7 +6682,7 @@ def create_app() -> FastAPI:
         outright - and so, for the same reason, would deferring to a connector
         that turns out not to be buffering at all.
         """
-        if not _connector_is_buffering(conn):
+        if not _connector_is_buffering(conn, hold):
             _log.warning(
                 "the connector never reported buffering this ride; saving "
                 "what reached us rather than deferring to a file that may "
@@ -6646,16 +6701,18 @@ def create_app() -> FastAPI:
             })
             return False
         controller.autosave = False
+        here = _connector_live(conn)
         _log.warning(
-            "ending a ride with no connector attached (away %.0fs); it will "
-            "arrive as a buffered upload when the connector reconnects",
-            offline_s,
+            "ending a ride the connector has the whole of (away %.0fs); it "
+            "will arrive as a buffered upload", offline_s,
         )
         await websocket.send_json({
             "status": "connector_lost",
             "offline_s": round(offline_s, 1),
             "buffered": True,
             "message": (
+                "The ride was recorded on your PC and will appear in "
+                "Activities once it is uploaded." if here else
                 "The connector is not reachable. The ride was recorded on "
                 "your PC and will appear in Activities once it reconnects."
             ),
@@ -7129,9 +7186,14 @@ def create_app() -> FastAPI:
                     while not page.actions.empty():
                         outcome = await _handle_action(page.actions.get_nowait())
                         if outcome == "stop":
-                            if _connector_has_more(conn):
+                            if driven and _can_catch_up(conn, hold):
+                                driven = not await _trainer_stopped(conn)
+                            if await _leave_to_connector(
+                                conn, controller, hold
+                            ):
                                 deferred = await _defer_ride_to_connector(
-                                    websocket, controller, conn, offline_s
+                                    websocket, controller, conn, offline_s,
+                                    hold,
                                 )
                             controller.stop()
                             break
@@ -7162,7 +7224,7 @@ def create_app() -> FastAPI:
                         offline_s += RIDE_POLL_INTERVAL_S
                         if offline_s >= CONNECTOR_OFFLINE_TIMEOUT_S:
                             deferred = await _defer_ride_to_connector(
-                                websocket, controller, conn, offline_s
+                                websocket, controller, conn, offline_s, hold
                             )
                             controller.stop()
                             break
@@ -7192,7 +7254,7 @@ def create_app() -> FastAPI:
                             # with nobody driving. Its buffer is the record,
                             # exactly as when we are the ones who give up.
                             deferred = await _defer_ride_to_connector(
-                                websocket, controller, conn, offline_s
+                                websocket, controller, conn, offline_s, hold
                             )
                             controller.stop()
                             break
@@ -7342,17 +7404,20 @@ def create_app() -> FastAPI:
                 # once a ride actually started. An idle controller must not
                 # create a zero-duration activity.
                 try:
-                    if controller is not None and _connector_has_more(conn):
+                    if driven and _can_catch_up(conn, hold):
+                        driven = not await _trainer_stopped(conn)
+                    if (
+                        controller is not None
+                        and controller.status != "finished"
+                        and await _leave_to_connector(conn, controller, hold)
+                    ):
                         # Same reasoning as _defer_ride_to_connector: the
                         # connector holds a complete copy and will upload it,
                         # and a truncated row here would land beside it rather
                         # than dedupe against it. No frame is sent - the socket
                         # is the thing that just failed.
-                        if _connector_is_buffering(conn):
-                            controller.autosave = False
-                            deferred = True
-                        else:
-                            controller.ride_id = None
+                        controller.autosave = False
+                        deferred = True
                     if (
                         controller is not None
                         and controller.has_started

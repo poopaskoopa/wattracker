@@ -275,6 +275,15 @@ class RemoteConnection(dict):
         """Whether the connector was away, however briefly, or still is."""
         return self.resolve_session() is not self._attached
 
+    @property
+    def keeps_every_ride(self) -> bool:
+        """Whether the connector has a file per ride, and uploads each itself.
+
+        An older one has one file. The next ride overwrites it, and it is
+        uploaded only when that connector next dials in.
+        """
+        return self._attached is not None and self._attached.settles
+
     def attach(self) -> bool:
         """Point the returning connector's samples at this ride's sink.
 
