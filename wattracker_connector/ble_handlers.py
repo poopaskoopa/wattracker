@@ -76,6 +76,9 @@ class BleState:
         # is under way also outdates it: see ``outdate``.
         self.radio = asyncio.Lock()
         self.attempt = 0
+        # How often ``use_radio`` has ended. Work it left behind can tell by
+        # this that the radio may be somebody else's by now.
+        self.turns = 0
         self.began = 0.0  # when the connect that made ``conn`` arrived
         self._outdated: Optional[asyncio.Future] = None
         # How often the server has turned ERG off. Doing so calls off turning
@@ -133,6 +136,7 @@ class BleState:
             outdated.cancel()
             raise
         finally:
+            self.turns += 1
             self._outdated = None
             if not task.done() or outdated.done():
                 self._tasks.add(task)
@@ -348,6 +352,9 @@ def build_ble_handlers(
                 await state._teardown()
             if attempt != state.attempt:
                 raise RuntimeError("the connection was cancelled")
+            turn = state.turns
+            if prepare:
+                options["abandoned"] = lambda: turn != state.turns
             conn = await state.use_radio(
                 bledevices.connect_sensors(**options), began
             )

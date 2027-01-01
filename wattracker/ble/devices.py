@@ -672,11 +672,13 @@ class BleakTrainer(Trainer):
             self._erg_enabled = False
             raise
 
-    async def async_stop(self) -> None:
+    async def async_stop(
+        self, cancelled: Optional[Callable[[], bool]] = None
+    ) -> None:
         """Stop the trainer, unless it was never told to do anything."""
         async with self._procedure_lock:
             if self._commanded:
-                await self._procedure_locked(encode_stop(), "stop")
+                await self._procedure_locked(encode_stop(), "stop", cancelled)
         self._erg_enabled = False
 
     async def async_disable_erg(self) -> None:
@@ -789,6 +791,7 @@ async def connect_sensors(
     retry_delay: Optional[float] = None,
     prepare: bool = True,
     cancelled: Optional[Callable[[], bool]] = None,
+    abandoned: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """Connect selected sensors, or auto-discover the first sensor per role.
 
@@ -803,6 +806,10 @@ async def connect_sensors(
     With ``prepare=False`` the trainer is connected but sent no command. Pass
     the result to ``prepare_trainer`` before giving it a target. Otherwise
     ``cancelled`` is as there.
+
+    If this is called off, a trainer it commanded is stopped, unless
+    ``abandoned()``: then nobody waits for this any more, and the trainer may
+    be on another ride.
     """
     ok, reason = bleak_available()
     if not ok:
@@ -955,7 +962,7 @@ async def connect_sensors(
                     out["errors"].append(message)
     except BaseException:
         for trainer in trainers:
-            await _see_through(trainer.async_stop(), STOP_LIMIT_S)
+            await _see_through(trainer.async_stop(abandoned), STOP_LIMIT_S)
         for client in reversed(out["clients"]):
             await _see_through(client.disconnect(), DISCONNECT_LIMIT_S)
         raise

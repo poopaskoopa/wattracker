@@ -143,7 +143,8 @@ class FakeRadio:
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
     async def connect_sensors(
-        self, timeout=6.0, selected=None, prepare=True, cancelled=None
+        self, timeout=6.0, selected=None, prepare=True, cancelled=None,
+        abandoned=None
     ):
         return {
             "trainer": self,

@@ -124,7 +124,9 @@ class _FakeBleDevices:
     async def scan(self, timeout=5.0, attempts=2):
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
-    async def connect_sensors(self, timeout=6.0, selected=None, cancelled=None):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, cancelled=None, abandoned=None
+    ):
         client = _FakeClient(self)
         return {
             "trainer": self.trainer,

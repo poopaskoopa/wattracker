@@ -66,6 +66,17 @@ class Swallowing(Hold):
             await asyncio.sleep(0.01)
 
 
+class Reluctant(Hold):
+    """One that ends when it is cancelled, but only once it is let go."""
+
+    async def __call__(self):
+        try:
+            await super().__call__()
+        except asyncio.CancelledError:
+            await super().__call__()
+            raise
+
+
 class Gatt:
     """The Bluetooth stack: one trainer, one power meter, and what was written."""
 
@@ -1063,6 +1074,48 @@ def test_a_connect_that_prepares_always_stops_what_it_commanded(
             started.append(START in writes)
             assert state.conn is None and not state.radio.locked()
         assert set(started) == {False, True}
+
+    _handlers(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+@pytest.mark.parametrize("slow", ["connect", "disconnect"])
+def test_a_connect_left_behind_does_not_stop_the_next_rides_trainer(
+    tmp_path, monkeypatch, gatt, slow, in_time
+):
+    """An older server's, still on its second sensor as the next one arrives."""
+    if not in_time:
+        monkeypatch.setattr(blemod, "CANCEL_LIMIT_S", 0.05)
+    connect = Reluctant() if slow == "connect" else Hold()
+    gatt.hold[(PEDALS, "connect")] = connect
+    if slow == "disconnect":
+        gatt.hold[(PEDALS, "disconnect")] = Hold()
+    last = gatt.hold[(PEDALS, slow)]
+    first = {**_BEGIN, "selected": _SELECTED}
+
+    async def scenario(state, handlers):
+        left = asyncio.create_task(handlers["ble.connect"](**first))
+        while not connect.reached.is_set():
+            await asyncio.sleep(0.002)
+        assert gatt.ops == [CONTROL, START]
+        following = asyncio.create_task(handlers["ble.connect"](**_BEGIN))
+        await asyncio.sleep(0.01)
+        if in_time:
+            last.go.set()
+        await following
+        armed = await handlers["ble.set_erg"](enabled=True, watts=150)
+        assert armed["enabled"] is True
+        last.go.set()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await left
+        while _LET_GO[0] not in gatt.log:
+            await asyncio.sleep(0.002)
+        await asyncio.sleep(0.02)
+        stopped = [STOP] if in_time else []
+        assert gatt.ops == [CONTROL, START, *stopped, CONTROL, START, TARGET]
+        assert gatt.targets == [150] and state.conn["trainer"].erg_enabled
+        if in_time:
+            assert gatt.log.index(("write", STOP)) < gatt.log.index(_LET_GO[0])
 
     _handlers(tmp_path, monkeypatch, scenario)
 
