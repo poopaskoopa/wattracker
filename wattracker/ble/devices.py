@@ -10,7 +10,7 @@ import abc
 import asyncio
 import logging
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .protocol import (
     cadence_from_cranks,
@@ -540,7 +540,10 @@ class BleakTrainer(Trainer):
         async with self._procedure_lock:
             return await self._procedure_locked(payload, what)
 
-    async def _procedure_locked(self, payload: bytes, what: str) -> dict:
+    async def _procedure_locked(
+        self, payload: bytes, what: str,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> dict:
         """Run one FTMS control-point procedure and await its acknowledgement.
 
         The caller must already hold ``self._procedure_lock``. Holding it across
@@ -552,9 +555,18 @@ class BleakTrainer(Trainer):
         written, for as long as the trainer may take to give it: a trainer
         still busy with one command can refuse the next, and that one is
         usually the stop.
+
+        Once ``cancelled()`` is true the command is not written, and this ends
+        as if cancelled. Cancelling alone does not ensure that: a Bluetooth
+        backend may swallow it and return as if nothing had happened.
         """
+        def check() -> None:
+            if cancelled is not None and cancelled():
+                raise asyncio.CancelledError
+
         request_op = payload[0]
         await self._ensure_notify()
+        check()
         loop = asyncio.get_running_loop()
         response = loop.create_future()
         self._pending_op = request_op
@@ -563,6 +575,7 @@ class BleakTrainer(Trainer):
 
         async def exchange() -> dict:
             nonlocal written
+            check()  # again: this runs a turn of the event loop later
             written = self._commanded = True
             await self._client.write_gatt_char(
                 FITNESS_MACHINE_CONTROL_POINT, payload, response=True
@@ -610,25 +623,31 @@ class BleakTrainer(Trainer):
             log.warning("FTMS %s write failed: %s", what, e)
             return False
 
-    async def prepare(self) -> None:
+    async def prepare(
+        self, cancelled: Optional[Callable[[], bool]] = None
+    ) -> None:
         """Put the trainer in ERG: subscribe to responses, take control, start."""
-        await self.async_enable_erg()
+        await self.async_enable_erg(cancelled=cancelled)
 
-    async def async_enable_erg(self, target_watts: Optional[int] = None) -> None:
+    async def async_enable_erg(
+        self, target_watts: Optional[int] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
         # Hold the procedure lock across the whole handshake so no other command
         # (e.g. a concurrent set-target-power) interleaves between request
         # control, start, and the initial target.
         async with self._procedure_lock:
             self._erg_enabled = False
             await self._procedure_locked(
-                encode_request_control(), "request control"
+                encode_request_control(), "request control", cancelled
             )
-            await self._procedure_locked(encode_start(), "start")
+            await self._procedure_locked(encode_start(), "start", cancelled)
             self._erg_available = True
             try:
                 if target_watts is not None:
                     await self._procedure_locked(
-                        encode_set_target_power(target_watts), "set target power"
+                        encode_set_target_power(target_watts),
+                        "set target power", cancelled,
                     )
             except Exception:
                 self._erg_enabled = False
@@ -760,6 +779,7 @@ async def connect_sensors(
     selected: Optional[dict] = None,
     retry_delay: Optional[float] = None,
     prepare: bool = True,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """Connect selected sensors, or auto-discover the first sensor per role.
 
@@ -772,7 +792,8 @@ async def connect_sensors(
     replaced with a different discovered device.
 
     With ``prepare=False`` the trainer is connected but sent no command. Pass
-    the result to ``prepare_trainer`` before giving it a target.
+    the result to ``prepare_trainer`` before giving it a target. Otherwise
+    ``cancelled`` is as there.
     """
     ok, reason = bleak_available()
     if not ok:
@@ -874,7 +895,7 @@ async def connect_sensors(
                     if role == "trainer":
                         trainer = BleakTrainer(client)
                         if prepare:
-                            await trainer.prepare()
+                            await trainer.prepare(cancelled)
                         else:
                             out["unprepared"].append(addr)
                         out["trainer"] = trainer
@@ -970,20 +991,26 @@ def _setup_failure(role: str, name: str, address: str, reason) -> str:
     return f"Could not set up {role} sensor {name} ({address}): {reason}"
 
 
-async def prepare_trainer(conn: dict) -> None:
+async def prepare_trainer(
+    conn: dict, cancelled: Optional[Callable[[], bool]] = None
+) -> None:
     """Take control of the trainer ``connect_sensors(prepare=False)`` left.
 
     Does nothing if there is none. A trainer that fails is dropped from
     ``conn`` and named in its errors, just as if ``connect_sensors`` had tried;
     the other sensors carry on. If this is cancelled the trainer stays in
     ``conn``, because it may have to be stopped.
+
+    Whoever may cancel this passes ``cancelled``, and has it return true before
+    they do. From then on the trainer is given no further command, even if the
+    Bluetooth backend swallows the cancellation.
     """
     addresses, conn["unprepared"] = conn.get("unprepared") or [], []
     for address in addresses:
         binding = conn["bindings"][address]
         trainer = binding["roles"]["trainer"]
         try:
-            await asyncio.wait_for(trainer.prepare(), PREPARE_LIMIT_S)
+            await asyncio.wait_for(trainer.prepare(cancelled), PREPARE_LIMIT_S)
         except Exception as e:
             message = _setup_failure(
                 "trainer", binding["name"], address,

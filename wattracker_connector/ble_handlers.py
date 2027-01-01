@@ -103,8 +103,15 @@ class BleState:
         """``await work``, until ``RADIO_LIMIT_S`` after ``began`` or outdated.
 
         Call with ``radio`` held. Raises, soon, if there is no result by then,
-        even if ``work`` cannot be cancelled.
+        even if ``work`` cannot be cancelled. ``attempt`` has moved on before
+        ``work`` is cancelled, whatever the reason, so work that outlives that
+        can tell.
         """
+        def call_off() -> None:
+            if not outdated.done():
+                self.attempt += 1
+            task.cancel()
+
         loop = asyncio.get_running_loop()
         outdated = self._outdated = loop.create_future()
         task = asyncio.ensure_future(work)
@@ -114,12 +121,12 @@ class BleState:
                 timeout=max(0.0, began + RADIO_LIMIT_S - loop.time()),
             )
             if not task.done():
-                task.cancel()
+                call_off()
                 await asyncio.wait({task}, timeout=CANCEL_LIMIT_S)
             if task.done() and not task.cancelled() and not outdated.done():
                 return task.result()
         except asyncio.CancelledError:
-            task.cancel()
+            call_off()
             outdated.cancel()
             raise
         finally:
@@ -329,7 +336,9 @@ def build_ble_handlers(
         options: dict = {"timeout": timeout}
         if selected is not None:
             options["selected"] = selected
-        if not prepare:
+        if prepare:
+            options["cancelled"] = lambda: attempt != state.attempt
+        else:
             options["prepare"] = False
         async with state.radio:
             if attempt == state.attempt:
@@ -363,7 +372,10 @@ def build_ble_handlers(
                 raise RuntimeError("the connection was cancelled")
             try:
                 await state.use_radio(
-                    bledevices.prepare_trainer(conn), state.began
+                    bledevices.prepare_trainer(
+                        conn, lambda: attempt != state.attempt
+                    ),
+                    state.began,
                 )
             except BaseException:
                 state.buffer.discard()

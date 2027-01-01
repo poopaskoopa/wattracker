@@ -1673,7 +1673,8 @@ class _RidePage:
 
     def __init__(self, websocket: WebSocket) -> None:
         self._websocket = websocket
-        self._over = asyncio.Event()  # closed or stopped
+        # Closed or stopped, or the ride was cancelled. Never cleared.
+        self._over = asyncio.Event()
         self._closed = False
         self._stopped = False
         self._reader: Optional[asyncio.Task] = None
@@ -1708,6 +1709,14 @@ class _RidePage:
         if self._stopped:
             raise _RideStopped
 
+    def is_over(self) -> bool:
+        """Whether ``unless_over`` has dropped its work, or is about to.
+
+        For work that can outlive being cancelled to ask before it does
+        anything that must not happen any more.
+        """
+        return self._over.is_set()
+
     async def unless_over(self, work):
         """``await work``, or drop it and raise once ``check`` would."""
         task = asyncio.ensure_future(work)
@@ -1718,6 +1727,9 @@ class _RidePage:
             )
             self.check()
             return task.result()
+        except asyncio.CancelledError:
+            self._over.set()
+            raise
         finally:
             for pending in (task, over):
                 pending.cancel()
@@ -6695,7 +6707,7 @@ def create_app() -> FastAPI:
                         await page.unless_over(
                             remote_ble.prepare_trainer(ble_session, conn)
                             if ble_session is not None
-                            else bledevices.prepare_trainer(conn)
+                            else bledevices.prepare_trainer(conn, page.is_over)
                         )
                     page.check()
                 except (_PageClosed, _RideStopped):

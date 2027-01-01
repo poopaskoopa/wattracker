@@ -142,7 +142,9 @@ class FakeRadio:
     async def scan(self, timeout=5.0, attempts=2):
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
-    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, prepare=True, cancelled=None
+    ):
         return {
             "trainer": self,
             "power_source": self,
@@ -162,7 +164,7 @@ class FakeRadio:
             "errors": [],
         }
 
-    async def prepare_trainer(self, conn):
+    async def prepare_trainer(self, conn, cancelled=None):
         self.erg_enabled = True
 
     async def disconnect_sensor(self, conn, address):

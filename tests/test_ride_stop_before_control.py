@@ -52,6 +52,19 @@ class Hold:
             await asyncio.sleep(0.002)
 
 
+class Swallowing(Hold):
+    """One whose cancellation is swallowed: it returns as if it had succeeded."""
+
+    cancelled = False
+
+    async def __call__(self):
+        try:
+            await super().__call__()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            await asyncio.sleep(0.01)
+
+
 class Gatt:
     """The Bluetooth stack: one trainer, one power meter, and what was written."""
 
@@ -312,6 +325,68 @@ def test_stop_before_the_first_command_is_sent_prevents_it(installation, gatt, k
 
 
 @both
+@pytest.mark.parametrize("ending", ["stop", "page closed"])
+def test_a_swallowed_cancellation_does_not_let_the_first_command_out(
+    installation, gatt, kind, ending
+):
+    """start_notify is cancelled, but returns normally on a live connection."""
+    gatt.hold["notify"] = hold = Swallowing()
+    with installation(kind) as setup:
+        if ending == "stop":
+            _stop_at(setup, hold, let_go=False)
+        else:
+            with setup.ride() as ws:
+                assert hold.reached.wait(WAIT)
+                ws.close()
+                _until(lambda: gatt.log[-1:] == _LET_GO, "the disconnect")
+        assert hold.cancelled
+        assert gatt.ops == []  # nor a stop: it was never ours
+        assert gatt.log == [("connect", TRAINER)] + _LET_GO
+        _until(lambda: not transfergate.is_recording(setup.uid), "the release")
+        setup.is_released()
+        setup.rides_normally(gatt)
+
+
+@both
+def test_closing_the_page_while_control_is_requested_does_not_start(
+    installation, gatt, kind
+):
+    gatt.hold[CONTROL] = hold = Hold()
+    with installation(kind) as setup:
+        with setup.ride() as ws:
+            assert hold.reached.wait(WAIT)
+            ws.close()
+            time.sleep(0.15)
+            hold.go.set()
+            _until(lambda: gatt.log[-1:] == _LET_GO, "the disconnect")
+        assert gatt.ops == [CONTROL, STOP]
+
+
+def test_whatever_cancels_a_ride_tells_its_work_first():
+    """Not only the page: the server may cancel the ride's own task."""
+    async def scenario():
+        page, seen, begun = servermod._RidePage(None), [], asyncio.Event()
+
+        async def work():
+            begun.set()
+            try:
+                await asyncio.sleep(WAIT)
+            except asyncio.CancelledError:
+                seen.append(page.is_over())
+
+        assert not page.is_over()
+        ride = asyncio.create_task(page.unless_over(work()))
+        await begun.wait()
+        ride.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ride
+        assert seen == [True]
+        assert not servermod._RidePage(None).is_over()
+
+    asyncio.run(scenario())
+
+
+@both
 def test_stop_while_control_is_requested_stops_without_starting(
     installation, gatt, kind
 ):
@@ -440,6 +515,38 @@ def test_preparing_separately_ends_the_same_as_at_once(gatt, selected, result):
     assert ops == gatt.ops
 
 
+@pytest.mark.parametrize("when, sent", [
+    ("notify", []), ("as the write begins", []), (CONTROL, [CONTROL]),
+    (START, [CONTROL, START]), (None, [CONTROL, START, TARGET]),
+])
+def test_no_command_follows_a_cancellation_nothing_delivered(gatt, when, sent):
+    """Each command asks for itself; the stop that cleans up does not."""
+    async def scenario():
+        over = asyncio.Event()
+
+        async def end():
+            if when == "as the write begins":
+                asyncio.get_running_loop().call_soon(over.set)
+            else:
+                over.set()
+
+        gatt.hold["notify" if when == "as the write begins" else when] = end
+        trainer = devices.BleakTrainer(gatt.client(TRAINER))
+        arming = trainer.async_enable_erg(200, over.is_set)
+        if when is None:
+            await arming
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await arming
+            assert not trainer.erg_enabled
+        assert gatt.ops == sent
+        assert trainer._pending_op is None and trainer._pending_response is None
+        await trainer.async_stop()
+        assert gatt.ops == sent + ([STOP] if sent else [])
+
+    asyncio.run(scenario())
+
+
 def test_a_trainer_that_hangs_is_given_up_on(gatt, monkeypatch):
     monkeypatch.setattr(devices, "PREPARE_LIMIT_S", 0.05)
     gatt.hold["notify"] = Hold()
@@ -544,6 +651,53 @@ def test_whatever_ends_a_connect_ends_preparing_too(
         else:
             # Nothing of a ride that never began is left to be uploaded.
             assert not state.riding and state.buffer.load() is None
+
+    _handlers(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("older_server", [False, True])
+@pytest.mark.parametrize("ending", [
+    "release", "link lost", "new connect", "time limit", "cancelled"])
+def test_preparing_that_outlives_its_end_commands_nothing(
+    tmp_path, monkeypatch, gatt, ending, older_server
+):
+    """An older server has ble.connect prepare the trainer as well."""
+    gatt.hold["notify"] = hold = Swallowing()
+    if ending == "time limit":
+        monkeypatch.setattr(blemod, "RADIO_LIMIT_S", 0.1)
+
+    async def scenario(state, handlers):
+        if older_server:
+            preparing = handlers["ble.connect"](**_BEGIN)
+        else:
+            await handlers["ble.connect"](prepare=False, **_BEGIN)
+            preparing = handlers["ble.prepare"]()
+        preparing = asyncio.create_task(preparing)
+        while not hold.reached.is_set():
+            await asyncio.sleep(0.002)
+        if ending == "release":
+            await handlers["ble.release"]()
+        elif ending == "link lost":
+            await state.detach()
+        elif ending == "new connect":
+            await handlers["ble.connect"](
+                prepare=False, **{**_BEGIN, "name": "Second"})
+        elif ending == "cancelled":
+            preparing.cancel()
+        with pytest.raises((RuntimeError, asyncio.CancelledError)):
+            await preparing
+        await asyncio.sleep(0.05)
+        assert hold.cancelled and gatt.ops == []
+        assert not state.radio.locked()
+        gatt.hold.clear()
+        if ending != "new connect":
+            await handlers["ble.release"]()
+            assert gatt.ops == [] and gatt.log[-1:] == _LET_GO
+            assert state.conn is None and state.buffer.load() is None
+            await handlers["ble.connect"](prepare=False, **_BEGIN)
+        assert state.riding and gatt.ops == []
+        await handlers["ble.prepare"]()  # the next ride is its own
+        assert gatt.ops == [CONTROL, START]
 
     _handlers(tmp_path, monkeypatch, scenario)
 

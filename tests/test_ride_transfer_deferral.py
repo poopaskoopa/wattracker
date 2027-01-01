@@ -1004,7 +1004,9 @@ class _FirstTimeStuck(FakeRadio):
             self.stuck = None
             await _never()
 
-    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, prepare=True, cancelled=None
+    ):
         await self._maybe("connect")
         return {**await super().connect_sensors(), "clients": [self]}
 
@@ -1956,7 +1958,9 @@ class _SlowRadio(FakeRadio):
         self.stubborn = False
         self.disconnecting = None
 
-    async def connect_sensors(self, timeout=6.0, selected=None, prepare=True):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, prepare=True, cancelled=None
+    ):
         self.connects += 1
         number, stubborn = self.connects, self.stubborn
         while not self.may_connect.is_set():

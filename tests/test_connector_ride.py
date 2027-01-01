@@ -433,7 +433,7 @@ class _SplitRolesRadio:
     async def scan(self, timeout=5.0, attempts=2):
         return []
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(self, timeout=6.0, selected=None, cancelled=None):
         return {
             "trainer": None,
             "power_source": self.pedals,
