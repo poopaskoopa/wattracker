@@ -121,6 +121,7 @@ class RideController:
         erg_enabled: Optional[bool] = None,
         manage_trainer_commands: bool = True,
         cadence_source=None,
+        ride_id: Optional[str] = None,
     ) -> None:
         self.session = session
         self.ftp = float(ftp)
@@ -173,6 +174,11 @@ class RideController:
         self.started_at = started_at
         self.activity_id: Optional[int] = None
         self.saved_record: Optional[dict] = None
+        # What a connector knows this ride by. None if it has no copy, or this
+        # one lacks seconds that are in the connector's.
+        self.ride_id = ride_id
+        # Whether the ride is stored. ``activity_id`` may be None even so.
+        self.saved = False
         # ``tick`` is deterministic for simulations and replay. Live polling
         # can additionally provide the monotonic time at which a sample was
         # read, so a slow event-loop iteration cannot make the workout clock
@@ -545,15 +551,17 @@ class RideController:
         if self.autosave and self.user_id is not None and self._ever_started:
             try:
                 self._save()
+                self.saved = True
             except Exception:
                 # Recording must never crash the ride; leave activity_id None.
-                pass
+                _log.warning("could not save the ride", exc_info=True)
 
     def _save(self) -> None:
         # Imported lazily: saving is the one thing this controller does that
         # needs the database. Keeping it out of module scope is what lets the
         # connector run the same state machine without pulling in
         # numpy/scipy/pandas (tests/test_connector_client.py enforces that).
+        from .. import db
         from ..ingest import importer
 
         self.activity_id, self.saved_record = importer.save_ride_record(
@@ -564,7 +572,13 @@ class RideController:
             session_name=self.session.name,
             ftp=self.ftp,
             workout_id=self.workout_id,
+            ride_id=self.ride_id,
         )
+        if self.activity_id is None and self.ride_id:
+            # The connector's copy was first.
+            self.activity_id = db.activity_id_for_hash(
+                self.user_id, importer.ride_hash(self.ride_id)
+            )
 
     # ------------------------------------------------------------- state
     def state(self) -> dict:

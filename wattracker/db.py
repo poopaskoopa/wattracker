@@ -1837,6 +1837,20 @@ def _activity_correction_ranges(
     return [(int(row["start_index"]), int(row["end_index"])) for row in rows]
 
 
+def activity_id_for_hash(
+    user_id: int, dedup_hash: str, path: Optional[str] = None
+) -> Optional[int]:
+    conn = connect(path)
+    try:
+        row = conn.execute(
+            "SELECT id FROM activities WHERE user_id = ? AND dedup_hash = ?",
+            (user_id, dedup_hash),
+        ).fetchone()
+        return None if row is None else row["id"]
+    finally:
+        conn.close()
+
+
 def activity_exists(user_id: int, dedup_hash: str, path: Optional[str] = None) -> bool:
     conn = connect(path)
     try:

@@ -42,6 +42,7 @@ from typing import (
 )
 
 from . import connectorhub
+from .backend import remote_ble
 from .rpc import WS_REDIAL, ConnectorTimeout, RpcError
 
 log = logging.getLogger(__name__)
@@ -78,7 +79,8 @@ class _State:
     def __init__(self) -> None:
         self.holds: set = set()         # rides this server is running
         self.unconfirmed = False        # the connector may still be recording
-        self.discard = False            # ... of which the server has it all
+        self.discard = False            # ... and need not upload it
+        self.ride: Optional[str] = None  # ... which the server calls this
         self.patient = False            # ... and which it will end by itself
         self.connects: set = set()      # sent, and not yet answered
         self.asking: Optional[asyncio.TimerHandle] = None
@@ -173,6 +175,9 @@ class RideHold:
         self.still_recording: Optional[bool] = None
         # Whether the ride is the connector's to upload, not saved here.
         self.deferred = False
+        # Whether the connector needs no copy of it, and what it is called.
+        self.settled = False
+        self.ride: Optional[str] = None
 
     async def acquire(
         self, user_id: int,
@@ -251,7 +256,7 @@ class RideHold:
         if self._user_id is None:
             yield lambda answer: None
             return
-        connect = _Connect(self._user_id)
+        connect = _Connect(self._user_id, self.ride)
         with _lock:
             state = _state(self._user_id)
             state.connects.add(connect)
@@ -288,7 +293,8 @@ class RideHold:
             if state.rider is self:
                 state.rider = None
             if self.still_recording:
-                _doubt(state, discard=not self.deferred, patient=self.deferred)
+                _doubt(state, discard=self.settled, patient=self.deferred,
+                       ride=self.ride)
             elif self.still_recording is False:
                 _idle(state)
         _ask(user_id)
@@ -298,8 +304,9 @@ class RideHold:
 class _Connect:
     """One ``ble.connect``, until the connector is done with it."""
 
-    def __init__(self, user_id: int) -> None:
+    def __init__(self, user_id: int, ride: Optional[str]) -> None:
         self._user_id = user_id
+        self._ride = ride
 
     def settle(self, answer: Optional[dict]) -> None:
         """The call had timed out, and is now over. Any thread."""
@@ -309,7 +316,7 @@ class _Connect:
             if answer is not None and "result" in answer:
                 # A recording of a ride that never began here. An error leaves
                 # an earlier ride's buffer alone, and that may be wanted.
-                state.discard = True
+                state.discard, state.ride = True, self._ride
             _wake(state)
         if answer is not None:
             _ask(self._user_id)
@@ -445,11 +452,12 @@ _asks: set = set()  # the loop keeps no hold on its tasks
 
 
 def _doubt(
-    state: _State, discard: bool = False, patient: bool = False
+    state: _State, discard: bool = False, patient: bool = False,
+    ride: Optional[str] = None,
 ) -> None:
     """The connector may be recording. Call with ``_lock`` held."""
     state.unconfirmed = True
-    state.discard, state.patient = discard, patient
+    state.discard, state.patient, state.ride = discard, patient, ride
 
 
 def _idle(state: _State) -> None:
@@ -511,12 +519,9 @@ async def _confirm_idle(user_id: int) -> None:
                 or state.rider is not None
             ):
                 return
-            discard = state.discard
+            discard, ride = state.discard, state.ride
         try:
-            await session.call(
-                "ble.release", {"discard_buffer": discard},
-                timeout=RELEASE_WAIT_S,
-            )
+            await remote_ble.release(session, discard, ride, RELEASE_WAIT_S)
         except Exception as exc:
             log.warning(
                 "user %s's connector may still be recording, and did not let "

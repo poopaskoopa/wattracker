@@ -78,6 +78,15 @@ def dedup_hash(start_time: Optional[str], duration_s: int) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
+def ride_hash(ride_id: str) -> str:
+    """``dedup_hash`` of a ride the server and a connector both recorded.
+
+    Their copies differ in start and length, as only the connector's has the
+    pauses. ``ride_id`` is the start time the server gave the connector.
+    """
+    return hashlib.sha1(f"ride|{ride_id}".encode("utf-8")).hexdigest()
+
+
 FTP_UPDATE_DAYS = 21  # re-evaluate at least every 3 weeks
 
 # ------------------------------------------------- cross-source duplicates
@@ -1086,6 +1095,7 @@ def save_ride_record(
     session_name: str,
     ftp: float,
     workout_id: Optional[int] = None,
+    ride_id: Optional[str] = None,
 ) -> "tuple[Optional[int], dict]":
     """Store a ride recorded in-app as an activity. Returns (activity_id, record).
 
@@ -1098,6 +1108,10 @@ def save_ride_record(
     ``started_at`` is naive UTC, like the timestamps parsed out of .fit files:
     the same ride recorded by both the app and Zwift has to land on the same
     instant, not four hours apart.
+
+    With ``ride_id`` (see ``ride_hash``) the ride is stored once, whichever of
+    the two copies comes first. Give it only with a copy that is complete: the
+    other one is then refused, and deleted.
     """
     from ..metrics import profile_store
 
@@ -1121,7 +1135,12 @@ def save_ride_record(
     # late-evening ride west of Greenwich reads as the next day.
     name = f"Ride {started_at.date().isoformat()} {session_name}"
     record = _build_record(parsed, name, ftp)
-    activity_id = db.insert_activity(user_id, record)
+    stored = False
+    if ride_id:
+        # An upload of this same copy, from before there was a ride_id.
+        stored = db.activity_exists(user_id, record["dedup_hash"])
+        record["dedup_hash"] = ride_hash(ride_id)
+    activity_id = None if stored else db.insert_activity(user_id, record)
     if activity_id is not None and workout_id is not None:
         link_selected_plan_workout(user_id, workout_id, activity_id)
     if activity_id is not None:

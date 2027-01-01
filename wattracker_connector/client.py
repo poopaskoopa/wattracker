@@ -440,6 +440,7 @@ class Connector:
                 # way to know that a file transfer now would cost samples.
                 rpc.RECORDING_HEADER: "1" if self.ble.riding else "0",
                 rpc.PREPARES_HEADER: "1",
+                rpc.SETTLES_HEADER: "1",
             },
             max_size=rpc.MAX_FRAME_BYTES,
             open_timeout=_HELLO_TIMEOUT_S,

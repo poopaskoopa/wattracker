@@ -346,13 +346,16 @@ uploaded when the connector reconnects, or once you finish the ride you have
 started since, oldest first. An upload that fails is tried again on the next
 connection, and starting another ride does not touch the ones that wait.
 
-- **Up to 50 rides** can wait. None is deleted to make room. With 50 waiting, a
-  new ride still works and the server saves it, but the connector keeps no copy
-  of it, so anything ridden while the connection is down is missing. The Ride
-  page warns you when that is the case.
+- **Up to 50 rides** can be there. None is deleted to make room. With 50 there,
+  a new ride still works and the server saves it, but the connector keeps no
+  copy of it, so anything ridden while the connection is down is missing. The
+  Ride page warns you when that is the case.
 - **A ride the server rejects** is renamed to `*.rejected` and no longer
-  uploaded. The log says why, and so does the tray icon on Windows. The newest
-  10 are kept.
+  uploaded. The log says why, and so does the tray icon on Windows. It is never
+  deleted, and counts towards the 50 until you remove the file.
+- **With an older server** a ride can appear twice if you reload the Ride page
+  while riding: that server cannot tell the connector which ride it saved, and
+  a second copy is better than none.
 - **Going back to an older connector** leaves these files alone: it does not
   upload them, and a later upgrade does.
 

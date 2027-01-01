@@ -3229,6 +3229,7 @@ def create_app() -> FastAPI:
             str(body.get("name") or "Ride"),
             float(body.get("ftp") or importer.current_ftp(device["user_id"])),
             workout_id,
+            started_at.isoformat(),
         )
         _log.info(
             "connector '%s' uploaded a buffered ride -> activity %s",
@@ -6157,6 +6158,7 @@ def create_app() -> FastAPI:
             loop=asyncio.get_running_loop(),
             closer=_hang_up,
             prepares=websocket.headers.get(rpc.PREPARES_HEADER) == "1",
+            settles=websocket.headers.get(rpc.SETTLES_HEADER) == "1",
         )
         recording = websocket.headers.get(rpc.RECORDING_HEADER)
         transfergate.connector_said(
@@ -6509,6 +6511,17 @@ def create_app() -> FastAPI:
             return True
         return conn.live_session is not None
 
+    def _connector_has_more(conn: Optional[dict]) -> bool:
+        """Has the connector seconds of this ride that never reached us?
+
+        True from the moment the link drops, however briefly, until the ride
+        has been caught up with.
+        """
+        return (
+            isinstance(conn, remote_ble.RemoteConnection)
+            and conn.missed_samples
+        )
+
     async def _resume_after_offline(
         websocket: WebSocket,
         conn: "remote_ble.RemoteConnection",
@@ -6536,6 +6549,8 @@ def create_app() -> FastAPI:
             # in the middle of.
             _log.warning("could not replay the missed ride samples: %s", exc)
             rows = []
+            if not conn.missed_samples:  # or else this is tried again
+                controller.ride_id = None  # the connector's copy is better
         for power, cadence, hr in rows:
             controller.tick(
                 power=int(power or 0), cadence=cadence, hr=hr, dt=1
@@ -6568,7 +6583,7 @@ def create_app() -> FastAPI:
 
     async def _release_connector(
         conn: "remote_ble.RemoteConnection", hold: transfergate.RideHold,
-        deferred: bool, driven: bool,
+        driven: bool,
     ) -> None:
         """Have the connector let go of the trainer and stop recording."""
         if driven:
@@ -6580,12 +6595,11 @@ def create_app() -> FastAPI:
             except asyncio.TimeoutError:
                 _log.warning("the trainer did not answer a stop")
         live = conn.live_session
-        hold.still_recording, hold.deferred = True, deferred
+        hold.still_recording = True
         if live is not None:
             live.ble_sink = None
-            await live.call(
-                "ble.release", {"discard_buffer": not deferred},
-                timeout=transfergate.RELEASE_WAIT_S,
+            await remote_ble.release(
+                live, hold.settled, hold.ride, transfergate.RELEASE_WAIT_S
             )
             hold.still_recording = False
 
@@ -6619,6 +6633,7 @@ def create_app() -> FastAPI:
                 "what reached us rather than deferring to a file that may "
                 "not exist"
             )
+            controller.ride_id = None  # and if it does, both are kept
             await websocket.send_json({
                 "status": "connector_lost",
                 "offline_s": round(offline_s, 1),
@@ -6800,6 +6815,7 @@ def create_app() -> FastAPI:
                     async with hold.radio(page.unless_over):
                         page.check()
                         ble_session = _ble_session(uid)
+                        hold.ride = utc_now().isoformat()
                         with hold.connecting() as connect_ended:
                             if ble_session is not None:
                                 conn = await remote_ble.connect_sensors(
@@ -6810,7 +6826,7 @@ def create_app() -> FastAPI:
                                     # this identity and uploads it once it can
                                     # reach us again.
                                     ride={
-                                        "started_at": utc_now().isoformat(),
+                                        "started_at": hold.ride,
                                         "name": session.name,
                                         "ftp": float(ftp),
                                         "workout_id": selected_workout_id,
@@ -7052,6 +7068,11 @@ def create_app() -> FastAPI:
                     autosave=True,
                     erg_enabled=initial_erg_enabled,
                     manage_trainer_commands=False,
+                    ride_id=(
+                        hold.ride
+                        if isinstance(conn, remote_ble.RemoteConnection)
+                        else None
+                    ),
                 )
                 controller.current_target = controller.target_watts(0)
                 driven = True
@@ -7108,7 +7129,7 @@ def create_app() -> FastAPI:
                     while not page.actions.empty():
                         outcome = await _handle_action(page.actions.get_nowait())
                         if outcome == "stop":
-                            if not _connector_live(conn):
+                            if _connector_has_more(conn):
                                 deferred = await _defer_ride_to_connector(
                                     websocket, controller, conn, offline_s
                                 )
@@ -7157,9 +7178,13 @@ def create_app() -> FastAPI:
                         )
                         continue
 
-                    if offline_s:
-                        still_riding = await _resume_after_offline(
-                            websocket, conn, controller, offline_s
+                    if offline_s or _connector_has_more(conn):
+                        # Another ride may have taken the radio meanwhile.
+                        still_riding = (
+                            hold.has_radio
+                            and await _resume_after_offline(
+                                websocket, conn, controller, offline_s
+                            )
                         )
                         if not still_riding:
                             # The connector gave up on this ride before we
@@ -7295,6 +7320,8 @@ def create_app() -> FastAPI:
                     # No closing state frame: a revoked socket gets the
                     # refusal and nothing else. The finally block below
                     # releases the radio and closes.
+                    if _connector_has_more(conn):
+                        controller.ride_id = None
                     await _end_revoked_ride(websocket, controller)
                 else:
                     final_state = controller.state()
@@ -7315,7 +7342,7 @@ def create_app() -> FastAPI:
                 # once a ride actually started. An idle controller must not
                 # create a zero-duration activity.
                 try:
-                    if controller is not None and not _connector_live(conn):
+                    if controller is not None and _connector_has_more(conn):
                         # Same reasoning as _defer_ride_to_connector: the
                         # connector holds a complete copy and will upload it,
                         # and a truncated row here would land beside it rather
@@ -7324,6 +7351,8 @@ def create_app() -> FastAPI:
                         if _connector_is_buffering(conn):
                             controller.autosave = False
                             deferred = True
+                        else:
+                            controller.ride_id = None
                     if (
                         controller is not None
                         and controller.has_started
@@ -7362,11 +7391,22 @@ def create_app() -> FastAPI:
                     # Only while the radio is still this ride's, though. A page
                     # that was reloaded leaves its ride to end after the new
                     # one has connected, and that recording is not ours to end.
+                    hold.deferred = deferred
+                    # A failed save is not the end of the ride: the connector
+                    # has it all, and uploads what it is not told to delete.
+                    hold.settled = controller is None or (
+                        not deferred
+                        and controller.ride_id is not None
+                        and (controller.saved or not controller.has_started)
+                    )
                     try:
                         async with hold.radio():
                             if hold.has_radio:
-                                await _release_connector(
-                                    conn, hold, deferred, driven
+                                await _release_connector(conn, hold, driven)
+                            elif hold.settled and conn.live_session:
+                                await remote_ble.settle(
+                                    conn.live_session, hold.ride,
+                                    transfergate.RELEASE_WAIT_S,
                                 )
                     except BaseException:
                         pass

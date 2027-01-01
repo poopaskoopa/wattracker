@@ -252,6 +252,7 @@ class RemoteConnection(dict):
         super().__init__(**fields)
         self.resolve_session = resolve_session
         self.sink = sink
+        self._attached = None
         # Set while the trainer is connected but not under control: the
         # monotonic time by which ``prepare_trainer`` has to be done.
         self.prepare_by: Optional[float] = None
@@ -269,6 +270,11 @@ class RemoteConnection(dict):
             raise ConnectorUnavailable("connector disconnected")
         return session
 
+    @property
+    def missed_samples(self) -> bool:
+        """Whether the connector was away, however briefly, or still is."""
+        return self.resolve_session() is not self._attached
+
     def attach(self) -> bool:
         """Point the returning connector's samples at this ride's sink.
 
@@ -279,6 +285,7 @@ class RemoteConnection(dict):
         if session is None:
             return False
         session.ble_sink = self.sink
+        self._attached = session
         return True
 
 
@@ -441,6 +448,7 @@ async def connect_sensors(
         conn.prepare_by = prepare_by
     # So the connector's ble.sample events know where to land.
     session.ble_sink = sink
+    conn._attached = session
     return conn
 
 
@@ -501,6 +509,27 @@ async def resume_ride(conn: RemoteConnection) -> "tuple[List[tuple], bool]":
         "" if still_riding else " (the connector has already ended it)",
     )
     return rows, still_riding
+
+
+async def release(
+    session, settled: bool, ride: Optional[str], timeout: float
+) -> None:
+    """Have the connector stop recording and let go of the radio.
+
+    ``settled`` says that it needs no copy of ``ride`` any longer. Otherwise it
+    uploads it.
+    """
+    params: dict = {"discard_buffer": settled}
+    if session.settles:
+        params["ride"] = ride
+        params["discard_buffer"] = settled and bool(ride)
+    await session.call("ble.release", params, timeout=timeout)
+
+
+async def settle(session, ride: str, timeout: float) -> None:
+    """As ``release``, for a ride that no longer has the radio."""
+    if session.settles:
+        await session.call("ble.settled", {"ride": ride}, timeout=timeout)
 
 
 async def disconnect_sensor(conn: RemoteConnection, address: str) -> RemoteConnection:

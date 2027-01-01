@@ -6,6 +6,8 @@ radio and the transport are simulated. It counts up by a watt a second, so a
 ride's own samples say which ones are missing.
 """
 import asyncio
+import contextlib
+import errno
 import glob
 import io
 import json
@@ -28,13 +30,16 @@ from conftest import _receive_until  # noqa: E402
 from conftest_connector import FakeRadio  # noqa: E402
 from wattracker import connectorauth, connectorhub, db, transfergate  # noqa: E402
 from wattracker import server as servermod  # noqa: E402
+from wattracker.ingest import importer  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector import buffer as buffermod  # noqa: E402
+from wattracker_connector import client as clientmod  # noqa: E402
 from wattracker_connector.client import Connector  # noqa: E402
 from wattracker_connector.handlers import ConnectorConfig  # noqa: E402
 
 WAIT = 20.0
 EARLIER = "2026-09-01T10:00:00"
+LATER = "2026-09-01T11:00:00"
 
 
 def _until(ready, what):
@@ -71,7 +76,9 @@ class Http:
             raise answer
         if isinstance(answer, bytes):
             return io.BytesIO(answer)
-        status, body = answer, b"{}"
+        status, body = answer, b"<html>no</html>"
+        if isinstance(answer, tuple):
+            status, body = answer
         if answer is None:
             response = self.client.post(
                 "/api/connector/ride", content=request.data,
@@ -88,18 +95,36 @@ class PC:
 
     def __init__(self, client, token):
         self.client = client
-        self.connector = Connector(
-            "http://testserver", token,
-            ConnectorConfig(activities_dir=None, workouts_dir=None))
-        self.state = self.connector.ble
+        self.older = False  # it does not say that it has to be told a name
+        self.boot(token)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever)
         self.thread.start()
         self.session = None
 
+    def boot(self, token):
+        self.connector = Connector(
+            "http://testserver", token,
+            ConnectorConfig(activities_dir=None, workouts_dir=None))
+        self.state = self.connector.ble
+
+    def kill(self):
+        """The process is gone, and its locks with it. Then start another."""
+        async def die():
+            if self.state.sampler is not None:
+                self.state.sampler.cancel()
+            for ride in [self.state.buffer, *getattr(self.state, "driven", [])]:
+                if ride._held is not None:
+                    ride._held.close()
+
+        self.run(die())
+        self.boot(self.connector.token)
+
     # -- what the connector takes for the websockets package
     def connect(self, url, additional_headers=None, **_kw):
         pc, lost = self, asyncio.Event()
+        if self.older:
+            additional_headers.pop("X-Wattracker-Settles", None)
 
         class Link:
             async def __aenter__(self):
@@ -330,7 +355,7 @@ def _kill(child):
 @pytest.mark.parametrize("ending", ["link lost", "server driving"])
 def test_a_connector_killed_between_two_rides_still_uploads_both(rig, ending):
     """Even if a server drove the first: it may have died without saving it."""
-    later = "2026-09-01T11:00:00"
+    later = LATER
     _kill(_other_process(ending, EARLIER, later))
     with open(max(_waiting(), key=os.path.getmtime), "a") as handle:
         handle.write("[300, nul")  # a sample it was in the middle of
@@ -357,7 +382,7 @@ def test_an_upload_that_fails_is_tried_again_after_the_next_ride(rig, failure):
     _until(lambda: rig.http.seen == [EARLIER], "the first try")
     pc.settled()
     assert _stored(rig) == {}
-    later = "2026-09-01T11:00:00"
+    later = LATER
     pc.call("ble.connect", started_at=later, name="Later", ftp=200.0)
     _until(lambda: pc.state.buffer.count >= 3, "samples")
     pc.cut()
@@ -424,6 +449,379 @@ def test_the_old_versions_ride_is_uploaded_even_if_a_new_one_starts(rig):
     rig.pc.settled()
     assert _stored(rig)[EARLIER] == [100, 110]
     assert len(_stored(rig)) == 2 and _waiting() == []
+
+
+# ----------------------------------------------- who has which ride, and when
+def _older_server(rig, monkeypatch):
+    """One that names no ride, and does not know a connector's copy again."""
+    rig.pc.older = True
+    save = importer.save_ride_record
+
+    def without_id(*args, ride_id=None, **kwargs):
+        return save(*args[:7], **kwargs)
+
+    monkeypatch.setattr(importer, "save_ride_record", without_id)
+
+
+def _offline(ws):
+    _receive_until(ws, lambda m: m.get("status") == "connector_offline",
+                   "the connector being away")
+
+
+def _stop_while_away(ws):
+    _offline(ws)
+    ws.send_json({"action": "stop"})
+    _receive_until(ws, lambda m: m.get("status") == "connector_lost",
+                   "the hand-over")
+
+
+@pytest.mark.parametrize("older_server", [False, True])
+@pytest.mark.parametrize("leave", ["stop", "close"])
+def test_a_ride_that_lost_the_radio_and_was_not_saved_is_uploaded(
+    rig, monkeypatch, leave, older_server
+):
+    """The next ride is saved. That says nothing about this one."""
+    if older_server:
+        _older_server(rig, monkeypatch)
+    pc = rig.pc
+    pc.dial()
+    with contextlib.ExitStack() as stack, _page(rig) as first:
+        _running(first)
+        start = pc.state.ride["started_at"]
+        count = pc.state.buffer.count
+        second = stack.enter_context(_page(rig))
+        _running(second)
+        pc.cut()
+        if leave == "stop":
+            _stop_while_away(first)
+        else:
+            _offline(first)
+            first.close()
+        _offline(second)
+        pc.dial()
+        _receive_until(
+            second, lambda m: m.get("status") == "connector_resumed", "the rest")
+        _stop(second)
+    _until(lambda: len(_stored(rig)) == 2, "both rides")
+    pc.settled()
+    power = _stored(rig)[start]
+    assert len(power) >= count and power == list(range(1, len(power) + 1))
+    assert _waiting() == []
+
+
+@pytest.mark.parametrize("end", ["link down", "link up"])
+def test_a_ride_that_outlives_the_one_after_it_is_stored_once(rig, end):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        start = pc.state.ride["started_at"]
+        with _page(rig) as second:
+            _running(second)
+            _stop(second)
+            # Nothing keeps its copy from being uploaded from here on.
+        if end == "link down":
+            pc.cut()
+            _stop_while_away(first)
+            pc.dial()
+        else:
+            # Its copy has come from the connector, so there is one to show.
+            _until(lambda: start in _stored(rig), "the first ride")
+            first.send_json({"action": "stop"})
+            over = _receive_until(
+                first, lambda m: m.get("status") == "finished", "the end")
+            assert over["activity_id"] is not None
+    _until(lambda: start in _stored(rig), "the first ride")
+    pc.settled()
+    assert len(_stored(rig)) == 2 and _waiting() == []
+
+
+def test_a_server_that_died_with_two_rides_saves_the_third_only(rig):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        starts = {pc.state.ride["started_at"]}
+        with _page(rig) as second:
+            _running(second)
+            starts.add(pc.state.ride["started_at"])
+            pc.cut()
+            _offline(first)
+            _offline(second)
+    transfergate.reset()  # a new process knows nothing of them
+    assert _stored(rig) == {}
+    pc.dial()
+    with _page(rig) as third:  # before the connector gives up on the second
+        _running(third)
+        _stop(third)
+    _until(lambda: len(_stored(rig)) == 3, "all three")
+    pc.settled()
+    assert starts < set(_stored(rig)) and _waiting() == []
+
+
+@pytest.mark.parametrize("end", ["stop", "quit", "kill"])
+def test_a_ride_saved_before_a_reload_is_not_uploaded_as_well(
+    rig, monkeypatch, end
+):
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0.05)
+    pc = rig.pc
+    real = connectorhub.ConnectorSession.call
+
+    async def call(self, method, *args, **kwargs):
+        if method == "ble.settled":  # a message may well get lost
+            raise connectorhub.ConnectorUnavailable("lost")
+        return await real(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(connectorhub.ConnectorSession, "call", call)
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        with _page(rig) as second:
+            _running(second)
+            first.close()
+            _until(lambda: len(_stored(rig)) == 1, "the first ride")
+            pc.cut()
+            if end != "stop":
+                pc.run(pc.state.teardown()) if end == "quit" else pc.kill()
+            _stop_while_away(second)
+    pc.dial()
+    _until(lambda: len(_stored(rig)) >= 2, "the second ride")
+    _until(lambda: _waiting() == [], "every upload")
+    pc.settled()
+    assert len(_stored(rig)) == 2
+
+
+def test_the_connector_is_told_of_a_saved_ride_without_the_radio(rig):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        with _page(rig) as second:
+            _running(second)
+            assert len(_waiting()) == 2
+            first.close()
+            _until(lambda: _waiting() == [pc.state.buffer.path], "its deletion")
+            assert pc.state.buffer.recording
+            _stop(second)
+    pc.settled()
+    assert len(_stored(rig)) == 2 and rig.http.seen == []
+
+
+@pytest.mark.parametrize("older_connector", [False, True])
+def test_a_ride_whose_release_got_lost_is_stored_once(
+    rig, monkeypatch, older_connector
+):
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0.05)
+    pc = rig.pc
+    pc.older = older_connector
+    real = connectorhub.ConnectorSession.call
+
+    async def call(self, method, *args, **kwargs):
+        if method == "ble.release":
+            raise connectorhub.ConnectorUnavailable("lost")
+        return await real(self, method, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(connectorhub.ConnectorSession, "call", call)
+        pc.dial()
+        with _page(rig) as ws:
+            _running(ws)
+            _stop(ws)
+        assert len(_stored(rig)) == 1
+        pc.cut()
+    pc.dial()
+    _until(lambda: rig.http.seen and _waiting() == [], "the upload")
+    pc.settled()
+    assert len(_stored(rig)) == 1
+
+
+@pytest.mark.parametrize("older_connector", [False, True])
+def test_a_ride_the_server_fails_to_save_is_uploaded(
+    rig, monkeypatch, older_connector
+):
+    rig.pc.older = older_connector
+    save, failures = importer.save_ride_record, [OSError("disk full")]
+
+    def failing(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(importer, "save_ride_record", failing)
+    rig.pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        start = rig.pc.state.ride["started_at"]
+        _stop(ws)
+    _until(lambda: set(_stored(rig)) == {start}, "the ride")
+
+
+@pytest.mark.parametrize("older_server", [False, True])
+def test_an_ordinary_ride_is_not_uploaded(rig, monkeypatch, older_server):
+    if older_server:
+        _older_server(rig, monkeypatch)
+    rig.pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        _stop(ws)
+    rig.pc.settled()
+    assert len(_stored(rig)) == 1
+    assert rig.http.seen == [] and _waiting() == []
+
+
+def test_a_ride_that_never_began_is_not_kept(rig):
+    blemod.bledevices.latest_power = lambda: 0
+    rig.pc.dial()
+    with _page(rig) as ws:
+        _receive_until(ws, lambda m: "elapsed" in m, "a second")
+        _until(lambda: rig.pc.state.buffer.count, "a sample")
+        _stop(ws)
+    rig.pc.settled()
+    assert _stored(rig) == {} and rig.http.seen == [] and _waiting() == []
+
+
+def test_a_stop_before_the_server_has_caught_up_loses_no_seconds(
+    rig, monkeypatch
+):
+    """The link was down between two looks at it. The server has a hole."""
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        start = pc.state.ride["started_at"]
+        monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
+        time.sleep(0.2)  # now it is in that wait
+        pc.cut()
+        count = pc.state.buffer.count
+        _until(lambda: pc.state.buffer.count > count + 5, "offline samples")
+        pc.dial()
+        _stop(ws)
+    _until(lambda: start in _stored(rig), "the ride")
+    pc.settled()
+    [power] = _stored(rig).values()
+    assert len(power) > count + 5 and power == list(range(1, len(power) + 1))
+
+
+def test_a_ride_goes_on_after_the_link_was_down_between_two_looks(
+    rig, monkeypatch
+):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        poll = servermod.RIDE_POLL_INTERVAL_S
+        monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", 1.0)
+        time.sleep(0.2)  # now it is in that wait
+        pc.cut()
+        pc.dial()
+        monkeypatch.setattr(servermod, "RIDE_POLL_INTERVAL_S", poll)
+        _receive_until(
+            ws, lambda m: m.get("status") == "connector_resumed", "the rest")
+        _until(lambda: pc.state.claimed, "the ride being driven again")
+        _stop(ws)
+    pc.settled()
+    assert len(_stored(rig)) == 1
+    assert rig.http.seen == [] and _waiting() == []
+
+
+def test_a_ride_without_the_radio_does_not_take_over_the_one_that_has_it(rig):
+    pc = rig.pc
+    pc.dial()
+    with _page(rig) as first:
+        _running(first)
+        start = pc.state.ride["started_at"]
+        count = pc.state.buffer.count
+        with _page(rig) as second:
+            _running(second)
+            pc.cut()
+            _offline(first)
+            _offline(second)
+            pc.dial()
+            over = _receive_until(
+                first, lambda m: m.get("status") in (
+                    "connector_resumed", "connector_lost"), "its end")
+            assert over["status"] == "connector_lost"
+            _receive_until(
+                second, lambda m: m.get("status") == "connector_resumed",
+                "the rest")
+            _stop(second)
+    _until(lambda: len(_stored(rig)) == 2, "both rides")
+    pc.settled()
+    power = _stored(rig)[start]
+    assert len(power) >= count and power == list(range(1, len(power) + 1))
+    assert _waiting() == []
+
+
+def test_a_ride_with_a_hole_does_not_stand_in_for_the_whole_one(
+    rig, monkeypatch
+):
+    """The server could not catch up, and saved what it had."""
+    pc = rig.pc
+
+    async def refuse(since=0):
+        raise RuntimeError("no")
+
+    pc.connector._handlers["ble.catchup"] = refuse
+    pc.dial()
+    with _page(rig) as ws:
+        _running(ws)
+        start = pc.state.ride["started_at"]
+        pc.cut()
+        _offline(ws)
+        pc.dial()
+        _receive_until(
+            ws, lambda m: m.get("status") == "connector_resumed", "the rest")
+        _stop(ws)
+    _until(lambda: start in _stored(rig), "the whole ride")
+    power = _stored(rig)[start]
+    assert power == list(range(1, len(power) + 1))
+
+
+# ---------------------------------------------------------- when it may upload
+def test_nothing_is_uploaded_while_the_radio_is_in_use(rig):
+    pc = rig.pc
+    pc.ride_offline()
+    connecting, go = threading.Event(), asyncio.Event()
+    real = blemod.bledevices.connect_sensors
+
+    async def slow(**kwargs):
+        connecting.set()
+        await go.wait()
+        return await real(**kwargs)
+
+    blemod.bledevices.connect_sensors = slow
+    connect = asyncio.run_coroutine_threadsafe(
+        pc.connector._handlers["ble.connect"](started_at=LATER, ftp=200.0),
+        pc.loop)
+    assert connecting.wait(WAIT)
+    pc.run(pc.connector._flush_buffered_ride())
+    assert rig.http.seen == []
+    pc.loop.call_soon_threadsafe(go.set)
+    connect.result(WAIT)
+
+
+def test_a_new_pairing_does_not_get_the_old_ones_uploads(rig):
+    """The address and the token are changed one after the other."""
+    pc = rig.pc
+    pc.ride_offline()
+    pc.ride_offline(LATER)
+    rig.http.held = threading.Event()
+    pc.dial()
+    _until(lambda: rig.http.seen == [EARLIER], "the upload")
+    pc.connector.token = "another"
+    rig.http.held.set()
+    pc.settled()
+    assert rig.http.seen == [EARLIER] and len(_waiting()) == 1
+
+
+def test_a_ride_that_ended_by_itself_is_uploaded_when_the_claim_runs_out(
+    rig, monkeypatch
+):
+    monkeypatch.setattr(clientmod, "CLAIM_TIMEOUT_S", 0)
+    pc = rig.pc
+    pc.ride_offline()
+    pc.run(pc.connector._abandon_unclaimed_ride())
+    _until(lambda: set(_stored(rig)) == {EARLIER}, "the ride")
 
 
 # ------------------------------------------------------------- the live ride
@@ -524,16 +922,27 @@ def test_a_ride_uploaded_again_after_a_crash_is_stored_once(rig, monkeypatch):
     assert set(_stored(rig)) == {EARLIER} and _waiting() == []
 
 
-@pytest.mark.parametrize("status", [400, 413, 422])
+def _leave_rides(rig, count):
+    """Straight to the folder: riding them would upload some on the way."""
+    for number in range(count):
+        ride = rig.pc.state.store.new_ride()
+        ride.start(f"2026-09-01T10:{number:02}:00", "Earlier", 200.0, None)
+        ride.append(number + 1, 90.0, 140)
+        ride.finish()
+
+
+_REFUSAL = b'{"error": "ride is too long"}'
+
+
+@pytest.mark.parametrize("status", [400, 413])
 def test_a_ride_the_server_rejects_is_kept_out_of_the_way(rig, status):
-    later = "2026-09-01T11:00:00"
     rig.pc.ride_offline()
-    rig.pc.ride_offline(later)
-    rig.http.answers = [status]
+    rig.pc.ride_offline(LATER)
+    rig.http.answers = [(status, _REFUSAL)]
     rig.pc.dial()
-    _until(lambda: later in _stored(rig), "the later ride")
+    _until(lambda: LATER in _stored(rig), "the later ride")
     rig.pc.settled()
-    assert set(_stored(rig)) == {later} and _waiting() == []
+    assert set(_stored(rig)) == {LATER} and _waiting() == []
     [kept] = _rejected()
     with open(kept) as handle:
         assert json.loads(handle.readline())["started_at"] == EARLIER
@@ -541,7 +950,34 @@ def test_a_ride_the_server_rejects_is_kept_out_of_the_way(rig, status):
     rig.pc.cut()
     rig.pc.dial()
     rig.pc.settled()
-    assert rig.http.seen == [EARLIER, later]
+    assert rig.http.seen == [EARLIER, LATER]
+
+
+@pytest.mark.parametrize("answer", [
+    413, (413, b'{"errors": ["too large"]}'), (400, b"[]"), 422], ids=str)
+def test_what_a_proxy_says_rejects_no_ride(rig, answer):
+    rides = 12
+    _leave_rides(rig, rides)
+    rig.http.answers = [answer] * rides
+    rig.pc.dial()
+    _until(lambda: len(rig.http.seen) == rides, "every try")
+    rig.pc.settled()
+    assert len(_waiting()) == rides and _rejected() == []
+    rig.pc.cut()
+    rig.pc.dial()
+    _until(lambda: len(_stored(rig)) == rides, "every ride")
+
+
+def test_rejected_rides_are_never_deleted_but_take_up_room(rig, monkeypatch):
+    rides = 12
+    monkeypatch.setattr(buffermod, "MAX_RIDES", rides)
+    _leave_rides(rig, rides)
+    rig.http.answers = [(400, _REFUSAL)] * rides
+    rig.pc.dial()
+    _until(lambda: len(rig.http.seen) == rides, "every try")
+    rig.pc.settled()
+    assert len(_rejected()) == rides and _waiting() == []
+    assert not rig.pc.state.store.has_room()
 
 
 @pytest.mark.parametrize("status", [401, 503])
@@ -579,7 +1015,7 @@ def test_a_damaged_file_keeps_no_other_ride_waiting(rig):
 def test_a_ride_with_no_room_left_drops_no_other_and_says_so(rig, monkeypatch):
     monkeypatch.setattr(buffermod, "MAX_RIDES", 2)
     pc = rig.pc
-    later = "2026-09-01T11:00:00"
+    later = LATER
     pc.ride_offline()
     pc.ride_offline(later)
     rig.http.answers = [503]
@@ -599,22 +1035,67 @@ def test_a_ride_with_no_room_left_drops_no_other_and_says_so(rig, monkeypatch):
         assert _running(ws)["warnings"] == [] and len(_waiting()) == 1
 
 
-def test_only_the_newest_rejected_rides_are_kept_and_the_log_says_so(
-    tmp_path, monkeypatch, caplog
+def test_a_file_left_empty_by_a_kill_is_deleted_once_it_is_old(rig):
+    os.makedirs(_folder(), exist_ok=True)
+    for name, age in {"ride-old.jsonl": 3600, "ride-new.jsonl": 0}.items():
+        path = os.path.join(_folder(), name)
+        open(path, "w").close()
+        os.utime(path, (time.time() - age,) * 2)
+    rig.pc.dial()
+    rig.pc.settled()
+    # The new one may be a ride another process is about to begin.
+    assert [os.path.basename(path) for path in _waiting()] == ["ride-new.jsonl"]
+    assert rig.http.seen == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NTFS has locks")
+def test_without_file_locks_a_ride_still_growing_is_left_alone(
+    rig, monkeypatch
 ):
-    monkeypatch.setattr(buffermod, "MAX_REJECTED", 2)
-    for number in range(3):
-        ride = buffermod.RideBuffer(str(tmp_path / f"ride-{number}.jsonl"))
-        ride.start(EARLIER, "Ride", 200.0, None)
-        ride.append(power=100)
-        ride.finish()
-        os.utime(ride.path, (1000 + number, 1000 + number))
-        ride.set_aside("no")
-    assert sorted(name[:6] for name in os.listdir(tmp_path)
-                  if name.endswith(".rejected")) == [
-        "ride-1", "ride-2"]
-    assert "deleting the rejected ride" in caplog.text
-    assert "ride-0.jsonl" in caplog.text
+    def unsupported(_fd, _how):
+        raise OSError(errno.ENOTSUP, "no locks here")
+
+    monkeypatch.setattr(buffermod.fcntl, "flock", unsupported)
+    child = _other_process("server driving", EARLIER)
+    [other] = _waiting()
+    try:
+        rig.pc.ride_offline(LATER)  # its own it knows all about
+        rig.pc.dial()
+        _until(lambda: set(_stored(rig)) == {LATER}, "its own ride")
+        rig.pc.settled()
+        assert rig.http.seen == [LATER] and _waiting() == [other]
+    finally:
+        _kill(child)
+    os.utime(other, (time.time() - 3600,) * 2)
+    rig.pc.cut()
+    rig.pc.dial()
+    _until(lambda: set(_stored(rig)) == {EARLIER, LATER}, "the other ride")
+
+
+@pytest.mark.parametrize("older_server", [False, True])
+def test_a_saved_ride_that_cannot_be_deleted_is_not_uploaded(
+    rig, monkeypatch, older_server
+):
+    """Windows deletes no file that somebody, a virus scanner say, has open."""
+    if older_server:
+        _older_server(rig, monkeypatch)
+
+    def busy(path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "in use", path)
+
+    rig.pc.dial()
+    with monkeypatch.context() as patch:
+        patch.setattr(buffermod.os, "unlink", busy)
+        with _page(rig) as ws:
+            _running(ws)
+            _stop(ws)
+        rig.pc.settled()
+        assert len(_waiting()) == 1
+    rig.pc.cut()
+    rig.pc.dial()
+    rig.pc.settled()
+    assert len(_stored(rig)) == 1
+    assert rig.http.seen == [] and _waiting() == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the folder's ACL covers the files")

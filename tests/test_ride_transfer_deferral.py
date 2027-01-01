@@ -916,6 +916,8 @@ def test_a_ride_that_has_the_radio_is_not_asked_to_let_go(monkeypatch):
     asked = []
 
     class Session:
+        settles = False
+
         async def call(self, method, params, timeout):
             asked.append(params["discard_buffer"])
 
@@ -939,6 +941,43 @@ def test_a_ride_that_has_the_radio_is_not_asked_to_let_go(monkeypatch):
         assert asked == [False] and not transfergate.is_recording(1)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("end", ["released", "connected late"])
+@pytest.mark.parametrize("settles", [True, False])
+def test_a_connector_asked_again_is_told_which_ride(monkeypatch, end, settles):
+    asked = []
+
+    class Session:
+        async def call(self, method, params, timeout):
+            asked.append(params)
+
+    session = Session()
+    session.settles = settles
+    monkeypatch.setattr(connectorhub, "get", lambda uid: session)
+    monkeypatch.setattr(transfergate, "UNCONFIRMED_MAX_S", 0.02)
+
+    async def scenario():
+        ride = transfergate.RideHold()
+        ride.ride = "2026-09-01T10:00:00"
+        await ride.acquire(1)
+        if end == "released":
+            # The release went unanswered, and the ride is saved.
+            ride.still_recording = ride.settled = True
+            ride.release()
+        else:
+            with pytest.raises(rpc.ConnectorTimeout):
+                with ride.connecting() as ended:
+                    raise rpc.ConnectorTimeout("late")
+            ride.still_recording = False
+            ride.release()
+            ended({"result": {}})
+        transfergate.connector_ready(1)
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    named = {"ride": "2026-09-01T10:00:00"} if settles else {}
+    assert asked[0] == {"discard_buffer": True, **named}
 
 
 def test_no_answer_counts_while_a_connect_is_unanswered():
