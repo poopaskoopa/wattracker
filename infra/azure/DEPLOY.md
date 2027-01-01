@@ -136,7 +136,8 @@ because the file may already name the new image.
 
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
-digest only from a successful `cloud-publish.yml` run for current `main`,
+digest only from the log of a successful `cloud-publish.yml` run for current
+`main` (if that log has expired, it says how to publish `main` again),
 updates both image parameters atomically, runs Azure `validate` before
 `create`, and then checks the running commit with `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
@@ -167,6 +168,39 @@ list or object, a statement over several lines, and hidden characters. The error
 names the setting or the kind of syntax and the line, never the contents. Nothing
 is changed, and neither GitHub, Azure nor the app is contacted.
 
+### Deployment record and drift issue
+
+After a deployment, once the read app reports the expected commit,
+`deploy_cloud.py` records it as a GitHub Deployment in the `cloud-production`
+environment. The repository is public, so the record holds only two commits: the
+running image and the checkout whose template was deployed. If recording fails,
+the deployment and its pins stand, and the script prints the command to retry. It
+prints the same command when the running commit could not be confirmed.
+
+`.github/workflows/cloud-deploy-drift.yml` reads the newest successful record
+daily and keeps one tracking issue open while `main` has undeployed changes to
+the code the cloud image imports, its build inputs, or the deployable files in
+`infra/azure`. It closes the issue once the record is current. The deployment
+command in the issue includes `--always-deploy`: the pins in your parameter file
+can already name the current image while an older one is recorded, and without the
+option the script would then stop without deploying.
+
+The check sees records, not Azure. **A deployment made by hand with raw `az` is
+invisible until you record it**, and so was every deployment made before this
+existed. Record what is running now, without touching Azure:
+
+```sh
+.venv/bin/python scripts/deploy_cloud.py --record-only
+```
+
+It asks the address in `WATTRACKER_CLOUD_READ_ENDPOINT`, so set that to the custom
+domain if ingress is restricted to Cloudflare.
+
+Add `--template-commit FULL_COMMIT_SHA` only if you know which commit's template
+was last deployed. It cannot be read back, and without it template drift is not
+checked until the next scripted deployment. The budget-hook Function is published
+separately, so neither the record nor the issue covers it.
+
 ### Check the image by hand
 
 Before `az deployment group create`, run the read-only drift check against the
@@ -178,8 +212,12 @@ python scripts/check_cloud_image_drift.py infra/azure/main.local.bicepparam \
   --deployment-commit "$DEPLOYMENT_COMMIT"
 ```
 
-The checker resolves the full digest through successful `main` publishing runs
-and reports the published commit, current `main` commit, run ID, and how many
+The checker follows the digest in GHCR (anonymously) to the build provenance
+attached to the image, which names the publishing run and commit. It then
+confirms with GitHub that this exact run attempt was a successful
+`cloud-publish.yml` run on `main` for the same commit. It does not read run
+logs, which expire after 90 days, so a pin keeps resolving for as long as
+GitHub keeps the run's record. Provenance is not a signature check. It reports the published commit, current `main` commit, run ID, and how many
 commits `main` is ahead or behind. A nonzero `main ahead` count means the
 deployment would still succeed but would deliberately run an older image;
 review and choose the image deliberately. The command returns success when the
@@ -214,7 +252,8 @@ application/vnd.oci.image.index.v1+json
 That is expected, and the `unknown/unknown` entry is the attestation rather
 than a broken platform — a runtime selects `linux/amd64` and ignores it. Pin
 the **index** digest (the one the run Summary prints), which is what cosign
-signed and what the verify command above checks.
+signed and what the verify command above checks. The drift check depends on that
+attestation, so an image published without provenance does not resolve.
 
 Confirm the digest actually pulls on Container Apps before completing a
 deployment with it. If a pull path ever rejects the attestation-bearing index,
