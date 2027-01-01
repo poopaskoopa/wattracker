@@ -477,14 +477,63 @@ enum ZoneStyle {
     }
 }
 
+/// The one reader and writer of the ride start times the server publishes,
+/// shared by every screen that shows one. Reads what Android's
+/// `PublishedTime.kt` reads, so both apps show a ride at the same time.
+enum PublishedTime {
+    /// `value` as an instant, or nil when it is not a published timestamp.
+    ///
+    /// A time without an offset is UTC: the server writes those from UTC
+    /// datetimes, with up to six fractional digits. Nothing else is guessed
+    /// at. A bare date in particular is a day, not an instant, and must never
+    /// be moved by a time zone, so it is refused.
+    static func instant(_ value: String?) -> Date? {
+        let pattern = #/
+            (\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})
+            (?: :(\d{2}) (?: \.(\d{0,9}) )? )?
+            ( [Zz] | ([+\-])(\d{2}):(\d{2}) )?
+        /#.asciiOnlyDigits()
+        guard let match = value?.wholeMatch(of: pattern)?.output else { return nil }
+        let parts = DateComponents(
+            year: Int(match.1), month: Int(match.2), day: Int(match.3),
+            hour: Int(match.4), minute: Int(match.5), second: match.6.flatMap { Int($0) } ?? 0
+        )
+        // `date(from:)` alone would roll 30 February over into March.
+        guard parts.isValidDate(in: DateTicks.calendar),
+              let date = DateTicks.calendar.date(from: parts) else { return nil }
+        var offset = 0
+        if let sign = match.9, let hours = match.10.flatMap({ Int($0) }),
+           let minutes = match.11.flatMap({ Int($0) }) {
+            offset = hours * 3_600 + minutes * 60
+            guard minutes < 60, offset <= 18 * 3_600 else { return nil }
+            if sign == "-" { offset = -offset }
+        }
+        let fraction = match.7.flatMap { Double("0.\($0)") } ?? 0
+        return date.addingTimeInterval(fraction - Double(offset))
+    }
+
+    /// `value` as the rider's own date and time of day, or nil when it is not
+    /// a published timestamp. The zone and calendar are parameters for tests.
+    static func text(
+        _ value: String?,
+        timeZone: TimeZone = .autoupdatingCurrent,
+        calendar: Calendar = .autoupdatingCurrent,
+        locale: Locale = .autoupdatingCurrent
+    ) -> String? {
+        instant(value).map {
+            Date.FormatStyle(
+                date: .abbreviated, time: .shortened,
+                locale: locale, calendar: calendar, timeZone: timeZone
+            ).format($0)
+        }
+    }
+}
+
 enum RideFormatting {
-    static func date(_ value: String?) -> String {
+    static func date(_ value: String?, timeZone: TimeZone = .autoupdatingCurrent) -> String {
         guard let value else { return "Unknown date" }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let parsed = fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-        guard let parsed else { return value.replacingOccurrences(of: "T", with: " ") }
-        return parsed.formatted(date: .abbreviated, time: .shortened)
+        return PublishedTime.text(value, timeZone: timeZone)
+            ?? value.replacingOccurrences(of: "T", with: " ")
     }
 
     static func relative(_ date: Date) -> String {

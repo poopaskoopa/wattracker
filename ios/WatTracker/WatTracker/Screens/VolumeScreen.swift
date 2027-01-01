@@ -297,16 +297,44 @@ private struct VolumeChartPoint: Identifiable {
     var id: Date { weekStart }
 }
 
-private struct VolumeChart: View {
+struct VolumeChart: View {
     let weeks: [VolumeWeek]
     let metric: VolumeMetric
 
     private var points: [VolumeChartPoint] {
         weeks.compactMap { week in
-            guard let date = VolumeFormat.date(week.weekStart) else { return nil }
+            guard let date = DashboardData.date(week.weekStart) else { return nil }
             return VolumeChartPoint(
                 weekStart: date,
                 value: metric.value(from: week)
+            )
+        }
+    }
+
+    /// What VoiceOver reads for a volume chart: each week, or at most `limit`
+    /// runs of them when there are more.
+    static func spoken(
+        _ weeks: [VolumeWeek], metric: VolumeMetric, limit: Int = 13, locale: Locale = .current
+    ) -> [SpokenSpan] {
+        let dated = weeks.compactMap { week in
+            DashboardData.date(week.weekStart).map { (start: $0, value: metric.value(from: week)) }
+        }
+        return SpokenSpan.runs(dated, limit: limit).compactMap { run in
+            guard let first = run.first, let last = run.last,
+                  let days = DateTicks.domain(of: [first.start, last.start], barDays: 7)
+            else { return nil }
+            func text(_ value: Double) -> String { VolumeFormat.value(value, metric: metric) }
+            let name = DateTicks.spoken(first.start, locale: locale)
+            guard run.count > 1 else {
+                return SpokenSpan(days: days, label: "Week of " + name, value: text(first.value))
+            }
+            let values = run.map(\.value)
+            let low = text(values.min() ?? 0), high = text(values.max() ?? 0)
+            return SpokenSpan(
+                days: days,
+                label: "Weeks of \(name) to \(DateTicks.spoken(last.start, locale: locale))",
+                value: "\(text(values.reduce(0, +))) in total, "
+                    + (low == high ? low : "\(low) to \(high)") + " a week"
             )
         }
     }
@@ -321,6 +349,8 @@ private struct VolumeChart: View {
             EmptyChart(message: "No weeks in this range")
         } else {
             let weekStarts = points.map(\.weekStart)
+            let label = "\(metric.title) by week"
+                + (average.map { ", average \(VolumeFormat.value($0, metric: metric))" } ?? "")
             let domain = DateTicks.domain(of: weekStarts, barDays: 7)
                 ?? .distantPast ... .distantFuture
             Chart {
@@ -350,9 +380,16 @@ private struct VolumeChart: View {
             .chartYAxisLabel { AxisTitle(metric.unit) }
             .chartXScale(domain: domain)
             .fittedXAxis { DateTicks.weekTicks(for: weekStarts, plotWidth: $0, measure: $1) }
+            .spokenSpans(Self.spoken(weeks, metric: metric), in: domain, label: label,
+                         identifier: "volume-chart", audioGraph: DayAudioGraph(
+                title: metric.title, unit: metric.unit,
+                series: [.init(
+                    name: metric.title, isContinuous: false,
+                    points: points.map { (day: $0.weekStart, value: $0.value) }
+                )]
+            ))
             .chartYAxis { gridYAxis() }
             .frame(minHeight: 230)
-            .accessibilityIdentifier("volume-chart")
         }
     }
 }
@@ -378,16 +415,6 @@ private struct VolumePeriodSummaryRow: View {
 }
 
 private enum VolumeFormat {
-    static func date(_ value: String?) -> Date? {
-        guard let value else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: value)
-    }
-
     static func value(_ value: Double, metric: VolumeMetric) -> String {
         let decimals = metric == .hours || metric == .distanceKm ? 1 : 0
         let format = decimals == 0 ? "%.0f" : "%.1f"

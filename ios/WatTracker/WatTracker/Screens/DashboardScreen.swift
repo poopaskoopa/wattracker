@@ -394,6 +394,36 @@ struct DashboardData: Sendable, Equatable {
         }
     }
 
+    /// What VoiceOver reads for a load chart: at most `limit` spans of days,
+    /// each with its training stress and where the three lines go.
+    static func spoken(
+        _ points: [DatedLoadPoint], limit: Int = 8, locale: Locale = .current
+    ) -> [SpokenSpan] {
+        let dated = points.filter { $0.date != nil }
+        return SpokenSpan.runs(dated, limit: limit).compactMap { span in
+            guard let first = span.first?.date, let last = span.last?.date,
+                  let days = DateTicks.domain(of: [first, last]) else { return nil }
+            func line(_ name: String, _ key: KeyPath<LoadPoint, Double?>) -> String? {
+                let values = span.compactMap { $0.point[keyPath: key] }.filter(\.isFinite)
+                guard let from = values.first, let to = values.last else { return nil }
+                let ends = [number(from), number(to)]
+                return name + " " + (ends[0] == ends[1] ? ends[0] : ends.joined(separator: " to "))
+            }
+            let stress = tssBars(Array(span)).reduce(0) { $0 + $1.tss }
+            return SpokenSpan(
+                days: days,
+                label: first == last
+                    ? DateTicks.spoken(first, locale: locale)
+                    : DateTicks.spoken(first, locale: locale) + " to "
+                        + DateTicks.spoken(last, locale: locale),
+                value: [
+                    "TSS " + number(stress) + (span.count > 1 ? " in total" : ""),
+                    line("CTL", \.ctl), line("ATL", \.atl), line("TSB", \.tsb),
+                ].compactMap { $0 }.joined(separator: ", ")
+            )
+        }
+    }
+
     /// Parse both the date-only load-point wire value and the timestamp shape
     /// used by the other cloud collections.
     static func date(_ value: String?) -> Date? {
@@ -511,8 +541,8 @@ struct RecentRideLine: Equatable {
     let detail: String
     let load: String
 
-    init(_ summary: ActivitySummary) {
-        date = RideFormatting.date(summary.startTime)
+    init(_ summary: ActivitySummary, timeZone: TimeZone = .autoupdatingCurrent) {
+        date = RideFormatting.date(summary.startTime, timeZone: timeZone)
         detail = RideFormatting.duration(summary.durationS)
             + " · " + RideFormatting.distance(summary.distanceM)
         var parts: [String] = []
@@ -599,7 +629,7 @@ struct LoadSeriesPoint: Identifiable {
     }
 }
 
-private struct LoadChart: View {
+struct LoadChart: View {
     let points: [DatedLoadPoint]
     @Binding var window: LoadWindow
 
@@ -679,8 +709,20 @@ private struct LoadChart: View {
         // By the days drawn, not the window asked for: a new rider's year may
         // hold a fortnight.
         .fittedXAxis { DateTicks.ticks(for: dates, plotWidth: $0, measure: $1) }
+        .spokenSpans(DashboardData.spoken(points), in: domain, label: "Daily training load",
+                     identifier: "dashboard-load-chart", audioGraph: DayAudioGraph(
+            title: "Fitness / Fatigue / Form", unit: "Load",
+            series: LoadSeriesPoint.Metric.allCases.map { metric in
+                DayAudioGraph.Series(
+                    name: metric.rawValue, isContinuous: metric != .tss,
+                    points: metric == .tss
+                        ? bars.map { (day: $0.date, value: $0.tss) }
+                        : series.filter { $0.metric == metric && $0.value.isFinite }
+                            .map { (day: $0.date, value: $0.value) }
+                )
+            }
+        ))
         .frame(minHeight: 240)
-        .accessibilityIdentifier("dashboard-load-chart")
     }
 }
 

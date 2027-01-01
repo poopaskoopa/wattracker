@@ -1062,7 +1062,7 @@ private struct CalendarMetric: Identifiable {
     let value: String
 }
 
-private enum CalendarJSON {
+enum CalendarJSON {
     static func value(_ object: JSONValue, key: String) -> JSONValue? {
         object[key]
     }
@@ -1172,11 +1172,10 @@ private enum CalendarJSON {
         return dateOnly(value).map(formatter.string(from:)) ?? value
     }
 
-    static func displayDateTime(_ value: String) -> String {
-        if let date = instant(value) {
-            return date.formatted(date: .abbreviated, time: .shortened)
-        }
-        return displayDate(value)
+    static func displayDateTime(
+        _ value: String, timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        PublishedTime.text(value, timeZone: timeZone) ?? displayDate(value)
     }
 
     private static func dateOnly(_ value: String) -> Date? {
@@ -1186,14 +1185,6 @@ private enum CalendarJSON {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: value)
-    }
-
-    private static func instant(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: value)
     }
 }

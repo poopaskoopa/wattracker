@@ -261,6 +261,23 @@ extension View {
         modifier(FittedXAxis(labels: labels))
     }
 
+    /// What VoiceOver reads in place of a chart's own marks, each span where
+    /// its marks are drawn. Swift Charts names a span of marks in the device's
+    /// zone, whatever calendar or environment it is given, which puts a
+    /// date-only value a day out in the Americas.
+    ///
+    /// `label` names the chart and `domain` is its x domain. `audioGraph` is
+    /// the same data for the audio graph, which goes with the marks.
+    func spokenSpans(
+        _ spans: [SpokenSpan], in domain: ClosedRange<Date>, label: String, identifier: String,
+        audioGraph: DayAudioGraph
+    ) -> some View {
+        modifier(SpokenSpans(
+            spans: spans, domain: domain, label: label, identifier: identifier,
+            audioGraph: audioGraph
+        ))
+    }
+
     /// `fittedXAxis` for a linear scale of numbers from zero to `end`.
     func fittedXAxis(
         _ values: [Double], upTo end: Double, text: @escaping (Double) -> String
@@ -271,6 +288,124 @@ extension View {
                 position: { width * CGFloat($0 / end) }, texts: { $0.map(text) }
             )
         }
+    }
+}
+
+/// A stretch of a chart as VoiceOver reads it.
+struct SpokenSpan: Equatable {
+    /// From the start of the first day to the end of the last.
+    let days: ClosedRange<Date>
+    let label: String
+    let value: String
+
+    /// `values` in order, in at most `limit` runs of equal length. The last
+    /// run may be shorter.
+    static func runs<Value>(_ values: [Value], limit: Int) -> [ArraySlice<Value>] {
+        let size = max(1, (values.count + limit - 1) / limit)
+        return stride(from: 0, to: values.count, by: size).map {
+            values[$0..<min($0 + size, values.count)]
+        }
+    }
+}
+
+/// See `spokenSpans`.
+private struct SpokenSpans: ViewModifier {
+    let spans: [SpokenSpan]
+    let domain: ClosedRange<Date>
+    let label: String
+    let identifier: String
+    let audioGraph: DayAudioGraph
+    @State private var plot: CGRect = .zero
+
+    func body(content: Content) -> some View {
+        content
+            .chartBackground { proxy in
+                GeometryReader { geometry in
+                    let frame = proxy.plotFrame.map { geometry[$0] } ?? .zero
+                    Color.clear
+                        .onAppear { plot = frame }
+                        .onChange(of: frame) { _, frame in plot = frame }
+                }
+            }
+            .accessibilityHidden(true)
+            // Real views rather than `accessibilityChildren`, whose children did
+            // not follow `plot` once the chart was laid out.
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(spans.enumerated()), id: \.offset) { _, span in
+                        let start = position(span.days.lowerBound)
+                        Color.clear
+                            .frame(
+                                width: max(0, position(span.days.upperBound) - start),
+                                height: plot.height
+                            )
+                            .accessibilityElement()
+                            .accessibilityLabel(span.label)
+                            .accessibilityValue(span.value)
+                            .offset(x: start, y: plot.minY)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(label)
+                .accessibilityIdentifier(identifier)
+                .accessibilityChartDescriptor(audioGraph)
+            }
+    }
+
+    private func position(_ date: Date) -> CGFloat {
+        let length = domain.upperBound.timeIntervalSince(domain.lowerBound)
+        guard length > 0 else { return plot.minX }
+        return plot.minX
+            + plot.width * CGFloat(date.timeIntervalSince(domain.lowerBound) / length)
+    }
+}
+
+/// A chart of days as VoiceOver's audio graph plays it, naming days in UTC as
+/// `DateTicks` does.
+struct DayAudioGraph: AXChartDescriptorRepresentable {
+    struct Series {
+        let name: String
+        let isContinuous: Bool
+        let points: [(day: Date, value: Double)]
+    }
+
+    let title: String
+    let unit: String
+    let series: [Series]
+
+    func makeChartDescriptor() -> AXChartDescriptor {
+        let days = series.flatMap(\.points).map(\.day.timeIntervalSince1970)
+        let values = series.flatMap(\.points).map(\.value)
+        return AXChartDescriptor(
+            title: title, summary: nil,
+            xAxis: AXNumericDataAxisDescriptor(
+                title: "Date", range: (days.min() ?? 0)...(days.max() ?? 0), gridlinePositions: []
+            ) { DateTicks.spoken(Date(timeIntervalSince1970: $0)) },
+            yAxis: AXNumericDataAxisDescriptor(
+                title: unit, range: min(0, values.min() ?? 0)...max(0, values.max() ?? 0),
+                gridlinePositions: []
+            ) { DashboardData.number($0) },
+            additionalAxes: [],
+            series: series.map { series in
+                AXDataSeriesDescriptor(
+                    name: series.name, isContinuous: series.isContinuous,
+                    dataPoints: series.points.map {
+                        AXDataPoint(x: $0.day.timeIntervalSince1970, y: $0.value)
+                    }
+                )
+            }
+        )
+    }
+
+    /// The default does nothing, which would leave the last window's data.
+    func updateChartDescriptor(_ descriptor: AXChartDescriptor) {
+        let new = makeChartDescriptor()
+        descriptor.title = new.title
+        descriptor.xAxis = new.xAxis
+        descriptor.yAxis = new.yAxis
+        descriptor.series = new.series
     }
 }
 
@@ -349,6 +484,11 @@ enum DateTicks {
             weeks.sorted(), strides: [1, 2, 4, 8, 13, 26], in: domain, plotWidth: plotWidth,
             measure: measure
         ) { $0.map(style(locale).day().format) }
+    }
+
+    /// A day in full, for VoiceOver.
+    static func spoken(_ day: Date, locale: Locale = .current) -> String {
+        style(locale).day().year().format(day)
     }
 
     private static func style(_ locale: Locale) -> Date.FormatStyle {
