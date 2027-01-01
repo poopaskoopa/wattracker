@@ -203,6 +203,10 @@ to cycling equipment over BLE:
   auto-stops after a short grace period of continuous 0 W (or when segments
   finish). Completed rides are saved as activities and feed CTL/ATL/FTP.
 
+Pressing **Stop** while the sensors are still connecting calls the ride off. The
+app takes control of the trainer only after everything has connected and the
+ride is still wanted, so until then the trainer is not touched.
+
 BLE hardware support is an **optional extra** — the core app and test suite run
 without it:
 
@@ -407,6 +411,17 @@ Four things worth knowing about the exe specifically:
 Only **one connector per account** may run at a time. A second one takes over,
 and the first stops with a message saying so rather than fighting it for the
 connection.
+
+The connector has **55 seconds** to connect the sensors of a ride and take
+control of the trainer. A Bluetooth call that has not answered by then is given
+up on, and the Ride page says that Bluetooth did not answer. Wake every sensor
+before you connect, and leave out any you are not using: one that is asleep
+costs up to 20 seconds.
+
+Update the connector along with the server. Versions that differ still ride
+together, but **Stop** during connecting leaves the trainer untouched only when
+both are current. If either is older, the connector takes control of the trainer
+as it connects, and lets go of it again once it has finished.
 
 If the connector is not running, the server keeps working: pages load, plans
 generate, and the **Download .zip** / **Download .zwo** buttons still export

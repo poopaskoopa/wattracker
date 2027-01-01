@@ -326,7 +326,7 @@ def test_connect_sensors_uses_exact_selection_and_deduplicates_client(monkeypatc
             self.client = client
             self.stopped = False
 
-        async def prepare(self):
+        async def prepare(self, cancelled=None):
             pass
 
         async def async_stop(self):
@@ -547,7 +547,7 @@ def test_connect_sensors_preserves_shared_client_when_one_role_succeeds(
         def __init__(self, client):
             pass
 
-        async def prepare(self):
+        async def prepare(self, cancelled=None):
             raise RuntimeError("trainer setup failed")
 
     class FakePower(FixedPower):

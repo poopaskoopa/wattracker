@@ -23,8 +23,8 @@ import tempfile
 from contextlib import contextmanager
 from typing import Iterator, List, Optional, Tuple
 
-from .. import connectorhub
-from ..rpc import ConnectorUnavailable, RpcError
+from .. import connectorhub, transfergate
+from ..rpc import ConnectorTimeout, ConnectorUnavailable, RpcError
 from .base import ActivityFile, ActivityListing, Backend, ExportManifest
 
 log = logging.getLogger(__name__)
@@ -51,6 +51,32 @@ class RemoteBackend(Backend):
 
     def _call(self, method: str, params: Optional[dict] = None, **kw):
         return connectorhub.require(self.user_id).call_sync(method, params, **kw)
+
+    def check_transfers(self) -> None:
+        if transfergate.defer_if_recording(self.user_id):
+            raise transfergate.TransferDeferred("a ride is being recorded")
+
+    def _transfer(self, method: str, params: dict, timeout: float):
+        """A call that can occupy the connector, so never during a ride.
+
+        One that fails while a ride is starting or running is deferred as well.
+        The ride may have cut it off, so it says nothing about the file.
+        """
+        transfer = transfergate.admit(self.user_id)
+        sending = False
+        try:
+            return self._call(
+                method, params, timeout=timeout, on_late=transfer.settle
+            )
+        except ConnectorUnavailable as exc:
+            # We stopped waiting, but the connector has not stopped sending.
+            sending = isinstance(exc, ConnectorTimeout)
+            if transfergate.defer_if_recording(self.user_id):
+                raise transfergate.TransferDeferred(str(exc)) from exc
+            raise
+        finally:
+            if not sending:
+                transfer.settle()
 
     # ----------------------------------------------------- discovery
 
@@ -145,7 +171,7 @@ class RemoteBackend(Backend):
     # ---------------------------------------------- activity files
 
     def list_activities(self, directory: Optional[str] = None) -> ActivityListing:
-        result = self._call(
+        result = self._transfer(
             "activities.list", {"directory": directory}, timeout=_LIST_TIMEOUT_S
         ) or {}
         files = []
@@ -180,7 +206,7 @@ class RemoteBackend(Backend):
     @contextmanager
     def readable_activity(self, path: str) -> Iterator[str]:
         """Fetch the file's bytes and hand the parser a temporary local copy."""
-        result = self._call(
+        result = self._transfer(
             "activities.read",
             {"path": path, "directory": getattr(self, "_listed_dir", None)},
             timeout=_READ_TIMEOUT_S,

@@ -188,6 +188,9 @@ def isolated_env(tmp_path, monkeypatch):
     if _server is not None:
         _server.reset_auto_work_limits()
         _server.reset_scan_status()
+        _server.transfergate.reset()
+        _server.importer._stalled_files.clear()
+        _server.importer._scan_cursors.clear()
     yield
     # Nothing this fixture sets is scoped to a thread: WATTRACKER_DB and
     # WATTRACKER_DATA_DIR are process-global, and a rescan re-reads both on
