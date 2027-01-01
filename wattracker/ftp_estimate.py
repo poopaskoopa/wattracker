@@ -730,15 +730,16 @@ def hr_efficiency_signal(
                       f"holding{notes}.", rides=total, agreeing=agreeing)
 
     def _after_drift(rides, offset: float, move: float) -> tuple:
-        """(bpm offset left, final shift, nudge, drift or None): ``move`` capped
-        and adjusted for these rides' HR drift. The offset shrinks or grows in
-        step with the move."""
+        """(change in bpm offset, nudge, final shift, drift or None): ``move``
+        capped and adjusted for these rides' HR drift. The offset shrinks or
+        grows in step with the move. Both changes are exactly 0 when drift
+        adjusts nothing, so adding them cannot move a value off a threshold."""
         # Capped before the nudge too: drift never makes up for the part of a
         # move the cap took off.
         capped = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, move))
         recent = [(r[2], _discount(r)) for r in rides if r[2] is not None]
         if not base_dec or not recent:
-            return offset, capped, 0.0, None
+            return 0.0, 0.0, capped, None
         # Heat or illness raises drift too, so an anomalous ride's drift is
         # discounted like its heart rate. The mean alone would not do it: with
         # only anomalous rides the discount cancels out, so the nudge is also
@@ -752,7 +753,7 @@ def hr_efficiency_signal(
         if (move + nudge) * move < 0:
             nudge = -move
         final = max(-HR_MAX_SHIFT, min(HR_MAX_SHIFT, capped + nudge))
-        return offset * (1.0 + nudge / move), final, nudge, drift
+        return offset * (nudge / move), nudge, final, drift
 
     dec_note = ""
     # Drift adjusts the size of a move heart rate already points to; it never
@@ -761,8 +762,8 @@ def hr_efficiency_signal(
     # also for the clean rides on their own drift, and with enough of them
     # still pointing that way.
     if shift != 0:
-        left_resid, final, _, drift = _after_drift(kept, mean_resid, shift)
-        clean_left, clean_final, clean_nudge, clean_drift = _after_drift(
+        resid_nudge, _, final, drift = _after_drift(kept, mean_resid, shift)
+        clean_resid_nudge, clean_nudge, clean_final, clean_drift = _after_drift(
             supporting, clean_resid, clean_shift)
 
         def _drift_note(value: Optional[float], where: str) -> str:
@@ -779,7 +780,7 @@ def hr_efficiency_signal(
         clean_note = _drift_note(clean_drift, "those rides")
 
         def _still_points(r) -> bool:
-            resid = r[3] + clean_left - clean_resid
+            resid = r[3] + clean_resid_nudge
             move = r[4] + clean_nudge
             return (_points(r) and abs(resid) >= HR_POINT_MIN_BPM
                     and resid * mean_resid > 0 and move * shift > 0
@@ -788,10 +789,10 @@ def hr_efficiency_signal(
         less_more = "less" if shift < 0 else "more"
         agreeing = sum(1 for r in supporting if _still_points(r))
         held = None
-        if abs(left_resid) < HR_NEUTRAL_BPM or abs(final) < min_shift:
+        if abs(mean_resid + resid_nudge) < HR_NEUTRAL_BPM or abs(final) < min_shift:
             held = (f"with {less_more} HR drift on long steady rides that is "
                     f"too small to count")
-        elif (abs(clean_left) < HR_NEUTRAL_BPM
+        elif (abs(clean_resid + clean_resid_nudge) < HR_NEUTRAL_BPM
               or abs(clean_final) < min_shift):
             held = (f"with {less_more} HR drift on long steady rides that is "
                     f"too small to count on the {clean} rides with normal "

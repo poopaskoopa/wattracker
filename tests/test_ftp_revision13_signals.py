@@ -723,6 +723,31 @@ def test_an_anomalous_rides_own_drift_does_not_stand_in_for_the_clean_rides():
     assert "on the 2 rides with normal heart rate" in _hr(est).reason
 
 
+def _minutes(ride, minutes):
+    """The ride's first ``minutes``; under 45 are too short to show drift."""
+    n = minutes * 60
+    return dataclasses.replace(ride, duration_s=n, power=ride.power[:n],
+                               heartrate=ride.heartrate[:n],
+                               cadence=ride.cadence[:n])
+
+
+@pytest.mark.parametrize("before,recent", [
+    pytest.param(40, 40, id="no drift data"),
+    pytest.param(40, 60, id="none before"),
+    pytest.param(60, 40, id="none recent"),
+    pytest.param(60, 60, id="same drift"),
+])
+def test_a_vote_at_the_threshold_stands_when_drift_changes_nothing(before, recent):
+    """Exactly 0.5 bpm up is a vote, and with nothing to adjust for rounding
+    must not take it away."""
+    rides = [_minutes(_r(18, 140, 120), before), _minutes(_r(19, 190, 140), before)]
+    rides += [_minutes(_r(1, 165, 130.5, 8), recent),
+              _minutes(_r(2, 165, 132.8, 8), recent)]
+    est = _estimate(rides)
+    assert _hr(est).agreeing == 2 and "drift" not in _hr(est).reason
+    assert est.direction == "down" and est.proposed_ftp == 233
+
+
 def test_drift_can_leave_watts_per_heartbeat_too_small_to_count():
     """Still over 1 bpm higher, but on 4 W more that is under 0.3%."""
     base = _DIRECTION_BASE["matched power"]
