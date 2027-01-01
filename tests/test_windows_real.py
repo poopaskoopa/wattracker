@@ -20,6 +20,7 @@ Windows, it calls no mock, and it exists to catch the class of error a mock
 cannot, because a mock is the belief being tested.
 """
 
+import getpass
 import os
 import subprocess
 import sys
@@ -121,6 +122,103 @@ def test_a_path_carrying_a_foreign_ace_is_reset(tmp_path):
     }
 
     assert config._acl_needs_reset(config._icacls_path(), target, spawn) is True
+
+
+# ----------------------------------------------- restricted once per file (#560)
+
+
+@pytest.fixture()
+def spawned(monkeypatch):
+    """Every command config starts, which still runs for real."""
+    seen = []
+    run = subprocess.run
+
+    def record(argv, *args, **kwargs):
+        seen.append(argv)
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(config.subprocess, "run", record)
+    return seen
+
+
+def test_the_file_id_survives_use_and_changes_on_recreation(tmp_path):
+    """NTFS hands the old creation time back to a name recreated at once, so
+    the file ID is what has to differ."""
+    path = str(tmp_path / "config.json")
+    open(path, "w").close()
+    first = config._file_identity(path)
+    assert first is not None
+
+    _icacls(path, "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("{}")
+    assert config._file_identity(path) == first
+
+    for _ in range(20):
+        os.remove(path)
+        open(path, "w").close()
+        again = config._file_identity(path)
+        assert again is not None and again[1] != first[1]
+        first = again
+
+
+@pytest.mark.parametrize("name", ["config.json", "ライド.json"])
+def test_the_second_restriction_starts_no_process(tmp_path, spawned, name):
+    path = str(tmp_path / name)
+    open(path, "w").close()
+
+    config._restrict(path, 0o600, once=True)
+    assert spawned
+    del spawned[:]
+    config._restrict(path, 0o600, once=True)
+
+    assert spawned == []
+
+
+def test_a_file_moved_in_later_is_restricted_again(tmp_path, spawned):
+    """A move keeps the ACL of the place it came from."""
+    path = str(tmp_path / "config.json")
+    open(path, "w").close()
+    config._restrict(path, 0o600, once=True)
+
+    incoming = str(tmp_path / "incoming.json")
+    open(incoming, "w").close()
+    _icacls(incoming, "/grant", f"{USERS_SID}:(R)")
+    os.replace(incoming, path)
+    assert _names_the_path(path), "setup failed: the move dropped the ace"
+
+    config._restrict(path, 0o600, once=True)
+
+    assert not _names_the_path(path)
+
+
+def test_the_database_and_its_sidecars_stay_owner_only(
+    tmp_path, monkeypatch, spawned
+):
+    """-wal and -shm appear after the folder was restricted, and come back new
+    on each connection, so the folder's inheritance has to cover them."""
+    from wattracker import db
+
+    monkeypatch.delenv("WATTRACKER_DB")
+    _icacls(str(tmp_path / "data"), "/grant", f"{USERS_SID}:(OI)(CI)(R)")
+    db.init_db()
+    db.connect().close()
+    live = config.db_path()
+    del spawned[:]
+
+    for _ in range(3):
+        conn = db.connect()
+        try:
+            conn.execute("SELECT count(*) FROM users").fetchone()
+            conn.execute("PRAGMA user_version = %d" % db.SCHEMA_VERSION)
+            for path in (live, live + "-wal", live + "-shm"):
+                assert os.path.exists(path)
+                assert not _names_the_path(path)
+        finally:
+            conn.close()
+
+    # The helpers above use icacls too; only config's own argv lists count.
+    assert [a for a in spawned if "/grant:r" in a] == []
 
 
 # ----------------------------------------------------------------- the DPAPI

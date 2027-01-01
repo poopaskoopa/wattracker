@@ -665,7 +665,7 @@ def test_failed_snapshot_leaves_nothing_behind(monkeypatch):
     def fail(*args):
         raise OSError("simulated")
 
-    monkeypatch.setattr(backup, "_restrict", lambda path, mode: None)
+    monkeypatch.setattr(backup, "_restrict", lambda path, mode, **kwargs: None)
     monkeypatch.setattr(backup.os, "rename", fail)
     with pytest.raises(OSError, match="simulated"):
         backup.create_backup("manual")

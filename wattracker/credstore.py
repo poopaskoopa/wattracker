@@ -146,7 +146,7 @@ def _install_key(*, create: bool = True) -> bytes:
     # Self-heal file permissions for installs created before storage
     # hardening. On Windows this is only relevant to legacy reads; no new
     # file-backed credential is ever created there.
-    config._restrict(path, 0o600)
+    config._restrict(path, 0o600, once=True)
     with open(path, "rb") as f:
         key = f.read()
     if len(key) != 32:

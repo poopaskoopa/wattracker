@@ -19,7 +19,7 @@ import zlib
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 from .config import db_path
-from .config import _restrict
+from .config import _is_restricted, _restrict
 from .paths import safe_zwift_id
 from .timeutil import (
     local_today,
@@ -43,7 +43,7 @@ def _restrict_db_files(path: str) -> None:
     support either (some network mounts) must not crash the app.
     """
     for p in (path, path + "-wal", path + "-shm"):
-        _restrict(p, 0o600, is_dir=False)
+        _restrict(p, 0o600, is_dir=False, once=True)
 
 # In-app rides are named "Ride <ISO date> <workout name>" (ble/runner.py);
 # imported rows carry the .fit file's basename. The distinction is what tells
@@ -1034,6 +1034,12 @@ def connect(
         if durable:
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA fullfsync=ON")
+    if os.name == "nt" and not path and _is_restricted(os.path.dirname(target)):
+        # The data dir's ACL covers a database created in it, but not one moved
+        # in from elsewhere while the app runs: a move keeps the old ACL. Left
+        # to init_db where the folder is not restricted (WATTRACKER_DB, or every
+        # grant refused), because each connection would pay for a full retry.
+        _restrict(target, 0o600, is_dir=False, once=True)
     return conn
 
 

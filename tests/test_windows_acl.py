@@ -25,6 +25,7 @@ import logging
 import ntpath
 import os
 import subprocess
+import types
 
 import pytest
 
@@ -960,3 +961,425 @@ def test_windows_probe_resets_a_non_ascii_path_without_probing(
 
     assert _probes(calls) == []  # not probed: the answer could not be read
     assert len(_resets(calls)) == 1
+
+
+# ------------------------------------------------- once per file per process
+#
+# One /races page used to start 1024 icacls processes, because every connection
+# and config load restricted the same paths again. ``once=True`` skips a path
+# only while it still names the file that was fully restricted. Everything else
+# must restrict again: a new file, a failed attempt, a path it cannot identify.
+
+
+@pytest.fixture()
+def nt_data_dir(tmp_path, monkeypatch):
+    """The default layout on "Windows": everything inside one data dir."""
+    monkeypatch.delenv("WATTRACKER_DB")
+    monkeypatch.setattr(os, "name", "nt")
+    return tmp_path / "data"
+
+
+def _targets(calls):
+    """The paths granted, in order; clears the record for the next step."""
+    out = [c[0][1] for c in _grants(calls)]
+    del calls[:]
+    return out
+
+
+def _swap_in(path, text="{}"):
+    """Put a different file at ``path``. The old one stays on disk under another
+    name, so that a filesystem that reuses inodes cannot hand its number out."""
+    new = path.with_name("swapped-in.tmp")
+    new.write_text(text)
+    if path.exists():
+        os.rename(path, path.with_name(path.name + ".old"))
+    os.rename(new, path)
+
+
+def test_windows_repeated_connects_and_config_loads_spawn_nothing(
+    nt_data_dir, monkeypatch
+):
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    (nt_data_dir / "config.json").write_text("{}")
+    db.connect().close()
+    config.load_config()
+    assert _targets(calls) == [
+        str(nt_data_dir),
+        str(nt_data_dir / "wattracker.db"),
+        str(nt_data_dir / "config.json"),
+    ]
+
+    for _ in range(3):
+        db.connect().close()
+        config.load_config()
+        db.init_db()
+
+    assert calls == []
+
+
+def test_windows_connecting_to_a_relocated_database_spawns_nothing(monkeypatch):
+    """With WATTRACKER_DB set, init_db alone restricts the file. A share that
+    refuses every grant would otherwise cost a full retry per connection."""
+    from wattracker import db
+
+    monkeypatch.setattr(os, "name", "nt")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.connect().close()
+    assert calls == []
+
+
+def test_windows_connecting_retries_only_the_data_dir_when_grants_fail(
+    nt_data_dir, monkeypatch
+):
+    """Where no grant ever succeeds, a connection must not cost more than the
+    data dir's own retry. Once that succeeds the database gets its turn."""
+    from wattracker import db
+
+    failing = [True]
+
+    def out(argv):
+        if failing[0]:
+            raise subprocess.CalledProcessError(5, argv)
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    for _ in range(3):
+        db.connect().close()
+        assert _targets(calls) == [str(nt_data_dir)]
+
+    failing[0] = False
+    db.connect().close()
+    assert _targets(calls) == [str(nt_data_dir), str(nt_data_dir / "wattracker.db")]
+
+
+def test_windows_data_dir_spelling_does_not_hide_a_replaced_database(
+    nt_data_dir, monkeypatch
+):
+    from wattracker import db
+
+    monkeypatch.setenv("WATTRACKER_DATA_DIR", str(nt_data_dir) + os.sep)
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.connect().close()
+    _targets(calls)
+
+    _swap_in(nt_data_dir / "wattracker.db", "")
+    db.connect().close()
+    assert _targets(calls) == [str(nt_data_dir / "wattracker.db")]
+
+
+def test_windows_an_exposed_path_is_reset_once(tmp_path, monkeypatch):
+    """Skipping also saves the reset, which reopens the path while it runs."""
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+    calls = _capture_run(monkeypatch, stdout=_findsid_match(str(f)))
+
+    config._restrict(str(f), 0o600, once=True)
+    config._restrict(str(f), 0o600, once=True)
+
+    assert len(_resets(calls)) == len(_grants(calls)) == 1
+
+
+def test_windows_replaced_files_are_restricted_again(nt_data_dir, monkeypatch):
+    """Same name, different file: a file moved in keeps the ACL it came with."""
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    cfg, database = nt_data_dir / "config.json", nt_data_dir / "wattracker.db"
+    cfg.write_text("{}")
+    config.load_config()
+    db.init_db()
+    _targets(calls)
+
+    _swap_in(cfg)
+    config.load_config()
+    assert _targets(calls) == [str(cfg)]
+
+    _swap_in(database, "")
+    db.connect().close()
+    assert _targets(calls) == [str(database)]
+
+
+def test_windows_a_recreated_data_dir_is_restricted_again(nt_data_dir, monkeypatch):
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config.app_data_dir()
+    _targets(calls)
+
+    os.rename(nt_data_dir, nt_data_dir.with_name("data.old"))
+    config.app_data_dir()
+    config.app_data_dir()
+
+    assert _targets(calls) == [str(nt_data_dir)]
+
+
+def test_windows_every_config_save_restricts(nt_data_dir, monkeypatch):
+    """A write is never skipped, even when the file keeps its identity."""
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    cfg = str(nt_data_dir / "config.json")
+    config.set_llm_settings(model="one")
+    _targets(calls)
+
+    config.set_llm_settings(model="two")
+    assert _targets(calls) == [cfg]
+    config.load_config()
+    assert calls == []
+
+
+def test_windows_every_backup_is_restricted(nt_data_dir, monkeypatch):
+    from wattracker import backup, db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    backup.create_backup("manual")
+    _targets(calls)
+
+    backup.create_backup("manual")
+
+    (temp,) = _targets(calls)
+    assert os.path.basename(temp).startswith(backup._TEMP_PREFIX)
+
+
+def test_windows_new_sidecars_are_restricted_by_init_db(tmp_path, monkeypatch):
+    """SQLite deletes and recreates -wal and -shm; each new pair counts as new.
+
+    With WATTRACKER_DB set, as here, nothing restricts the folder around them.
+    """
+    from wattracker import db
+
+    monkeypatch.setattr(os, "name", "nt")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    live = config.db_path()
+    sidecars = [live + "-wal", live + "-shm"]
+    db.init_db()
+    assert _targets(calls) == [live]
+
+    for turn in range(2):
+        holder = db.connect()
+        try:
+            holder.execute("SELECT count(*) FROM users").fetchone()
+            assert calls == []  # connect() itself leaves a relocated db alone
+            db.init_db()
+            assert _targets(calls) == sidecars
+            db.init_db()
+            assert calls == []
+            # Keep the inodes in use, so the next pair cannot be given them.
+            for i, p in enumerate(sidecars):
+                os.link(p, tmp_path / f"held-{turn}-{i}")
+        finally:
+            holder.close()
+
+
+@pytest.mark.parametrize("broken", ["/reset", "/grant:r"])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(subprocess.CalledProcessError(5, ["icacls"]), id="nonzero-exit"),
+        pytest.param(subprocess.TimeoutExpired(["icacls"], 15), id="timeout"),
+        pytest.param(FileNotFoundError("icacls"), id="missing-icacls"),
+    ],
+)
+def test_windows_a_failed_attempt_is_retried(tmp_path, monkeypatch, broken, exc):
+    """A failed reset counts too: the grant alone leaves the explicit aces."""
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+    failing = [True]
+
+    def out(argv):
+        if failing[0] and broken in argv:
+            raise exc
+        return _findsid_match(str(f))
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    for _ in range(2):
+        config._restrict(str(f), 0o600, once=True)
+        assert _targets(calls) == [str(f)]
+
+    failing[0] = False
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+    config._restrict(str(f), 0o600, once=True)
+    assert calls == []
+
+
+def test_windows_a_later_failure_forgets_an_earlier_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config._restrict(str(f), 0o600, once=True)
+
+    def boom(argv, *a, **k):
+        raise subprocess.CalledProcessError(5, argv)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    config._restrict(str(f), 0o600)
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_an_unresolved_user_is_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.delenv("USERNAME", raising=False)
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    monkeypatch.setattr(getpass, "getuser", lambda: "")
+    config._restrict(str(f), 0o600, once=True)
+    assert calls == []
+
+    monkeypatch.setattr(getpass, "getuser", lambda: "alice")
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_a_file_swapped_during_the_grant_is_not_remembered(
+    tmp_path, monkeypatch
+):
+    """The grant reached the second file, so the first is still unrestricted
+    when it comes back."""
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "config.json"
+    f.write_text("x")
+    swaps = [1]
+
+    def out(argv):
+        if "/grant:r" in argv and swaps:
+            swaps.pop()
+            _swap_in(f)
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    config._restrict(str(f), 0o600, once=True)
+    _targets(calls)
+
+    os.replace(tmp_path / "config.json.old", f)
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+@pytest.mark.parametrize("first_ok", [True, False])
+def test_windows_overlapping_attempts_never_hide_a_failure(
+    tmp_path, monkeypatch, first_ok
+):
+    """Two threads can restrict one path at once, and one can undo the other.
+
+    The second attempt runs in full while the first is at its grant. Whichever
+    of the two fails, its reset may have outlived the other's grant, so the
+    path must not be remembered as restricted.
+    """
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+    grants = []
+
+    def out(argv):
+        if "/grant:r" in argv:
+            grants.append(argv)
+            if len(grants) == 1:
+                config._restrict(str(f), 0o600, once=True)
+            if first_ok != (argv is grants[0]):
+                raise subprocess.CalledProcessError(5, argv)
+        return _findsid_match(str(f))
+
+    _capture_run(monkeypatch, stdout=out)
+    config._restrict(str(f), 0o600, once=True)
+    assert len(grants) == 2
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    config._restrict(str(f), 0o600, once=True)
+    assert _targets(calls) == [str(f)]
+
+
+def test_windows_restricting_may_log_through_a_handler_that_restricts(
+    tmp_path, monkeypatch, caplog
+):
+    """The connector's log handler restricts the file it rotates to.
+
+    So a lock held while logging would deadlock against it.
+    """
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "connector.json"
+    f.write_text("x")
+    held = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            held.append(config._acl_lock.locked())
+
+    def boom(argv, *a, **k):
+        raise FileNotFoundError("icacls")
+
+    _capture_run(monkeypatch)
+    monkeypatch.setattr(subprocess, "run", boom)
+    handler = Handler()
+    config._log.addHandler(handler)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=config._log.name):
+            config._restrict(str(f), 0o600, once=True)
+    finally:
+        config._log.removeHandler(handler)
+
+    assert held and not any(held)
+
+
+def test_windows_a_file_without_an_id_is_always_restricted(tmp_path, monkeypatch):
+    """Some network filesystems report no file ID, so a swap would not show."""
+    monkeypatch.setattr(os, "name", "nt")
+    f = tmp_path / "wattracker.db"
+    f.write_text("x")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    monkeypatch.setattr(config, "_file_identity", lambda path: None)
+
+    for _ in range(2):
+        config._restrict(str(f), 0o600, once=True)
+        assert _targets(calls) == [str(f)]
+
+
+def test_file_identity_covers_volume_id_and_creation_time(monkeypatch):
+    def identity(**changes):
+        st = {"st_dev": 1, "st_ino": 2, "st_birthtime_ns": 3, **changes}
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", lambda path: types.SimpleNamespace(**st))
+            return config._file_identity("x")
+
+    assert identity() == identity()
+    assert identity(st_ino=0) is None
+    for change in ({"st_dev": 9}, {"st_ino": 9}, {"st_birthtime_ns": 9}):
+        assert identity(**change) != identity()
+    assert config._file_identity("/no/such/file") is None
+
+
+def test_windows_connector_config_is_restricted_once_per_file(tmp_path, monkeypatch):
+    from wattracker_connector import config as connector_config
+
+    monkeypatch.setattr(os, "name", "nt")
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    connector_config.save({"token": "t"})
+    path = tmp_path / "connector-config" / "connector.json"
+    assert _targets(calls) == [str(path.parent), str(path)]
+
+    connector_config.load()
+    connector_config.load()
+    assert calls == []
+
+    _swap_in(path)
+    connector_config.load()
+    assert _targets(calls) == [str(path)]
+
+
+def test_posix_once_still_chmods_every_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "posix")
+    chmods = []
+    monkeypatch.setattr(os, "chmod", lambda p, m: chmods.append((p, m)))
+    f = tmp_path / "config.json"
+    f.write_text("{}")
+
+    config._restrict(str(f), 0o600, once=True)
+    config._restrict(str(f), 0o600, once=True)
+
+    assert chmods == [(str(f), 0o600)] * 2
