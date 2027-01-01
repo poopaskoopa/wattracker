@@ -7,6 +7,7 @@ the API, never a caller-selected partition key or path.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -101,6 +102,8 @@ _PURGE_LEASE_MAX_BACKOFF_SECONDS: Final = 4.0
 _LEASE_HELD_CODES: Final = (
     "LeaseAlreadyPresent", "LeaseIsBreakingAndCannotBeAcquired",
 )
+#: 404s that say nothing about the one row or blob that was asked for.
+_STORE_MISSING_CODES: Final = ("TableNotFound", "ContainerNotFound")
 
 
 class StorageConflict(RuntimeError):
@@ -493,6 +496,29 @@ def _azure_core_error(name: str) -> type:
     return _AbsentAzureError
 
 
+def _outages_are_unavailable(method):
+    """Raise :class:`TenantStoreUnavailable` for any azure-core error.
+
+    Wrapped around a whole method, so it sees only what the method did not
+    already read as an answer: its own 404, 409 and 412 handling runs first.
+    Nothing is retried here, because a failed write may still have committed.
+
+    A missing blob is left as it is.  Its row is there, so asking again will
+    not find it, and a 503 makes a phone pause everything, not just one ride.
+    """
+
+    @functools.wraps(method)
+    def call(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except _azure_core_error("AzureError") as exc:
+            if getattr(exc, "error_code", None) == "BlobNotFound":
+                raise
+            raise TenantStoreUnavailable("object storage is unavailable") from exc
+
+    return call
+
+
 class _ScopeLease:
     """One writer's hold on a scope, renewed between its storage calls.
 
@@ -514,10 +540,12 @@ class _ScopeLease:
         try:
             self._lease.acquire(lease_duration=SCOPE_LEASE_SECONDS)
         except Exception as exc:
-            if not AzureTenantStore._is_lease_conflict(exc):
+            if AzureTenantStore._is_lease_conflict(exc):
+                if stop_holder:
+                    self._stop_holder()
+            elif not AzureTenantStore._not_found(exc):
                 raise
-            if stop_holder:
-                self._stop_holder()
+            # Not found: a purge deleted the lock blob just before this.
             raise ScopeLeaseUnavailable("the scope is being written") from exc
 
     def _stop_holder(self) -> None:
@@ -710,8 +738,11 @@ class AzureTenantStore:
         as absent data, silently converting an authorization failure into a
         missing object.  Only ``ResourceNotFoundError`` or a structured 404
         counts; a 403, a 401, a 5xx, or a transport error with no status at
-        all propagates.
+        all propagates.  So does a missing table or container: that is a fault,
+        and reading it as an absent row would report an empty account.
         """
+        if getattr(exc, "error_code", None) in _STORE_MISSING_CODES:
+            return False
         if isinstance(exc, _azure_core_error("ResourceNotFoundError")):
             return True
         return AzureTenantStore._http_status(exc) == 404
@@ -722,9 +753,9 @@ class AzureTenantStore:
 
         Structured, as :meth:`_is_conflict` is: a 409 whose service error code
         (the ``x-ms-error-code`` header, which the SDK exposes as
-        ``error_code``) is in :data:`_LEASE_HELD_CODES`.  Both are required.  A 409
-        with any other code, a 409 with no code, a 403, and anything without
-        a structured status are not a held lease, and waiting would not help.
+        ``error_code``) is in :data:`_LEASE_HELD_CODES`.  Both are required.
+        A 409 with any other code, a 409 with no code, a 403, and anything
+        without a structured status are not a held lease.
         """
         if AzureTenantStore._http_status(exc) != 409:
             return False
@@ -864,6 +895,7 @@ class AzureTenantStore:
         })
         return len(payload)
 
+    @_outages_are_unavailable
     def apply(
         self,
         namespace: str,
@@ -904,8 +936,12 @@ class AzureTenantStore:
                 except Exception as exc:
                     if not self._is_conflict(exc):
                         raise
+                    # Most likely our own row: the SDK sends a POST again after
+                    # a 5xx, and the first copy may have been the one that won.
                     marker = self._entity(partition, marker_row)
-                    if marker is None or marker.get("Digest") != digest:
+                    if marker is None:
+                        raise TenantStoreUnavailable("the batch row is unreadable")
+                    if marker.get("Digest") != digest:
                         raise StorageConflict("idempotency key has another payload")
 
             scope = self._entity(partition, self._scope_row())
@@ -945,6 +981,7 @@ class AzureTenantStore:
             self._table.upsert_entity(marker)
             return ApplyResult(batch.revision, len(batch.objects), stored_bytes)
 
+    @_outages_are_unavailable
     def get(
         self,
         namespace: str,
@@ -971,6 +1008,7 @@ class AzureTenantStore:
         except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
+    @_outages_are_unavailable
     def list_objects(
         self,
         namespace: str,
@@ -1081,6 +1119,7 @@ class AzureTenantStore:
             ),
         )
 
+    @_outages_are_unavailable
     def usage(self, namespace: str, local_user_scope: str) -> int:
         partition = self._partition(namespace, local_user_scope)
         entities = self._table.query_entities(
@@ -1089,6 +1128,7 @@ class AzureTenantStore:
         return sum(int(entity.get("Bytes", 0)) for entity in entities
                    if str(entity.get("RowKey", "")).startswith("object:"))
 
+    @_outages_are_unavailable
     def usage_for_namespace(self, namespace: str) -> int:
         if not isinstance(namespace, str) or not re.fullmatch(r"[0-9a-f]{64}", namespace):
             raise ValueError("namespace is invalid")
@@ -1100,6 +1140,7 @@ class AzureTenantStore:
                 total += int(entity.get("Bytes", 0))
         return total
 
+    @_outages_are_unavailable
     def revision(self, namespace: str, local_user_scope: str) -> int:
         entity = self._entity(self._partition(namespace, local_user_scope), self._scope_row())
         return int(entity.get("Revision", 0)) if entity else 0
@@ -1206,16 +1247,16 @@ class AzureTenantStore:
         after the wipe's earlier phase had already deleted the credentials
         that could reach it.  ``_not_found`` is strict -- only a mapped
         ``ResourceNotFoundError`` or a structured 404 -- so a 403, a 401 or a
-        5xx still propagates and still stops the purge.
+        5xx still propagates and, if it lasts, still stops the purge.
 
         The scope lease is held for the deletions so a concurrent ``apply``
         cannot interleave a new object into a partition being emptied, and the
         lock blob itself is removed afterwards, once its lease is released.
 
         The rider cannot ask twice, because the wipe deleted the credentials
-        first.  So a purge that cannot get the lease, or loses it, starts again
-        on whatever is left, until :data:`PURGE_LEASE_DEADLINE_SECONDS` pass
-        without a single deletion.
+        first.  So a purge that cannot get the lease, loses it, or meets a
+        storage outage starts again on whatever is left, until
+        :data:`PURGE_LEASE_DEADLINE_SECONDS` pass without a single deletion.
         """
 
         partition = self._partition(namespace, local_user_scope)
@@ -1227,7 +1268,7 @@ class AzureTenantStore:
             try:
                 self._purge_pass(partition, deleted, skipped)
                 return ScopePurge(skipped=len(skipped), **deleted)
-            except ScopeLeaseUnavailable:
+            except TenantStoreUnavailable:
                 now = self._monotonic()
                 if sum(deleted.values()) != progress:
                     progress = sum(deleted.values())
@@ -1239,6 +1280,7 @@ class AzureTenantStore:
             self._sleep(min(delay, remaining))
             delay = min(delay * 2, _PURGE_LEASE_MAX_BACKOFF_SECONDS)
 
+    @_outages_are_unavailable
     def _purge_pass(
         self, partition: str, deleted: dict[str, int], skipped: set[object]
     ) -> None:
@@ -1297,13 +1339,9 @@ class AzureTenantStore:
                 lease.hold()
                 if self._delete_blob(name):
                     deleted["orphans"] += 1
-        try:
-            self._delete_blob(lock_name)
-        except Exception as exc:
-            if not self._is_conflict(exc):
-                raise
-            # Leased again already, so a sync may be writing: look once more.
-            raise ScopeLeaseUnavailable("the scope is being written") from exc
+        # If this is refused because the blob is leased again, a sync may be
+        # writing, and the caller's next pass looks once more.
+        self._delete_blob(lock_name)
 
     def can_purge_scope(self, namespace: str, local_user_scope: str) -> bool:
         """Prove, without deleting anything real, that a purge can finish.

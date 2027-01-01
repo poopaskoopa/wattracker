@@ -453,7 +453,9 @@ def _etag(namespace: str, scope: str, body: bytes) -> str:
 
 def _root_cause(exc: BaseException) -> tuple[str, object]:
     """What to log about a failure: storage messages can carry row keys."""
-    while exc.__cause__ is not None:
+    while exc.__cause__ is not None and isinstance(
+        exc, (SecurityStateUnavailable, TenantStoreUnavailable)
+    ):
         exc = exc.__cause__
     return type(exc).__name__, getattr(exc, "status_code", None)
 

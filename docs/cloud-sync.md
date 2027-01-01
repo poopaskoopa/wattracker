@@ -286,6 +286,10 @@ reader context. A context refresh in particular answers 503 and not 404,
 because two 404s make a phone remove itself. The container log names the error
 type.
 
+So does an outage of the object store, on every read, edit and sync route. It is
+never an empty list, a missing ride or a 409. The one exception is a blob that is
+missing although its row exists, because asking again would not find it.
+
 The write behind a 503 may still have committed. Repeating it with a new nonce
 is safe, but a pairing code or invitation may already be spent, and then the
 repeat answers 404 and a new one is needed.
@@ -309,11 +313,11 @@ finishes it. A batch that meets somebody else's lease also answers 503. Both say
 `Retry-After: 60`, which outlasts a lease left by a process that died. Once a
 batch is committed, failing to release the lease is only logged.
 
-A wipe cannot be sent again, so its purge takes the lease back and carries on. It
-gives up after 65 seconds without deleting anything. It also breaks a lease it
-meets, so a sync that is still running stops at its next renewal instead of
-keeping the purge out. A purge that gave up is logged as
-`cloud scope wipe stopped part-way`, and an operator has to finish it.
+A wipe cannot be sent again, so after a lost lease or a storage outage its purge
+carries on with what is left. It gives up after 65 seconds without deleting
+anything. It also breaks a lease it meets, so a sync that is still running stops
+at its next renewal instead of keeping the purge out. A purge that gave up is
+logged as `cloud scope wipe stopped part-way`, and an operator has to finish it.
 
 The desktop waits at least as long as the `Retry-After` of a 429 or 503 before it
 sends the batch again, up to an hour. A new ride is still tried at once. The
