@@ -523,7 +523,7 @@ def hr_efficiency_signal(
     into a clean-looking mean. A ride well above its prediction but inside
     that limit is anomalous: it counts at ``HR_ANOMALY_WEIGHT`` and never
     toward the rides that must agree on a direction. A mean offset that rounds
-    to 0 bpm is neutral.
+    to 0 bpm is neutral, and so is one the clean rides do not show on their own.
 
     The offset is always bpm at matched power. When the baseline gives no
     usable line, recent blocks with no baseline block near their power are left
@@ -575,9 +575,9 @@ def hr_efficiency_signal(
         # fall short of it.
         what = ("too little steady riding in the last 2 weeks to compare with "
                 "the 5 weeks before" if slope is not None else
-                f"too little steady riding within {HR_MATCH_TOLERANCE_W:.0f} W "
-                f"of the same power in both the last 2 weeks and the 5 weeks "
-                f"before to compare at matched power")
+                f"too little steady riding at closely matched power between "
+                f"the last 2 weeks and the 5 weeks before to compare (only the "
+                f"closest within {HR_MATCH_TOLERANCE_W:.0f} W counts)")
         return Signal("hr_efficiency", None, 0.0,
                       f"Heart rate: {what}{without}.", abstain="insufficient")
 
@@ -651,11 +651,17 @@ def hr_efficiency_signal(
     def _discount(r) -> float:
         return HR_ANOMALY_WEIGHT if r[5] == "anomalous" else 1.0
 
-    weights = [recency_weight(r[0]) * len(r[1]) * _discount(r) for r in kept]
-    shift = float(np.average([r[4] for r in kept], weights=weights))
-    mean_resid = float(np.average([r[3] for r in kept], weights=weights))
+    def _means(rides) -> tuple:
+        """Weighted mean (bpm offset, shift) of these rides."""
+        weights = [recency_weight(r[0]) * len(r[1]) * _discount(r) for r in rides]
+        return (float(np.average([r[3] for r in rides], weights=weights)),
+                float(np.average([r[4] for r in rides], weights=weights)))
+
+    mean_resid, shift = _means(kept)
+    clean_resid, clean_shift = _means(supporting)
     # The fitted line already allows for the power difference.
     min_shift = HR_POINT_MIN_EF if slope is None else 0.0
+    disagree = None
     if abs(mean_resid) < HR_NEUTRAL_BPM:
         shift = 0.0
         detail = "at matched power your heart rate is the same as 2-7 weeks ago"
@@ -667,8 +673,14 @@ def hr_efficiency_signal(
         # on the sign: each ride's bpm is turned into a share of its own power,
         # so rides at different powers weigh differently in the two. A signal
         # must not say "lower" and point down: hold.
-        shift = 0.0
-        detail = None
+        disagree = (f"the {len(kept)} recent rides do not agree on a direction "
+                    f"at matched power")
+    elif (abs(clean_resid) < HR_NEUTRAL_BPM or abs(clean_shift) < min_shift
+          or clean_resid * mean_resid <= 0 or clean_shift * shift <= 0):
+        # Anomalous rides may change the size of a move, never supply its
+        # direction: without them this is no change, or one the other way.
+        disagree = (f"on their own, the {clean} recent rides with normal heart "
+                    f"rate do not show the change the average does")
     else:
         detail = (f"at matched power your heart rate is "
                   f"{abs(mean_resid):.0f} bpm "
@@ -693,10 +705,9 @@ def hr_efficiency_signal(
         notes += (f"; {excluded} ride{'s' if excluded != 1 else ''} more than "
                   f"{limit} off left out as a sensor fault or illness")
 
-    if detail is None:
+    if disagree:
         return Signal("hr_efficiency", float(current), 0.5 * conf,
-                      f"Heart rate: the {len(kept)} recent rides do not agree "
-                      f"on a direction at matched power; holding{notes}.",
+                      f"Heart rate: {disagree}; holding{notes}.",
                       rides=total, agreeing=0)
 
     # Only rides with normal heart rate can agree on a direction, and only

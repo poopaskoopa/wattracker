@@ -442,6 +442,9 @@ def test_baseline_blocks_not_compared_do_not_count():
     est = _estimate([_parts(18, (10, 165, 130)), _r(19, 169, 140)]
                     + _harder(136, (1, 2)))
     _assert_insufficient(est)
+    # There is plenty within 5 W: the reason must not deny it.
+    assert "only the closest within 5 W counts" in _hr(est).reason
+    assert "too little steady riding within" not in _hr(est).reason
 
 
 def test_an_excluded_ride_does_not_unlock_the_recent_minimum():
@@ -567,6 +570,96 @@ def test_a_mostly_anomalous_week_says_so(base):
     assert "3 of 5 recent rides" in _hr(est).reason
     assert "well above what their power predicts" in _hr(est).reason
     _assert_held(est)
+
+
+_DIRECTION_BASE = {
+    "fitted line": lambda: [_r(18, 140, 120), _r(19, 190, 140)],
+    "matched power": lambda: [_r(18, 165, 130)],
+}
+_direction_paths = pytest.mark.parametrize(
+    "base", _DIRECTION_BASE.values(), ids=_DIRECTION_BASE)
+
+
+@_direction_paths
+@pytest.mark.parametrize("rating", [None, 8])
+def test_an_anomalous_ride_does_not_supply_a_drop(base, rating):
+    """Repros: 0.8 bpm up on two rides is no change, until a ride 11.5 bpm up
+    took the mean past 1 bpm. 240 W -> 233 W."""
+    rides = base() + _harder(130.8, (1, 2))
+    for third in (None, 130.8):
+        _assert_held(_estimate(rides + [_r(3, 165, third, rating)]))
+    est = _estimate(rides + [_r(3, 165, 141.5, rating)])
+    _assert_held(est)
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "the 2 recent rides with normal heart rate do not" in _hr(est).reason
+    assert "1 ride with unusually high heart rate" in _hr(est).reason
+    # Half, like any hold on rides that disagree.
+    same = _hr(_estimate(rides + [_r(3, 165, 130.8, rating)]))
+    assert _hr(est).confidence == pytest.approx(0.5 * same.confidence * 2 / 3)
+    assert "bpm higher" not in _hr(est).reason
+
+
+@_direction_paths
+def test_an_anomalous_ride_does_not_reverse_the_others(base):
+    """Two rides 1.5 bpm up and three 2.9 down are 1 bpm lower; five anomalous
+    rides made that 1 bpm higher, with two rides agreeing."""
+    est = _estimate(base() + _harder(141.9, (1, 2, 3, 4, 5))
+                    + _harder(131.5, (6, 7)) + _harder(127.1, (8, 9, 10)))
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    _assert_held(est)
+
+
+@pytest.mark.parametrize("clean", [
+    pytest.param([(5, 190, 95), (6, 190, 95), (7, 130, 172.4), (8, 130, 172.4)],
+                 id="fewer bpm, worse watts per heartbeat"),
+    pytest.param([(5, 130, 187.4), (6, 130, 187.4), (7, 190, 85), (8, 190, 85)],
+                 id="more bpm, better watts per heartbeat"),
+])
+def test_clean_rides_that_contradict_themselves_do_not_support_a_drop(clean):
+    """Anomalous rides made both averages worse, and the two worse clean rides
+    agreed."""
+    base = [_r(18, 130, 180), _r(19, 190, 90), _r(20, 130, 180)]
+    est = _estimate(base + [_r(*ride, 8) for ride in clean]
+                    + _harder(101.9, (1, 2, 3, 4), 190))
+    assert _hr(est).estimate == CURRENT and _hr(est).agreeing == 0
+    assert "do not show the change the average does" in _hr(est).reason
+    _assert_held(est)
+
+
+def test_an_anomalous_ride_does_not_supply_a_raise():
+    """The mirror. Anomalous heart rate is always high, so it can only help a
+    raise through watts per heartbeat: three rides averaging under 0.3% better,
+    and one 8 bpm up on 5 W more at a power where 5 W is 8%."""
+    def ride(days, watts, better):
+        return _r(days, watts, watts / (62 / 130 * (1 + better)))
+    clean = [ride(1, 60.5, 0.0035), ride(2, 60.5, 0.0035), ride(3, 60.5, 0.001)]
+    base = [_r(18, 62, 130)]
+    sig = fe.hr_efficiency_signal(base + clean, 120.0, _NOW)
+    assert sig.estimate == 120.0
+    sig = fe.hr_efficiency_signal(base + clean + [_r(4, 67, 138.1)], 120.0, _NOW)
+    assert sig.estimate == 120.0 and sig.agreeing == 0
+    assert "do not show the change the average does" in sig.reason
+
+
+@_direction_paths
+@pytest.mark.parametrize("bpm,sign", [(131.5, -1), (126, 1)])
+def test_an_anomalous_ride_counts_a_fifth_when_the_others_agree(base, bpm, sign):
+    """Both directions: the clean rides set it, and the anomalous one keeps
+    its discounted say in the size."""
+    def size(hr):
+        if base is _DIRECTION_BASE["fitted line"]:
+            return -(hr - 130) / 0.4 / 165
+        return 130 / hr - 1
+    sig = fe.hr_efficiency_signal(
+        base() + [_r(1, 165, bpm), _r(2, 165, bpm), _r(3, 165, 139)],
+        CURRENT, _NOW)
+    w = [fe.recency_weight(d) for d in (1, 2, 3)]
+    want = (((w[0] + w[1]) * size(bpm) + 0.2 * w[2] * size(139))
+            / (w[0] + w[1] + 0.2 * w[2]))
+    assert 0 < want * sign < fe.HR_MAX_SHIFT
+    assert sig.estimate == pytest.approx(CURRENT * (1 + want))
+    assert sig.agreeing == 2
+    assert "1 ride with unusually high heart rate" in sig.reason
 
 
 def test_hr_reason_and_effect_direction_agree():
