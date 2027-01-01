@@ -666,6 +666,38 @@ def test_pull_recheck_leaves_other_devices_edits_alone(
     assert acked.json() == {"acked": 2}
 
 
+def test_pull_recheck_leaves_a_submitter_it_never_resolved_pending(deployment, monkeypatch):
+    """An edit that arrives between the two updates waits for the next pull."""
+    writer = _rider(deployment)
+    revoked, revoked_key = _device(deployment, writer)
+    late, late_key = _device(deployment, writer)
+    _grant(deployment, writer, revoked, True, "grant-revoked")
+    _grant(deployment, writer, late, True, "grant-late")
+    for activity_id in (1, 2):
+        _activity(deployment, writer, activity_id)
+    assert _submit(deployment, revoked, revoked_key, "a" * 32, 1).status_code == 202
+    original = deployment.backend.update
+    updates = []
+
+    def update_then_change(kind, key, transform):
+        stored = original(kind, key, transform)
+        if kind == EDIT_QUEUE_KIND and not updates:
+            updates.append(kind)
+            _revoke(deployment, writer, revoked)
+            assert _submit(deployment, late, late_key, "b" * 32, 2).status_code == 202
+        return stored
+
+    monkeypatch.setattr(deployment.backend, "update", update_then_change)
+    assert _pull(deployment, writer).json() == {"edits": []}
+    row = deployment.backend.read(EDIT_QUEUE_KIND, edit_queue_key(writer.namespace, "scope"))
+    assert [item["edit_id"] for item in row["pending"]] == ["b" * 32]
+    assert [(item["edit_id"], item["status"]) for item in row["settled"]] == [
+        ("a" * 32, "rejected"),
+    ]
+    again = _pull(deployment, writer, nonce="pull-again").json()["edits"]
+    assert [item["edit_id"] for item in again] == ["b" * 32]
+
+
 def test_pull_recheck_resolution_failure_is_503_and_keeps_edits(deployment, monkeypatch):
     writer = _rider(deployment)
     device, private = _device(deployment, writer)
