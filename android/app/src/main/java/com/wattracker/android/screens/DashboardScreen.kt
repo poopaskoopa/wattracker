@@ -170,13 +170,16 @@ fun DashboardScreen(
                         MetricTilesGrid(data = data, isWide = isWide)
 
                         // Charts Section
+                        val windowPoints = remember(data, uiState.selectedWindow) {
+                            data.points(uiState.selectedWindow)
+                        }
                         if (isWide) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 LoadChart(
-                                    points = data.points(uiState.selectedWindow),
+                                    points = windowPoints,
                                     selectedWindow = uiState.selectedWindow,
                                     onWindowSelected = { window -> viewModel.setWindow(window) },
                                     modifier = Modifier.weight(1f),
@@ -190,7 +193,7 @@ fun DashboardScreen(
                         } else {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 LoadChart(
-                                    points = data.points(uiState.selectedWindow),
+                                    points = windowPoints,
                                     selectedWindow = uiState.selectedWindow,
                                     onWindowSelected = { window -> viewModel.setWindow(window) },
                                     modifier = Modifier.fillMaxWidth(),

@@ -40,3 +40,11 @@ param blobReaderRoleDefinitionId = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 param operatorWipePrincipalId = ''
 // Source: owner decision (TODO: set true in your untracked main.local.bicepparam to let riders wipe their own cloud scope; one switch grants the read identity the scope-wipe deletes AND turns the route on; false is the safe default; switching back to false removes only the route flag, not the grants, so follow the Rollback steps in DEPLOY.md).
 param enableAccountWipe = false
+// Source: docs/cloudflare-front-door.md (bare hostname of the read app behind Cloudflare; set all three of the next parameters together, or leave all three empty).
+param readCustomDomain = ''
+// Source: docs/cloudflare-front-door.md (bare hostname of the sync app behind Cloudflare).
+param syncCustomDomain = ''
+// Source: docs/cloudflare-front-door.md (name of the certificate uploaded to the Container Apps environment; never the certificate or its key).
+param customDomainCertificateName = ''
+// Source: owner decision (the LAST step of docs/cloudflare-front-door.md; true refuses every address that is not Cloudflare's, so every client must already use the custom domains).
+param restrictIngressToCloudflare = false

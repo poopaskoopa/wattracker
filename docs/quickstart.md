@@ -3,7 +3,10 @@
 Open **Wattracker** from Applications on macOS, Start on Windows, or the
 application menu on Linux. The window contains the full training UI. Minimize
 to keep running. Close the window (including the red button on macOS) or
-choose Quit to stop the local server, phone access, scans and sync.
+choose Quit to stop the local server, phone access, scans and sync. If a cloud
+sync is still running, for example for a ride you just finished, the window
+says so and closes by itself once the sync ends. You can also quit at once: the
+ride is saved on this computer and is sent the next time you open Wattracker.
 
 If upgrading from a background server, stop it once using its original
 launcher before opening the desktop app. Your database and settings stay in

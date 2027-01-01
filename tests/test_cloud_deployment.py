@@ -100,7 +100,8 @@ def test_read_app_receives_the_server_supplied_sync_endpoint():
     sync_app = _resource_block("syncApp")
     assert "name: 'WATTRACKER_CLOUD_SYNC_ENDPOINT'" in read_app
     assert (
-        "value: 'https://${syncApp.properties.configuration.ingress.fqdn}'"
+        "value: 'https://${customDomainsEnabled ? syncCustomDomain : "
+        "syncApp.properties.configuration.ingress.fqdn}'"
         in read_app
     )
     assert "WATTRACKER_CLOUD_SYNC_ENDPOINT" not in sync_app

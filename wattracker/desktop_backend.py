@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import errno
 import socket
+import sys
 import threading
+from collections.abc import Collection
 
 import uvicorn
 
@@ -46,6 +48,24 @@ class DesktopBackend:
             self._server.should_exit = True
         if self._thread.ident is not None:
             self._thread.join()
+
+    def sync_unfinished(self) -> frozenset[int]:
+        """Riders whose cloud sync closing now would interrupt."""
+        sync = self._cloud_sync()
+        return sync.sync_unfinished() if sync is not None else frozenset()
+
+    def sync_failed(self, user_ids: Collection[int]) -> bool:
+        """Whether any of these riders' latest sync left local data unsent."""
+        sync = self._cloud_sync()
+        return sync.sync_failed(user_ids) if sync is not None else False
+
+    def _cloud_sync(self):
+        # Uvicorn imports the server on its own thread; never import it here.
+        if not self.ready.is_set() or self.stopped.is_set():
+            return None
+        server = sys.modules.get("wattracker.server")
+        state = getattr(getattr(server, "app", None), "state", None)
+        return getattr(state, "cloud_sync", None)
 
     def _serve(self) -> None:
         try:

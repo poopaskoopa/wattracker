@@ -52,8 +52,12 @@ ios/WatTracker/
       PairingFailureMessage.swift  one message for wrong/expired/already used
       QRCodeScanner.swift        AVFoundation QR capture and camera permission
     Theme/
-      Palette.swift              the desktop palette, ported
-      Panel.swift                panel, screen scaffold, stub placeholder
+      Palette.swift              the desktop palette, radii and spacing, ported
+      Typography.swift           Manrope, the desktop type scale, headings
+      Panel.swift                panel, screen scaffold, cloud-waking notice
+      Components.swift           buttons, segments, chips, tiles, fields, status
+      ChartStyle.swift           line styles, axes, readout, the chart card
+      Fonts/                     Manrope.ttf and its licence
     FTPScreen.swift              #171's walking skeleton, reached from Settings
     Cloud/
       AppConfiguration.swift     the base URL, from the build configuration
@@ -183,9 +187,29 @@ xcrun simctl launch booted com.wattracker.ios
 
 `Theme/Palette.swift` is the desktop palette, ported value-for-value from the
 `:root` block of `wattracker/web/static/style.css`, with the CSS custom
-property names kept so a change on one side is greppable on the other. There is
-no second iOS-only palette on purpose: the rider looks at the web app and this
-app in the same session, and two palettes drift.
+property names in camel case. There is no second iOS-only palette on purpose:
+the rider looks at the web app and this app in the same session, and two
+palettes drift. `tests/test_ios_theme.py` compares every colour, radius, spacing
+step and type size with the stylesheet, and fails if a screen hard-codes a
+colour, a system font or a radius instead of taking it from `Theme/`. When a
+token changes in the CSS, change it in `Palette.swift` in the same PR.
+
+The typeface is the desktop's Manrope. iOS cannot load woff2 as an app font, so
+`Theme/Fonts/Manrope.ttf` is `wattracker/web/static/vendor/fonts/`
+`manrope-latin-variable.woff2` unpacked to TrueType, glyphs untouched. To redo it
+after the web font changes, in a throwaway environment with `fonttools` and
+`brotli`:
+
+```sh
+python -c 'import sys; from fontTools.ttLib import TTFont
+f = TTFont(sys.argv[1], recalcTimestamp=False); f.flavor = None; f.save(sys.argv[2])' \
+  wattracker/web/static/vendor/fonts/manrope-latin-variable.woff2 \
+  ios/WatTracker/WatTracker/Theme/Fonts/Manrope.ttf
+```
+
+Use it through `Font.manrope(_:_:)`, which names a weight's own instance.
+Loading a variable font by family and then applying `.weight()` can draw its
+default instance, ExtraLight here, at every weight without an error.
 
 The app is dark only and forces `.preferredColorScheme(.dark)`. There is no
 light variant to fall back to.

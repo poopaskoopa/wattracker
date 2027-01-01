@@ -161,6 +161,22 @@ def test_recent_and_pagination_skip_hidden_rows_without_invalid_date_crash(tmp_p
     assert invalid not in db.daily_tss(uid, path)
 
 
+def test_recent_power_streams_returns_only_visible_streams(tmp_path):
+    path = str(tmp_path / "history.db")
+    db.init_db(path)
+    uid = db.create_user("rider", "hash", path)
+    now = db.utc_now()
+    # Both rides are inside the 90-day window; only the cutoff separates them.
+    _activity(path, uid, (now - dt.timedelta(days=30)).isoformat(), "hidden", [300, 300])
+    _activity(path, uid, (now - dt.timedelta(days=10)).isoformat(), "visible", [100, 100])
+    db.save_user_settings(uid, {
+        "history_start_date": (now - dt.timedelta(days=20)).date().isoformat(),
+    }, path)
+    assert db.recent_power_streams(uid, path=path) == [[100, 100]]
+    db.save_user_settings(uid, {"history_start_date": None}, path)
+    assert db.recent_power_streams(uid, path=path) == [[300, 300], [100, 100]]
+
+
 def test_changing_cutoff_invalidates_scanned_file_cache(tmp_path):
     path = str(tmp_path / "history.db")
     db.init_db(path)
