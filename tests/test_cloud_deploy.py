@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -1182,6 +1183,42 @@ def test_an_old_build_that_is_still_leaving_is_waited_for(path_case, capsys):
     assert len(world.destinations) == 4
     assert world.pins() == pins
     assert capsys.readouterr().out.splitlines()[-1] == DONE
+
+
+@pytest.mark.parametrize("pinned, changed, pins", [
+    (SHA, [], [2, 0]),
+    # The pins are behind too, but by nothing that is in the image.
+    (PUBLISHED_SHA, ["docs/cloud-sync.md"], [2, 0]),
+    (PUBLISHED_SHA, ["wattracker/cloud/api.py"], [0, 2]),
+], ids=["current pins", "docs behind", "old pins"])
+def test_the_drift_alert_command_deploys_whatever_the_local_pins_say(
+    pinned, changed, pins, world, monkeypatch
+):
+    """An older image is recorded, for example after a rollback, and no template changed."""
+    spec = importlib.util.spec_from_file_location(
+        "deploy_drift_alert", ROOT / "scripts" / "check_cloud_deploy_drift.py"
+    )
+    alert = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, alert)  # dataclasses look it up
+    spec.loader.exec_module(alert)
+    body = alert.render(alert.Result(
+        SHA, alert.Record("3" * 40, SHA), alert.Drift(["wattracker/cloud/api.py"], [(SHA, "x")])
+    ))
+    (block,) = re.findall(r"```sh\n(.*?)```", body, flags=re.S)
+    monkeypatch.setenv("RESOURCE_GROUP", "rg")
+    # As a shell would: join the continued line, then expand the variable.
+    command = [os.path.expandvars(part) for part in shlex.split(block.replace("\\\n", ""))]
+    assert command[:2] == [".venv/bin/python", "scripts/deploy_cloud.py"]
+
+    world.published = {OLD_REF: pinned, NEW_REF: SHA}
+    world.changed = changed
+    world.versions = [SHA if pins == [0, 2] else pinned]
+    monkeypatch.chdir(world.root)
+    assert world.module.main(command[2:]) == 0
+    assert world.children.count("az") == 2
+    assert world.pins_at_create == pins
+    # The new record is what lets the next daily check close the issue.
+    assert world.records == _expected_writes(world.versions[0], SHA)
 
 
 def test_waiting_stops_when_the_time_is_up(world, monkeypatch):

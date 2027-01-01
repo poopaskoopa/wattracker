@@ -513,16 +513,16 @@ def render(result: Result) -> str:
             lines += ["", f"### {title} commits not deployed", ""]
             lines += _bullets([f"{_commit_link(s)} {quote(t)}" for s, t in drift.commits])
             lines += ["", "Changed files:", "", *_bullets([quote(p) for p in drift.paths])]
-    # An infra-only change needs --always-deploy; deploy_cloud.py otherwise
-    # stops when no image path changed.
-    flag = " --always-deploy" if result.template.paths else ""
+    # Always --always-deploy: without it deploy_cloud.py stops, successfully, when
+    # the local pins need no change. They can be current while the record is older,
+    # for example after a rollback. Pins that are behind are still updated first.
     lines += [
         "",
         "**Next step (owner):** from a clean, current checkout of `main`:",
         "",
         "```sh",
         ".venv/bin/python scripts/deploy_cloud.py infra/azure/main.local.bicepparam \\",
-        f'  --resource-group "$RESOURCE_GROUP"{flag}',
+        '  --resource-group "$RESOURCE_GROUP" --always-deploy',
         "```",
         "",
         "If this was already deployed by hand, run "

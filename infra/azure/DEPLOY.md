@@ -180,8 +180,10 @@ prints the same command when the running commit could not be confirmed.
 `.github/workflows/cloud-deploy-drift.yml` reads the newest successful record
 daily and keeps one tracking issue open while `main` has undeployed changes to
 the code the cloud image imports, its build inputs, or the deployable files in
-`infra/azure`. It closes the issue once the record is current. For template-only
-drift, add `--always-deploy` to the command above, as the issue says.
+`infra/azure`. It closes the issue once the record is current. The deployment
+command in the issue includes `--always-deploy`: the pins in your parameter file
+can already name the current image while an older one is recorded, and without the
+option the script would then stop without deploying.
 
 The check sees records, not Azure. **A deployment made by hand with raw `az` is
 invisible until you record it**, and so was every deployment made before this

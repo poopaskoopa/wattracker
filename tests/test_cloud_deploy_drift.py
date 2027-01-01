@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -223,8 +224,41 @@ def test_template_drift_needs_a_known_template_commit(repo):
     result = _compare(repo)
     assert result.template == drift.Drift(["infra/azure/main.bicep"], [(sha, "template")])
     assert not result.image.paths
-    assert "--always-deploy" in drift.render(result)
     assert _compare(repo, template=False).current
+
+
+def _commands(body):
+    """Each shell command in an issue body, with its continuation lines joined."""
+    blocks = re.findall(r"```sh\n(.*?)```", body, flags=re.S)
+    return [line for block in blocks for line in block.replace("\\\n", "").splitlines()]
+
+
+@pytest.mark.parametrize("changes", [
+    {"app/util.py": "late = 2\n"},
+    {"infra/azure/main.bicep": "param b string\n"},
+    {"app/util.py": "late = 2\n", "infra/azure/main.bicep": "param b string\n"},
+], ids=["image", "template", "both"])
+def test_the_deploy_command_never_depends_on_the_kind_of_drift(repo, changes):
+    _commit(repo[0], "change", changes)
+    result = _compare(repo)
+    assert sorted([*result.image.paths, *result.template.paths]) == sorted(changes)
+    body = drift.render(result)
+    (command,) = _commands(body)
+    assert shlex.split(command) == [
+        ".venv/bin/python", "scripts/deploy_cloud.py", "infra/azure/main.local.bicepparam",
+        "--resource-group", "$RESOURCE_GROUP", "--always-deploy",
+    ]
+    assert body.count("--always-deploy") == 1
+    assert "already deployed by hand" in body and "--record-only" in body
+
+
+def test_no_drift_raises_no_alert(monkeypatch, repo):
+    root, base = repo
+    _commit(root, "docs only", {"docs/x.md": "x\n"})
+    github = _github(monkeypatch, deployments=[_deployment(1, sha=base, template=base)],
+                     statuses={1: [_status(1, "success")]})
+    assert drift.main(["--repo-root", str(root), "--update-issue"]) == 0
+    assert github.writes == []
 
 
 def test_a_recorded_commit_outside_main_is_an_error(repo):
