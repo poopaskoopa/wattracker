@@ -13,7 +13,7 @@ from typing import Iterable
 from .api import CloudConfig, CloudState, create_cloud_app
 from .client import validate_cloud_endpoint
 from .security import AzureTableSecurityStateBackend
-from .storage import AzureTenantStore
+from .storage import TABLE_CLIENT_BOUNDS, AzureTenantStore
 
 
 def _required(name: str) -> str:
@@ -101,7 +101,11 @@ def create_runtime_app():
     )
     kill_backend.verify_access(writable=False)
     replay_backend = None
+    recheck_backend = None
     if config.plane in {"sync", "all"}:
+        recheck_backend = AzureTableSecurityStateBackend.from_managed_identity(
+            account_name, client_id=client_id, client_options=TABLE_CLIENT_BOUNDS
+        )
         replay_backend = AzureTableSecurityStateBackend.from_managed_identity(
             account_name, table_name="CloudReplay", client_id=client_id
         )
@@ -112,6 +116,7 @@ def create_runtime_app():
         security_backend=security_backend,
         kill_backend=kill_backend,
         replay_backend=replay_backend,
+        recheck_backend=recheck_backend,
         require_persistent_security=True,
     )
     return create_cloud_app(config, state=state)

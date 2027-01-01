@@ -142,6 +142,8 @@ class _Table:
             first, self.before_update = self.before_update, None
             first()
         self._raise_if("update", key)
+        if key not in self.rows:
+            raise _sdk_error(ResourceNotFoundError, 404)
         if self.rows[key]["etag"] != etag:
             raise _sdk_error(ResourceModifiedError, 412)
         self._put(entity)
@@ -313,8 +315,8 @@ FAULTS = [
     ("admin_revoke", "get", "writer"),
     ("devices", "get", "device-seen"),
     # write
-    ("revoke", "upsert", "device"),
-    ("admin_revoke", "upsert", "writer"),
+    ("revoke", "update", "device"),
+    ("admin_revoke", "update", "writer"),
     # update
     ("refresh", "get", GUARD),
     ("refresh", "update", GUARD),
@@ -494,7 +496,7 @@ def test_retrying_an_edit_after_a_lost_response_queues_it_once(cloud):
 
 
 def test_retrying_a_revocation_after_a_lost_response_stays_revoked(cloud):
-    cloud.table.fail("upsert", "device", LOST, after=True)
+    cloud.table.fail("update", "device", LOST, after=True)
     _assert_unavailable(cloud.revoke())
     cloud.table.fault = None
     assert cloud.revoke().status_code == 200
@@ -547,6 +549,8 @@ def _plain_row(table, kind, value, *, consumed=False):
     ("enroll", "update", "invitation"),
     ("enroll", "create", "writer"),
     ("annotate", "update", "device"),
+    ("revoke", "update", "device"),
+    ("admin_revoke", "update", "writer"),
 ])
 def test_a_resent_write_still_succeeds(cloud, call, op, kind):
     cloud.table.resend(op, kind)

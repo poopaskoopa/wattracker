@@ -259,6 +259,10 @@ class CloudState:
     # delete from the shared auth table -- which is every plane but the read
     # one, whose managed identity is the only one holding the delete action.
     sweeper: Any = None
+    # The same credentials as ``credentials``, over a client with the object
+    # store's short timeouts, for a lookup made while holding the scope lease.
+    # ``None`` means ``credentials`` itself.
+    recheck_credentials: Any = None
 
     @classmethod
     def create(
@@ -271,6 +275,7 @@ class CloudState:
         replay_backend: SecurityStateBackend | None = None,
         quota_backend: SecurityStateBackend | None = None,
         kill_backend: SecurityStateBackend | None = None,
+        recheck_backend: SecurityStateBackend | None = None,
         require_persistent_security: bool = False,
     ) -> "CloudState":
         # Every plane now consumes replay nonces: the read plane verifies
@@ -390,6 +395,13 @@ class CloudState:
                 backend=replay_backend,
             ),
             sweeper=sweeper,
+            recheck_credentials=(
+                None if recheck_backend is None
+                else CredentialRegistry(
+                    config.server_secret, backend=recheck_backend,
+                    clock=config.clock,
+                )
+            ),
         )
 
 
@@ -630,6 +642,33 @@ def _writer_auth(
     if credential is None or not _has_capability(credential, capability):
         raise HTTPException(status_code=401, detail="writer authorization required")
     return credential
+
+
+def _require_still_authorized(
+    registry: CredentialRegistry, credential: Any, capability: str
+) -> None:
+    """Look an authenticated credential up again, just before its write.
+
+    It may have been revoked or removed since the request began.  That gets the
+    refusal ``_writer_auth`` gives, and a lookup that fails is a 503.
+    """
+    credential_id = credential.credential_id
+    try:
+        current = (
+            registry.resolve_device(credential_id)
+            if isinstance(credential, DeviceCredential)
+            else registry.resolve_writer(credential_id)
+        )
+    except SecurityStateUnavailable:
+        raise
+    except Exception as exc:
+        raise SecurityStateUnavailable("credential lookup unavailable") from exc
+    if (
+        current is None
+        or not _has_capability(current, capability)
+        or _scope(current) != _scope(credential)
+    ):
+        raise HTTPException(status_code=401, detail="writer authorization required")
 
 
 def _require_public_api_for_device_or_reader(state: CloudState) -> None:
@@ -1154,19 +1193,35 @@ def create_cloud_app(
                 ) from exc
             if activity is None or getattr(activity, "deleted", False) or getattr(activity, "kind", None) != "activity":
                 return _not_found()
+
+            def submit() -> tuple[str, float | None]:
+                queue = edit_queue()
+                outcome = queue.submit(
+                    namespace,
+                    scope,
+                    edit_id=edit_id,
+                    activity_id=activity_id,
+                    rpe=rpe,
+                    base_rpe=base_rpe,
+                    submitted_by=credential.credential_id,
+                )
+                # After the write, so that no change to the device before it is
+                # missed.  A revoked device's edit may stay: the next pull
+                # rejects it.
+                try:
+                    _require_still_authorized(
+                        state.credentials, credential, "annotate"
+                    )
+                except HTTPException:
+                    if state.credentials.device_removed(credential.credential_id):
+                        queue.discard(namespace, scope)
+                    raise
+                return outcome
+
             try:
                 state.quotas.admit_edit(namespace, scope, credential.credential_id)
                 with state.quotas.backend_slot(namespace):
-                    status, expires_at = await run_in_threadpool(
-                        edit_queue().submit,
-                        namespace,
-                        scope,
-                        edit_id=edit_id,
-                        activity_id=activity_id,
-                        rpe=rpe,
-                        base_rpe=base_rpe,
-                        submitted_by=credential.credential_id,
-                    )
+                    status, expires_at = await run_in_threadpool(submit)
             except EditQueueFull:
                 return _error(429, "edit queue full", retry_after=60, code="edit_queue_full")
             except QuotaExceeded as exc:
@@ -2351,6 +2406,17 @@ def create_cloud_app(
                 return _error(400, "invalid sync batch")
             if batch.batch_id != idem or batch.revision != revision:
                 return _error(401, "writer authorization required")
+
+            def recheck() -> None:
+                registry = state.recheck_credentials
+                _require_still_authorized(
+                    state.credentials if registry is None else registry,
+                    writer, "write",
+                )
+
+            # Once here, because the body may have taken a while and nothing
+            # has been charged yet, and once more under the scope lease.
+            recheck()
             try:
                 # The body is bounded and the store's current scope is selected
                 # only from the verified writer.  No caller partition/path is
@@ -2364,7 +2430,9 @@ def create_cloud_app(
                     installation_stored_bytes=installation_usage + len(decoded),
                 )
                 with state.quotas.backend_slot():
-                    result = state.store.apply(namespace, scope, batch)
+                    result = state.store.apply(
+                        namespace, scope, batch, recheck=recheck
+                    )
             except QuotaExceeded as exc:
                 return _error(exc.status_code, "write quota exceeded", retry_after=exc.retry_after)
             except StaleRevision:

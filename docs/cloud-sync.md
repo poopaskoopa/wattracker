@@ -313,6 +313,13 @@ finishes it. A batch that meets somebody else's lease also answers 503. Both say
 `Retry-After: 60`, which outlasts a lease left by a process that died. Once a
 batch is committed, failing to release the lease is only logged.
 
+A batch looks its writer up again before it is charged, and once more after it
+got the lease and before its first write. A writer that was revoked or removed
+since the request began, or has lost the scope or the `write` capability, gets
+the usual 401. A lookup that fails is a 503. An edit looks its phone up again the
+same way, right after it is queued, and pairing looks up its writer. Nothing but
+enrollment, pairing and a submitted edit creates a credential or queue row.
+
 A wipe cannot be sent again, so after a lost lease or a storage outage its purge
 carries on with what is left. It gives up after 65 seconds without deleting
 anything. It also breaks a lease it meets, so a sync that is still running stops

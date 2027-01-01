@@ -71,11 +71,11 @@ SCOPE_LEASE_SECONDS: Final = 60
 #: The time allowed for one storage call, its retry included.  The lease fences
 #: nothing by itself: a write still under way when it expires lands among the
 #: next holder's.  So a write starts only with this much of the lease left, and
-#: ``_STORAGE_CLIENT_BOUNDS`` sets the SDKs' timeouts and retries to fit, where
+#: ``STORAGE_CLIENT_BOUNDS`` sets the SDKs' timeouts and retries to fit, where
 #: their own defaults add up to ten minutes.  This makes a late write unlikely,
 #: not impossible: those settings do not limit a call's total time.
 STORAGE_CALL_SECONDS: Final = 45
-_STORAGE_CLIENT_BOUNDS: Final = {
+STORAGE_CLIENT_BOUNDS: Final = {
     "connection_timeout": 5,
     "read_timeout": 15,
     "retry_total": 1,
@@ -87,6 +87,9 @@ _BLOB_RETRY_WAIT: Final = {
 #: The Table client may be told by the service how long to wait before the
 #: retry.  Past this many seconds it gives up instead.
 _TABLE_RETRY_DEADLINE_SECONDS: Final = 20
+TABLE_CLIENT_BOUNDS: Final = {
+    **STORAGE_CLIENT_BOUNDS, "timeout": _TABLE_RETRY_DEADLINE_SECONDS,
+}
 #: How long :meth:`AzureTenantStore.purge_scope` keeps trying without deleting
 #: anything (#170).  The purge runs *after* the wipe has deleted the rider's
 #: credentials, so giving up at the first conflict would strand the data with
@@ -228,13 +231,20 @@ class MemoryTenantStore:
         batch: SyncBatch,
         *,
         now: Optional[datetime] = None,
+        recheck: Optional[Callable[[], None]] = None,
     ) -> ApplyResult:
-        """Atomically apply a batch in exactly one verified scope."""
+        """Atomically apply a batch in exactly one verified scope.
+
+        ``recheck`` runs once nobody else can write the scope and before
+        anything is written.  It raises to refuse the batch.
+        """
         scope = self._scope(namespace, local_user_scope)
         now = now or datetime.now(timezone.utc)
         digest = hashlib.sha256(batch.digest_material()).hexdigest()
         batch_key = (*scope, batch.batch_id)
         with self._lock:
+            if recheck is not None:
+                recheck()
             prior = self._batches.get(batch_key)
             if prior is not None:
                 if prior.digest != digest:
@@ -672,14 +682,13 @@ class AzureTenantStore:
         blob_service = BlobServiceClient(
             account_url=f"https://{storage_account_name}.blob.core.windows.net",
             credential=credential,
-            **_STORAGE_CLIENT_BOUNDS,
+            **STORAGE_CLIENT_BOUNDS,
             **_BLOB_RETRY_WAIT,
         )
         table_service = TableServiceClient(
             endpoint=f"https://{storage_account_name}.table.core.windows.net",
             credential=credential,
-            **_STORAGE_CLIENT_BOUNDS,
-            timeout=_TABLE_RETRY_DEADLINE_SECONDS,
+            **TABLE_CLIENT_BOUNDS,
         )
         return cls(
             blob_service,
@@ -903,12 +912,24 @@ class AzureTenantStore:
         batch: SyncBatch,
         *,
         now: Optional[datetime] = None,
+        recheck: Optional[Callable[[], None]] = None,
     ) -> ApplyResult:
+        """Apply a batch under the scope lease; it may resume an earlier try.
+
+        ``recheck`` runs once the lease is held and before the first write, and
+        raises to refuse the batch.  Its answer stands for the whole batch:
+        a purge needs the same lease, and a writer that lost it starts no write.
+        """
         del now
         partition = self._partition(namespace, local_user_scope)
         digest = hashlib.sha256(batch.digest_material()).hexdigest()
         marker_row = self._batch_row(batch.batch_id)
         with self._scope_lock(partition) as lease:
+            if recheck is not None:
+                # It is a storage call too, and the lease is renewed after it
+                # like after any other.
+                lease.hold()
+                recheck()
             marker = self._entity(partition, marker_row)
             if marker is not None:
                 if marker.get("Digest") != digest:

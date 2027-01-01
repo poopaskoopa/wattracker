@@ -28,10 +28,15 @@ from wattracker.cloud.limits import (
     PUBLIC_UNAVAILABLE_RETRY_AFTER,
 )
 from wattracker.cloud.models import CloudObject, SyncBatch
+from wattracker.cloud.security import (
+    AzureTableSecurityStateBackend,
+    SecurityStateUnavailable,
+)
 from wattracker.cloud.storage import (
     PURGE_LEASE_DEADLINE_SECONDS,
     SCOPE_LEASE_SECONDS,
     STORAGE_CALL_SECONDS,
+    TABLE_CLIENT_BOUNDS,
     AzureTenantStore,
     ScopeLeaseUnavailable,
     _ScopeLease,
@@ -604,7 +609,7 @@ def test_a_wipe_that_gives_up_is_logged_for_the_operator(cloud, caplog):
 
 
 @pytest.mark.parametrize("failure", ["request", "response", "http-503", "told-to-wait"])
-@pytest.mark.parametrize("call", ["upload", "renew", "delete", "upsert", "create"])
+@pytest.mark.parametrize("call", ["upload", "renew", "delete", "upsert", "create", "recheck"])
 def test_sdk_timeouts_and_retries_add_up_to_less_than_one_call_may_take(
     monkeypatch, call, failure,
 ):
@@ -650,15 +655,22 @@ def test_sdk_timeouts_and_retries_add_up_to_less_than_one_call_may_take(
     monkeypatch.setattr(
         time, "sleep", lambda seconds: setattr(clock, "now", clock.now + seconds)
     )
+    credentials = AzureTableSecurityStateBackend.from_managed_identity(
+        "account", client_id="identity", client_options=TABLE_CLIENT_BOUNDS
+    )
     blob = store._container.get_blob_client("name")
     row = {"PartitionKey": "p", "RowKey": "r"}
     started = clock.now
-    with pytest.raises((ServiceRequestError, ServiceResponseError, HttpResponseError)):
+    with pytest.raises((
+        ServiceRequestError, ServiceResponseError, HttpResponseError,
+        SecurityStateUnavailable,
+    )):
         {
             "upload": lambda: blob.upload_blob(b"x", overwrite=True),
             "renew": lambda: BlobLeaseClient(blob).renew(),
             "delete": blob.delete_blob,
             "upsert": lambda: store._table.upsert_entity(row),
             "create": lambda: store._table.create_entity(row),
+            "recheck": lambda: credentials.read("writer", "a" * 64),
         }[call]()
     assert ends and ends[-1] - started <= STORAGE_CALL_SECONDS
