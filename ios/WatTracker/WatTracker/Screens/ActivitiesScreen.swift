@@ -354,42 +354,34 @@ struct StreamCharts: View {
     var durationSeconds: Double?
     @State private var hidden: Set<String> = []
     @State private var expanded = false
-    @State private var selectedMinutes: Double?
+    // Not private, so a test can select a sample and count the chart's builds.
+    @State var selection = StreamSelectionState()
+    @State var cache = StreamChartCache()
 
     var body: some View {
         Panel { chartContent(expanded: false) }
-            .fullScreenCover(isPresented: $expanded, onDismiss: { selectedMinutes = nil }) {
+            .fullScreenCover(isPresented: $expanded, onDismiss: { selection.minutes = nil }) {
                 chartContent(expanded: true)
                     .padding(Spacing.sp4)
                     .background(Palette.bg)
             }
-            .onChange(of: streams) { _, _ in selectedMinutes = nil }
-            .onChange(of: durationSeconds) { _, _ in selectedMinutes = nil }
+            .onChange(of: streams) { _, _ in selection.minutes = nil }
+            .onChange(of: durationSeconds) { _, _ in selection.minutes = nil }
     }
 
     private func chartContent(expanded: Bool) -> some View {
-        let series = CombinedChartSeries.build(from: streams, durationSeconds: durationSeconds)
+        let data = cache.data(for: streams, durationSeconds: durationSeconds)
+        let series = data.series
         let visible = series.filter { !hidden.contains($0.id) }
-        let all = StreamSeries.all(in: streams)
-        let powerAxis = visible.contains { $0.id == "power" }
-            ? CombinedChartSeries.axis(.power, in: all) : nil
+        let powerAxis = visible.contains { $0.id == "power" } ? data.powerAxis : nil
         let sharedAxis = visible.contains { $0.id == "heart-rate" || $0.id == "cadence" }
-            ? CombinedChartSeries.axis(.shared, in: all) : nil
-        let extent = CombinedChartSeries.extent(series)
-        let xTicks = ChartTicks.minutes(upTo: extent)
-        let xEnd = max(extent, 1.0 / 60)
-        let xs = StreamSelection.xs(in: series)
-        let readout = selectedMinutes.flatMap { x in
-            StreamSelection.nearestIndex(xs: xs, at: x).flatMap {
-                StreamReadout(series: series, index: $0, hidden: hidden)
-            }
-        }
+            ? data.sharedAxis : nil
         return VStack(alignment: .leading, spacing: Spacing.sp2) {
             HStack {
                 Text("Ride graphs").heading(.lg)
                 Spacer()
                 Button {
-                    if expanded { selectedMinutes = nil; self.expanded = false }
+                    if expanded { selection.minutes = nil; self.expanded = false }
                     else { self.expanded = true }
                 } label: {
                     Image(systemName: expanded ? "xmark" : "arrow.up.left.and.arrow.down.right")
@@ -411,11 +403,6 @@ struct StreamCharts: View {
                 AxisTitle(sharedAxis?.title ?? "")
             }
             Chart {
-                if let readout {
-                    RuleMark(x: .value("Selected minutes", readout.minutes))
-                        .foregroundStyle(Palette.textBright)
-                        .lineStyle(ChartLine.selection)
-                }
                 ForEach(visible) { s in
                     ForEach(s.points) { p in
                         if s.isBackground {
@@ -454,7 +441,7 @@ struct StreamCharts: View {
             .chartForegroundStyleScale(domain: series.map(\.id), range: series.map(\.color))
             .chartLegend(.hidden)
             .chartYScale(domain: 0...1)
-            .chartXScale(domain: 0...xEnd)
+            .chartXScale(domain: 0...data.xEnd)
             .chartYAxis {
                 if let powerAxis {
                     AxisMarks(position: .leading, values: powerAxis.scaledTicks) { value in
@@ -481,7 +468,10 @@ struct StreamCharts: View {
                     }
                 }
             }
-            .fittedXAxis(xTicks, upTo: xEnd, text: Self.tickLabel)
+            .fittedXAxis(data.xTicks, upTo: data.xEnd, text: Self.tickLabel)
+            .chartBackground { proxy in
+                StreamSelectionRule(data: data, hidden: hidden, selection: selection, proxy: proxy)
+            }
             .chartOverlay { proxy in
                 GeometryReader { geometry in
                     if let anchor = proxy.plotFrame {
@@ -490,25 +480,18 @@ struct StreamCharts: View {
                             if expanded {
                                 Rectangle().fill(.clear).contentShape(Rectangle())
                                     .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                                        select(at: value.location, frame: frame, proxy: proxy, xs: xs, dragging: true)
+                                        select(at: value.location, frame: frame, proxy: proxy, xs: data.xs, dragging: true)
                                     })
                             } else {
                                 // Taps only: vertical drags belong to the surrounding ScrollView.
                                 Rectangle().fill(.clear).contentShape(Rectangle())
                                     .gesture(SpatialTapGesture().onEnded { value in
-                                        select(at: value.location, frame: frame, proxy: proxy, xs: xs)
+                                        select(at: value.location, frame: frame, proxy: proxy, xs: data.xs)
                                     })
                             }
-                            if let readout {
-                                Text(readout.text)
-                                    .font(.manrope(.sm, .bold))
-                                    .foregroundStyle(Palette.textBright)
-                                    .chartReadout()
-                                    .padding(Spacing.sp1)
-                                    .frame(width: max(0, frame.width), alignment: .leading)
-                                    .offset(x: frame.minX, y: frame.minY)
-                                    .allowsHitTesting(false)
-                            }
+                            StreamSelectionReadout(
+                                data: data, hidden: hidden, selection: selection, frame: frame
+                            )
                         }
                     }
                 }
@@ -516,12 +499,12 @@ struct StreamCharts: View {
             .frame(height: expanded ? nil : 220)
             .frame(maxHeight: expanded ? .infinity : nil)
             .accessibilityLabel("Ride graphs chart")
-            .accessibilityValue(readout?.text ?? "No sample selected")
+            .modifier(StreamSelectionValue(data: data, hidden: hidden, selection: selection))
             Text("Time (min). Altitude is a faint background without an axis.")
                 .font(.manrope(.xs)).foregroundStyle(Palette.muted)
         }
         .contentShape(Rectangle())
-        .onTapGesture { selectedMinutes = nil }
+        .onTapGesture { selection.minutes = nil }
     }
 
     private func select(
@@ -530,10 +513,10 @@ struct StreamCharts: View {
         guard let plotX = StreamSelection.plotX(at: point, frame: frame, dragging: dragging),
               let x: Double = proxy.value(atX: plotX),
               let index = StreamSelection.nearestIndex(xs: xs, at: x) else {
-            selectedMinutes = nil
+            selection.minutes = nil
             return
         }
-        selectedMinutes = xs[index]
+        selection.minutes = xs[index]
     }
 
     private static func range(_ s: CombinedChartSeries) -> String {
@@ -554,7 +537,7 @@ struct StreamCharts: View {
             ForEach(series) { s in
                 let off = hidden.contains(s.id)
                 Button {
-                    selectedMinutes = nil
+                    selection.minutes = nil
                     if off { hidden.remove(s.id) } else { hidden.insert(s.id) }
                 } label: {
                     LegendChip(title: s.title, color: s.color, value: Self.range(s))
@@ -567,6 +550,69 @@ struct StreamCharts: View {
                 .accessibilityHint(off ? "Shows this series" : "Hides this series")
             }
         }
+    }
+}
+
+// The parts of the ride chart that follow the selection. Each reads it in its
+// own body, so a new sample redraws these and not the plot.
+
+/// The dashed line through the selected sample, behind the series.
+struct StreamSelectionRule: View {
+    let data: StreamChartData
+    let hidden: Set<String>
+    let selection: StreamSelectionState
+    let proxy: ChartProxy
+
+    var body: some View {
+        GeometryReader { geometry in
+            if let readout = data.readout(at: selection.minutes, hidden: hidden),
+               let anchor = proxy.plotFrame,
+               let x = proxy.position(forX: readout.minutes) {
+                let frame = geometry[anchor]
+                Path { path in
+                    // Upwards, so the dashes start at the bottom as a RuleMark's do.
+                    path.move(to: CGPoint(x: frame.minX + x, y: frame.maxY))
+                    path.addLine(to: CGPoint(x: frame.minX + x, y: frame.minY))
+                }
+                .stroke(Palette.textBright, style: ChartLine.selection)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The selected sample's time and values, over the top of the plot.
+struct StreamSelectionReadout: View {
+    let data: StreamChartData
+    let hidden: Set<String>
+    let selection: StreamSelectionState
+    let frame: CGRect
+
+    var body: some View {
+        if let readout = data.readout(at: selection.minutes, hidden: hidden) {
+            Text(readout.text)
+                .font(.manrope(.sm, .bold))
+                .foregroundStyle(Palette.textBright)
+                .chartReadout()
+                .padding(Spacing.sp1)
+                .frame(width: max(0, frame.width), alignment: .leading)
+                .offset(x: frame.minX, y: frame.minY)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Speaks the selected sample as the chart's value.
+private struct StreamSelectionValue: ViewModifier {
+    let data: StreamChartData
+    let hidden: Set<String>
+    let selection: StreamSelectionState
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue(
+            data.readout(at: selection.minutes, hidden: hidden)?.text ?? "No sample selected"
+        )
     }
 }
 

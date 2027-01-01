@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 final class RideDisplayTests: XCTestCase {
@@ -337,4 +338,114 @@ final class RideDisplayTests: XCTestCase {
                        "1:00 · 245 W · — rpm · — bpm")
     }
 
+}
+
+private extension StreamReadout {
+    init?(series: [CombinedChartSeries], index: Int, hidden: Set<String>) {
+        self.init(series: series, xs: StreamSelection.xs(in: series), index: index, hidden: hidden)
+    }
+}
+
+/// The ride chart works its series out once per stream load, and selecting a
+/// sample does not rebuild it (#582).
+@MainActor
+final class StreamChartDataTests: XCTestCase {
+    private static func streams(_ count: Int, power: Double = 150) -> ActivityStreams {
+        let ramp = (0..<count).map { Double($0 % 300) }
+        return ActivityStreams(streams: .init(
+            time: nil, power: ramp.map { $0 + power }, heartrate: ramp.map { 100 + $0 / 10 },
+            cadence: nil, altitude: ramp.map { 300 - $0 }))
+    }
+
+    func testChartDataMatchesItsParts() throws {
+        for (streams, duration) in [
+            (Self.streams(1_500), 5_160.0 as Double?), (Self.streams(1), nil),
+            (ActivityStreams(streams: .init(
+                time: [0, 60, 180], power: nil, heartrate: nil, cadence: [nil, 80, 90], altitude: nil)), 200),
+        ] {
+            let data = StreamChartData(streams: streams, durationSeconds: duration)
+            let series = CombinedChartSeries.build(from: streams, durationSeconds: duration)
+            let all = StreamSeries.all(in: streams)
+            XCTAssertEqual(data.series.map(\.id), series.map(\.id))
+            XCTAssertEqual(data.series.map { $0.points.map(\.minutes) }, series.map { $0.points.map(\.minutes) })
+            XCTAssertEqual(data.series.map { $0.points.map(\.scaled) }, series.map { $0.points.map(\.scaled) })
+            XCTAssertEqual(data.powerAxis, CombinedChartSeries.axis(.power, in: all))
+            XCTAssertEqual(data.sharedAxis, CombinedChartSeries.axis(.shared, in: all))
+            XCTAssertEqual(data.xEnd, max(CombinedChartSeries.extent(series), 1.0 / 60))
+            XCTAssertEqual(data.xTicks, ChartTicks.minutes(upTo: CombinedChartSeries.extent(series)))
+            XCTAssertEqual(data.xs, StreamSelection.xs(in: series))
+            XCTAssertNil(data.readout(at: nil, hidden: []))
+            let last = data.xs.count - 1
+            XCTAssertEqual(data.readout(at: data.xs[last] + 9, hidden: ["cadence"])?.text,
+                           StreamReadout(series: series, index: last, hidden: ["cadence"])?.text)
+        }
+    }
+
+    func testChartDataIsBuiltAgainOnlyForOtherStreamsOrDuration() {
+        let cache = StreamChartCache()
+        let first = cache.data(for: Self.streams(100), durationSeconds: 600)
+        XCTAssertTrue(cache.data(for: Self.streams(100), durationSeconds: 600) === first)
+        let longer = cache.data(for: Self.streams(100), durationSeconds: 900)
+        XCTAssertFalse(longer === first)
+        XCTAssertEqual(longer.xEnd, 15, accuracy: 1e-9)
+        let other = cache.data(for: Self.streams(100, power: 200), durationSeconds: 900)
+        XCTAssertFalse(other === longer)
+        XCTAssertEqual(other.series.first { $0.id == "power" }?.points.first?.value, 200)
+    }
+
+    /// The chart asks the cache for its data each time it is built.
+    private final class CountingCache: StreamChartCache {
+        var builds = 0
+        override func data(for streams: ActivityStreams, durationSeconds: Double?) -> StreamChartData {
+            builds += 1
+            return super.data(for: streams, durationSeconds: durationSeconds)
+        }
+    }
+
+    func testSelectingASampleDoesNotRebuildTheChart() {
+        let cache = CountingCache()
+        let selection = StreamSelectionState()
+        func chart(_ duration: Double) -> StreamCharts {
+            StreamCharts(streams: Self.streams(300), durationSeconds: duration,
+                         selection: selection, cache: cache)
+        }
+        let host = UIHostingController(rootView: chart(3_600))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        window.rootViewController = host
+        window.isHidden = false
+        func settle() {
+            window.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            window.layoutIfNeeded()
+        }
+        settle()
+        XCTAssertGreaterThan(cache.builds, 0)
+
+        cache.builds = 0
+        for minutes in stride(from: 1.0, through: 50, by: 7) {
+            selection.minutes = minutes
+            settle()
+        }
+        XCTAssertEqual(cache.builds, 0)
+
+        // The same host does rebuild, and drops the selection, for a new ride.
+        host.rootView = chart(1_800)
+        settle()
+        XCTAssertGreaterThan(cache.builds, 0)
+        XCTAssertNil(selection.minutes)
+    }
+
+    /// The other half: what does follow the selection is redrawn by it.
+    func testTheReadoutFollowsTheSelection() {
+        let data = StreamChartData(streams: Self.streams(300), durationSeconds: 3_600)
+        let selection = StreamSelectionState()
+        let changed = expectation(description: "the readout reads the selection")
+        withObservationTracking {
+            _ = StreamSelectionReadout(data: data, hidden: [], selection: selection, frame: .zero).body
+        } onChange: {
+            changed.fulfill()
+        }
+        selection.minutes = 12
+        wait(for: [changed], timeout: 0)
+    }
 }
