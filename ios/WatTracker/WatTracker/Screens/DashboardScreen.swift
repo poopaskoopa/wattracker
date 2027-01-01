@@ -261,6 +261,14 @@ enum LoadWindow: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// A load point with its date already parsed. The charts read `date` from
+/// here, so drawing them never parses one.
+struct DatedLoadPoint: Sendable, Equatable {
+    let point: LoadPoint
+    /// Nil when the published date is missing or unreadable.
+    let date: Date?
+}
+
 /// The subset of a dashboard snapshot the screen needs to render.
 ///
 /// This stays independent of SwiftUI so extraction and windowing can be
@@ -270,21 +278,24 @@ struct DashboardData: Sendable, Equatable {
     let profile: RiderProfile?
     let training: TrainingState?
     let curve: PowerCurve?
-    let loadPoints: [LoadPoint]
+    /// Oldest first, then the ones with no readable date.
+    let loadPoints: [DatedLoadPoint]
     let source: CloudSnapshot.Source
     let asOf: Date
 
-    init(snapshot: CloudSnapshot) {
+    /// `parseDate` is called once per load point, here and nowhere else. It is
+    /// a parameter so a test can count the calls.
+    init(snapshot: CloudSnapshot, parseDate: (String?) -> Date? = Self.date) {
         var profile: RiderProfile?
         var training: TrainingState?
         var curve: PowerCurve?
-        var points: [LoadPoint] = []
+        var points: [DatedLoadPoint] = []
 
         for item in snapshot.items where !item.deleted {
             switch item.payload {
             case let .profile(value): profile = value
             case let .trainingState(value): training = value
-            case let .loadPoint(value): points.append(value)
+            case let .loadPoint(value): points.append(DatedLoadPoint(point: value, date: parseDate(value.date)))
             case let .curve(value): curve = value
             default: break
             }
@@ -294,11 +305,11 @@ struct DashboardData: Sendable, Equatable {
         self.training = training
         self.curve = curve
         self.loadPoints = points.sorted { lhs, rhs in
-            switch (Self.date(lhs.date), Self.date(rhs.date)) {
+            switch (lhs.date, rhs.date) {
             case let (left?, right?): return left < right
             case (_?, nil): return true
             case (nil, _?): return false
-            case (nil, nil): return (lhs.date ?? "") < (rhs.date ?? "")
+            case (nil, nil): return (lhs.point.date ?? "") < (rhs.point.date ?? "")
             }
         }
         source = snapshot.source
@@ -309,8 +320,9 @@ struct DashboardData: Sendable, Equatable {
     /// value is null or the load series is empty. That envelope is not yet
     /// usable dashboard data and should produce the honest empty state.
     var hasAnyData: Bool {
-        if loadPoints.contains(where: { point in
-            point.tss != nil || point.ctl != nil || point.atl != nil || point.tsb != nil
+        if loadPoints.contains(where: { dated in
+            let point = dated.point
+            return point.tss != nil || point.ctl != nil || point.atl != nil || point.tsb != nil
         }) {
             return true
         }
@@ -339,23 +351,24 @@ struct DashboardData: Sendable, Equatable {
     /// training-state object is absent.
     var latestLoadPoint: LoadPoint? {
         loadPoints
-            .filter { point in
-                Self.date(point.date) != nil
+            .filter { dated in
+                let point = dated.point
+                return dated.date != nil
                     && (point.ctl != nil || point.atl != nil || point.tsb != nil)
             }
             .max { lhs, rhs in
-                guard let left = Self.date(lhs.date),
-                      let right = Self.date(rhs.date) else { return false }
+                guard let left = lhs.date, let right = rhs.date else { return false }
                 return left < right
-            }
+            }?
+            .point
     }
 
     /// Keep a window relative to the newest point in the snapshot rather than
     /// the phone's current clock. This matters when an old cache is opened
     /// offline: its useful history must not disappear simply because the
     /// calendar moved on while the phone was disconnected.
-    func points(for window: LoadWindow) -> [LoadPoint] {
-        guard let latest = loadPoints.compactMap({ Self.date($0.date) }).max()
+    func points(for window: LoadWindow) -> [DatedLoadPoint] {
+        guard let latest = loadPoints.compactMap(\.date).max()
         else { return [] }
 
         var calendar = Calendar(identifier: .gregorian)
@@ -366,43 +379,49 @@ struct DashboardData: Sendable, Equatable {
             to: latest
         ) ?? latest
         return loadPoints.filter { point in
-            guard let date = Self.date(point.date) else { return false }
+            guard let date = point.date else { return false }
             return date >= cutoff && date <= latest
         }
     }
 
     /// One positive, finite TSS day per load point, ready to draw as a bar.
     /// Zero, negative, missing and non-finite days draw nothing, as on Android.
-    static func tssBars(_ points: [LoadPoint]) -> [(date: Date, tss: Double)] {
-        points.compactMap { point in
-            guard let date = date(point.date), let tss = point.tss,
+    static func tssBars(_ points: [DatedLoadPoint]) -> [(date: Date, tss: Double)] {
+        points.compactMap { dated in
+            guard let date = dated.date, let tss = dated.point.tss,
                   tss.isFinite, tss > 0 else { return nil }
             return (date, tss)
         }
     }
 
     /// Parse both the date-only load-point wire value and the timestamp shape
-    /// used by the other cloud collections. The formatter is local to the
-    /// call because DateFormatter is mutable and the screen may map data from
-    /// more than one task over its lifetime.
+    /// used by the other cloud collections.
     static func date(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let formats = [
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS",
-            "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd",
-        ]
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = format
+        for formatter in dateFormatters {
             if let date = formatter.date(from: value) { return date }
         }
         return nil
+    }
+
+    /// Date-only first, because that is what every load point carries.
+    ///
+    /// Shared, and never mutated after construction: `DateFormatter` is
+    /// documented thread-safe for parsing on iOS 7 and later, and building one
+    /// per date is what made this screen stall (#582).
+    private static let dateFormatters: [DateFormatter] = [
+        "yyyy-MM-dd",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
     }
 
     static func number(_ value: Double?, suffix: String = "") -> String {
@@ -537,7 +556,7 @@ private struct RecentRidesStrip: View {
     }
 }
 
-private struct LoadSeriesPoint: Identifiable {
+struct LoadSeriesPoint: Identifiable {
     enum Metric: String, CaseIterable {
         case ctl = "CTL"
         case atl = "ATL"
@@ -559,17 +578,12 @@ private struct LoadSeriesPoint: Identifiable {
     let date: Date
     let metric: Metric
     let value: Double
-}
 
-private struct LoadChart: View {
-    let points: [LoadPoint]
-    @Binding var window: LoadWindow
-
-    private var bars: [(date: Date, tss: Double)] { DashboardData.tssBars(points) }
-
-    private var series: [LoadSeriesPoint] {
-        points.flatMap { point -> [LoadSeriesPoint] in
-            guard let date = DashboardData.date(point.date) else { return [] }
+    /// The CTL, ATL and TSB values of every dated point.
+    static func series(_ points: [DatedLoadPoint]) -> [LoadSeriesPoint] {
+        points.flatMap { dated -> [LoadSeriesPoint] in
+            guard let date = dated.date else { return [] }
+            let point = dated.point
             let values: [(LoadSeriesPoint.Metric, Double?)] = [
                 (.ctl, point.ctl), (.atl, point.atl), (.tsb, point.tsb),
             ]
@@ -583,9 +597,15 @@ private struct LoadChart: View {
             }
         }
     }
+}
+
+private struct LoadChart: View {
+    let points: [DatedLoadPoint]
+    @Binding var window: LoadWindow
 
     var body: some View {
-        let series = series
+        let series = LoadSeriesPoint.series(points)
+        let bars = DashboardData.tssBars(points)
         ChartCard(title: "Fitness / Fatigue / Form") {
             SegmentedPills(
                 label: "Window",
@@ -607,12 +627,14 @@ private struct LoadChart: View {
                         )
                     }
                 }
-                chart(series)
+                chart(series, bars)
             }
         }
     }
 
-    private func chart(_ series: [LoadSeriesPoint]) -> some View {
+    private func chart(
+        _ series: [LoadSeriesPoint], _ bars: [(date: Date, tss: Double)]
+    ) -> some View {
         let dates = bars.map(\.date) + series.map(\.date)
         let domain = DateTicks.domain(of: dates) ?? .distantPast ... .distantFuture
         return Chart {
