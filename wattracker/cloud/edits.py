@@ -259,21 +259,9 @@ class EditQueue:
                 })
         return rows[:_PENDING_LIMIT + _SETTLED_LIMIT]
 
-    def pull(self, namespace: str, scope: str) -> list[dict[str, Any]]:
-        key = edit_queue_key(namespace, scope)
+    def _resolve_submitters(self, submitters: set[str]) -> dict[str, Any]:
         try:
-            current = self._backend.read(EDIT_QUEUE_KIND, key)
-            if current is None:
-                return []
-        except Exception as exc:
-            raise SecurityStateUnavailable("edit queue unavailable") from exc
-        submitters = {
-            item["submitted_by"]
-            for item in current.get("pending", [])
-            if isinstance(item, Mapping) and isinstance(item.get("submitted_by"), str)
-        } if isinstance(current, Mapping) else set()
-        try:
-            resolved = {
+            return {
                 submitter: self._resolve_device(submitter) if self._resolve_device else None
                 for submitter in submitters
             }
@@ -281,7 +269,30 @@ class EditQueue:
             raise
         except Exception as exc:
             raise SecurityStateUnavailable("edit queue unavailable") from exc
+
+    def pull(self, namespace: str, scope: str) -> list[dict[str, Any]]:
+        key = edit_queue_key(namespace, scope)
+        try:
+            current = self._backend.read(EDIT_QUEUE_KIND, key)
+            if current is None:
+                return []
+            submitters = {
+                item["submitted_by"]
+                for item in current.get("pending", [])
+                if isinstance(item, Mapping) and isinstance(item.get("submitted_by"), str)
+            } if isinstance(current, Mapping) else set()
+        except Exception as exc:
+            raise SecurityStateUnavailable("edit queue unavailable") from exc
+        resolved = self._resolve_submitters(submitters)
         result: list[dict[str, Any]] = []
+
+        def allowed(device: Any) -> bool:
+            return (
+                device is not None
+                and device.namespace == namespace
+                and device.local_user_scope == scope
+                and device.has_capability("annotate")
+            )
 
         def transform(queue: dict[str, Any], now: float) -> None:
             result.clear()
@@ -295,13 +306,7 @@ class EditQueue:
                     # its credential can be resolved outside the CAS lock.
                     kept.append(item)
                     continue
-                device = resolved[submitter]
-                if (
-                    device is None
-                    or device.namespace != namespace
-                    or device.local_user_scope != scope
-                    or not device.has_capability("annotate")
-                ):
+                if not allowed(resolved[submitter]):
                     queue["settled"].append({
                         "edit_id": item["edit_id"], "submitted_by": item["submitted_by"],
                         "activity_id": item["activity_id"], "rpe": item["rpe"],
@@ -314,6 +319,15 @@ class EditQueue:
             result.extend(sorted(pullable, key=lambda item: (item["created_at"], item["edit_id"]))[:_PENDING_LIMIT])
 
         self._update(namespace, scope, transform)
+        # Devices can change while the update runs. Resolve the pulled ones
+        # once more, outside the CAS lock, and if any is no longer allowed
+        # repeat the update with the fresh answers: it settles that device's
+        # edits as rejected and rebuilds the result without them. Pulled edits
+        # stay pending until acknowledged, so a failure here loses nothing.
+        confirmed = self._resolve_submitters({item["submitted_by"] for item in result})
+        if not all(allowed(device) for device in confirmed.values()):
+            resolved = confirmed
+            self._update(namespace, scope, transform)
         return [{field: item[field] for field in ("edit_id", "activity_id", "rpe", "base_rpe", "created_at")} for item in result]
 
     def ack(self, namespace: str, scope: str, results: list[dict[str, str]]) -> int:
