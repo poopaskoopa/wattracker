@@ -3853,7 +3853,9 @@ class CredentialRegistry:
     ) -> None:
         context_id_digest = self._context_digest(record.context.context_id)
         if len(self._contexts) >= self._context_capacity:
-            raise RuntimeError("context capacity is full")
+            # Retryable: contexts expire within minutes, and a 404 would count
+            # against a phone that did nothing wrong.
+            raise SecurityStateUnavailable("context capacity is full")
         if self._backend is not None:
             if not self._backend.create(
                 "context", token_digest.hex(), _context_value(record)

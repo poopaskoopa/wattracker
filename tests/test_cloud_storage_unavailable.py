@@ -35,6 +35,7 @@ from wattracker.cloud.security import (
     AzureTableSecurityStateBackend,
     CredentialRegistry,
     MemorySecurityStateBackend,
+    READER_CONTEXT_TTL_SECONDS,
     SecurityStateUnavailable,
     generate_signing_keypair,
 )
@@ -176,11 +177,11 @@ class _Cloud:
         return self.client.get("/api/v1/context", headers=_reader_headers(self.token))
 
     def sync(self):
-        body = json.dumps({"batch_id": "b1", "revision": 1, "objects": [
-            {"object_id": "activity-1", "kind": "activity", "revision": 1,
+        body = json.dumps({"batch_id": "b1", "revision": 2, "objects": [
+            {"id": "activity-2", "kind": "activity", "revision": 2,
              "data": {}},
         ]}).encode()
-        return self.signed("POST", "/api/v1/sync/batches", "b1", body, revision=1)
+        return self.signed("POST", "/api/v1/sync/batches", "b1", body, revision=2)
 
     def devices(self):
         return self.client.get(
@@ -301,6 +302,13 @@ FAULTS = [
 ]
 
 
+@pytest.mark.parametrize("call", sorted({call for call, _op, _kind in FAULTS}))
+def test_every_faulted_call_succeeds_while_storage_is_healthy(cloud, call):
+    """Otherwise a fault test could pass on a request that never worked."""
+    response = getattr(cloud, call)()
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("error", [
     ServiceRequestError("no route to storage"),
     ServiceResponseError("connection reset"),
@@ -403,6 +411,26 @@ def test_the_cause_is_logged_by_type_only(cloud, caplog):
     assert cloud.phone.credential_id not in caplog.text
 
 
+def test_a_full_context_cache_is_retryable_until_contexts_expire(cloud):
+    cloud.state.credentials._context_capacity = 1
+    _assert_unavailable(cloud.refresh())
+    cloud.clock.value += READER_CONTEXT_TTL_SECONDS + 1
+    assert cloud.refresh().status_code == 200
+
+
+def test_a_failed_activity_lookup_logs_its_cause(cloud, monkeypatch, caplog):
+    assert cloud.annotate().status_code == 200
+
+    def down(*_args):
+        raise ServiceRequestError("secret-account.example")
+
+    monkeypatch.setattr(cloud.state.store, "get", down)
+    with caplog.at_level(logging.WARNING, logger="wattracker.cloud.api"):
+        _assert_unavailable(cloud.edit())
+    assert "ServiceRequestError" in caplog.text
+    assert "secret-account" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # A write whose outcome was unknown: committed, then the response was lost
 # ---------------------------------------------------------------------------
@@ -451,6 +479,22 @@ def test_a_replay_claim_the_sdk_sent_twice_is_not_called_a_replay(cloud):
     assert cloud.table.hits == 1
     cloud.table.fault = None
     assert cloud.refresh(nonce="sent-once").status_code == 404
+
+
+def test_a_claim_row_without_a_claim_value_is_a_replay():
+    """Rows written before the field existed belong to an earlier request."""
+    backend = AzureTableSecurityStateBackend(_Table())
+    backend.write("nonce", "a" * 64, {"expires_at": 1_600.0})
+    assert backend.claim_replay(
+        "nonce", "a" * 64, expires_at=1_700.0, now=1_000.0
+    ) is False
+
+
+def test_an_unreadable_claim_conflict_is_neither_accepted_nor_a_replay(cloud):
+    assert cloud.refresh(nonce="conflict").status_code == 200
+    cloud.table.fail("get", "nonce", ServiceRequestError("down"))
+    _assert_unavailable(cloud.refresh(nonce="conflict"))
+    assert cloud.table.hits == 1
 
 
 @pytest.mark.parametrize("call, kind", [

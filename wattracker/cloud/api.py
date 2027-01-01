@@ -1130,8 +1130,10 @@ def create_cloud_app(
                 activity = await run_in_threadpool(
                     state.store.get, namespace, scope, f"activity-{activity_id}"
                 )
-            except Exception:
-                raise SecurityStateUnavailable("activity lookup unavailable")
+            except Exception as exc:
+                raise SecurityStateUnavailable(
+                    "activity lookup unavailable"
+                ) from exc
             if activity is None or getattr(activity, "deleted", False) or getattr(activity, "kind", None) != "activity":
                 return _not_found()
             try:
