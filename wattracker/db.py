@@ -14,11 +14,13 @@ import logging
 import math
 import os
 import sqlite3
+import threading
 import urllib.parse
+import weakref
 import zlib
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Union
 
-from .config import db_path
+from .config import db_path, is_db_path
 from .config import _is_restricted, _restrict
 from .paths import safe_zwift_id
 from .timeutil import (
@@ -34,16 +36,27 @@ _log = logging.getLogger(__name__)
 SCHEMA_VERSION = 39
 
 
-def _restrict_db_files(path: str) -> None:
+#: One attempt at a time, so that no thread can reset the ACL of a file that
+#: another has just restricted and is about to write to.
+_restrict_lock = threading.Lock()
+
+
+def _restrict_db_files(
+    path: str, suffixes: Sequence[str] = ("", "-wal", "-shm")
+) -> bool:
     """Best-effort owner-only lockdown of the DB file and its WAL/SHM sidecars.
 
     The DB holds password hashes and encrypted Zwift credentials, so it must not
     be readable by other accounts. Delegates to ``config._restrict``: 0600 on
     POSIX, an owner-only ACL on Windows. Best-effort - filesystems that don't
-    support either (some network mounts) must not crash the app.
+    support either (some network mounts) must not crash the app. Returns whether
+    every file exists and was restricted.
     """
-    for p in (path, path + "-wal", path + "-shm"):
-        _restrict(p, 0o600, is_dir=False, once=True)
+    with _restrict_lock:
+        return all([
+            _restrict(path + suffix, 0o600, is_dir=False, once=True)
+            for suffix in suffixes
+        ])
 
 # In-app rides are named "Ride <ISO date> <workout name>" (ble/runner.py);
 # imported rows carry the .fit file's basename. The distinction is what tells
@@ -1001,6 +1014,63 @@ def read_only_uri(path: str) -> str:
     return "file:" + urllib.parse.quote(os.path.abspath(path), safe="/") + "?mode=ro"
 
 
+class _SidecarKeepingConnection(sqlite3.Connection):
+    """Leaves an empty -wal and the -shm behind when it is the last to close.
+
+    SQLite deletes both with the last connection, so the next one would create
+    new ones. Where they have to be restricted one by one, that would start
+    several processes per connection.
+    """
+
+    _open: "weakref.WeakSet[_SidecarKeepingConnection]" = weakref.WeakSet()
+    _open_lock = threading.Lock()
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        with self._open_lock:
+            self._open.add(self)
+
+    def close(self) -> None:
+        with self._open_lock:  # or two could each leave it to the other
+            if set(self._open) == {self}:
+                self._fold_wal()
+            super().close()
+            self._open.discard(self)
+
+    def _fold_wal(self) -> None:
+        """Do by hand what SQLite does on the last close, except the deletion.
+
+        A -wal with data must not stay: it would be applied to a database put in
+        place of this one.
+        """
+        try:
+            self.rollback()
+            self.execute("PRAGMA busy_timeout=0")
+            if not self.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                self.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        except sqlite3.Error:
+            pass  # another program is using it: an ordinary close is right
+
+
+def _restrict_before_open(target: str, create: bool) -> bool:
+    """Windows: restrict the app's database before SQLite reads or writes it.
+
+    A new one is created here, empty, so that it is restricted before it has any
+    content. Returns whether -wal and -shm must be restricted as well: they
+    inherit the right ACL only in a folder that the app has restricted, and any
+    other folder is left as it is. If the database itself is refused they are
+    not tried, because every connection retries.
+    """
+    if create:
+        try:
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except OSError:
+            pass  # usually there already; otherwise SQLite reports the problem
+    return _restrict_db_files(target, ("",)) and not _is_restricted(
+        os.path.dirname(target)
+    )
+
+
 def connect(
     path: Optional[str] = None, *, read_only: bool = False, durable: bool = False,
 ) -> sqlite3.Connection:
@@ -1010,8 +1080,15 @@ def connect(
     when something outside the database is changed on the strength of the write.
     """
     target = path or db_path()
+    sidecars = False
+    if os.name == "nt" and (not path or is_db_path(path)):
+        sidecars = _restrict_before_open(target, create=not read_only)
     if read_only:
         conn = sqlite3.connect(read_only_uri(target), uri=True, timeout=10)
+    elif sidecars:
+        conn = sqlite3.connect(
+            target, timeout=10, factory=_SidecarKeepingConnection
+        )
     else:
         conn = sqlite3.connect(target, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -1026,6 +1103,12 @@ def connect(
     conn.execute("PRAGMA busy_timeout=10000")
     if not read_only:
         conn.execute("PRAGMA journal_mode=WAL")
+        if sidecars:
+            # Any read creates them, still empty, and this open connection keeps
+            # them in place. Nothing may be written before they are restricted.
+            # A read-only connection needs no check, as it writes neither.
+            conn.execute("PRAGMA user_version").fetchall()
+            _restrict_db_files(target, ("-wal", "-shm"))
         conn.execute("PRAGMA synchronous=NORMAL")
         # A checkpoint by any connection may retire the log that made a durable
         # commit safe, so it has to reach the disk too. macOS only: elsewhere
@@ -1034,12 +1117,6 @@ def connect(
         if durable:
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA fullfsync=ON")
-    if os.name == "nt" and not path and _is_restricted(os.path.dirname(target)):
-        # The data dir's ACL covers a database created in it, but not one moved
-        # in from elsewhere while the app runs: a move keeps the old ACL. Left
-        # to init_db where the folder is not restricted (WATTRACKER_DB, or every
-        # grant refused), because each connection would pay for a full retry.
-        _restrict(target, 0o600, is_dir=False, once=True)
     return conn
 
 

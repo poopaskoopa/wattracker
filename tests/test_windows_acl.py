@@ -20,12 +20,17 @@ future edit reverts to the bare name these tests must fail, which is what
 ``test_windows_icacls_is_never_a_bare_or_relative_name`` exists to guarantee
 even if the exact-argv assertions are ever loosened.
 """
+import gc
 import getpass
 import logging
 import ntpath
 import os
+import sqlite3
 import subprocess
+import threading
+import time
 import types
+from contextlib import closing
 
 import pytest
 
@@ -1019,22 +1024,341 @@ def test_windows_repeated_connects_and_config_loads_spawn_nothing(
     assert calls == []
 
 
-def test_windows_connecting_to_a_relocated_database_spawns_nothing(monkeypatch):
-    """With WATTRACKER_DB set, init_db alone restricts the file. A share that
-    refuses every grant would otherwise cost a full retry per connection."""
+# WATTRACKER_DB names a database in a folder the app does not restrict, so
+# nothing is inherited and each file is restricted on its own. conftest sets it.
+
+
+@pytest.fixture()
+def nt_relocated(tmp_path, monkeypatch):
+    """The path of a relocated database on "Windows", which does not exist yet."""
+    monkeypatch.setattr(os, "name", "nt")
+    folder = tmp_path / "elsewhere"
+    folder.mkdir()
+    monkeypatch.setenv("WATTRACKER_DB", str(folder / "wt.db"))
+    return folder / "wt.db"
+
+
+def _files(path):
+    return [str(path), f"{path}-wal", f"{path}-shm"]
+
+
+def _add_user(conn):
+    conn.execute(
+        "INSERT INTO users (username, password_hash, created, onboarding_complete)"
+        " VALUES (hex(randomblob(8)), 'x', 'x', 1)"
+    )
+
+
+def _write(conn):
+    _add_user(conn)
+    conn.commit()
+
+
+def test_windows_a_relocated_database_is_restricted_before_it_has_content(
+    nt_relocated, monkeypatch
+):
+    """First creation: each file is still empty when its grant runs, and the
+    folder around them is left alone."""
     from wattracker import db
 
-    monkeypatch.setattr(os, "name", "nt")
+    sizes = []
+
+    def out(argv):
+        if "/grant:r" in argv and not argv[1].endswith("-shm"):
+            sizes.append(os.path.getsize(argv[1]))
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    conn = db.connect()
+    try:
+        assert sizes == [0, 0]
+        assert _targets(calls) == _files(nt_relocated)
+    finally:
+        conn.close()
+
+
+def test_windows_an_unchanged_relocated_database_spawns_nothing(
+    nt_relocated, monkeypatch
+):
+    """Also when every connection is the last one, and when it has written."""
+    from wattracker import db
+
     calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    assert _targets(calls) == _files(nt_relocated)
+
+    for path in (None, str(nt_relocated)) * 2:
+        conn = db.connect(path)
+        _write(conn)
+        conn.close()
+        db.connect(path, read_only=True).close()
+        db.init_db()
+
+    assert calls == []
+
+
+def test_windows_a_replaced_relocated_database_is_restricted_on_connect(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    other = str(nt_relocated.with_name("other.db"))
+    db.init_db(other)
+    db.init_db()
+    _targets(calls)
+    # The closed connection left nothing that SQLite would apply to a new file.
+    assert os.path.getsize(f"{nt_relocated}-wal") == 0
+
+    for suffix in ("", "-wal", "-shm"):  # the old inodes stay in use
+        os.rename(f"{nt_relocated}{suffix}", f"{nt_relocated}{suffix}.old")
+    os.rename(other, nt_relocated)
+    conn = db.connect()
+    try:
+        assert _targets(calls) == _files(nt_relocated)
+        _write(conn)
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+
+def test_windows_recreated_sidecars_are_restricted_on_connect(
+    nt_relocated, monkeypatch
+):
+    """Another program can still be the last to close, and delete them."""
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    for turn in range(2):
+        _targets(calls)
+        for suffix in ("-wal", "-shm"):
+            os.rename(f"{nt_relocated}{suffix}", f"{nt_relocated}{suffix}.{turn}")
+        conn = db.connect()
+        try:
+            assert os.path.getsize(f"{nt_relocated}-wal") == 0
+            assert _targets(calls) == _files(nt_relocated)[1:]
+        finally:
+            conn.close()
+
+
+@pytest.mark.parametrize("refused", ["", "-wal", "-shm"])
+def test_windows_a_refused_relocated_file_is_retried_on_connect(
+    nt_relocated, monkeypatch, refused
+):
+    """The sidecars wait for the database: both would be refused alike, and
+    every connection pays for the attempt."""
+    from wattracker import db
+
+    path = f"{nt_relocated}{refused}"
+    failing = [True]
+
+    def out(argv):
+        if failing[0] and argv[1] == path:
+            raise subprocess.CalledProcessError(5, argv)
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    db.connect().close()
+    everything = _files(nt_relocated)
+    assert _targets(calls) == (everything if refused else [path])
+    db.connect().close()
+    assert _targets(calls) == [path]
+
+    failing[0] = False
+    db.connect().close()
+    assert _targets(calls) == ([path] if refused else everything)
     db.connect().close()
     assert calls == []
 
 
-def test_windows_connecting_retries_only_the_data_dir_when_grants_fail(
+def test_windows_an_unrelated_path_is_not_restricted_on_connect(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.connect(str(nt_relocated.with_name("other.db"))).close()
+    assert calls == []
+    assert os.listdir(nt_relocated.parent) == ["other.db"]  # closed as usual
+
+
+def test_windows_another_spelling_of_the_database_counts_as_the_database(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    monkeypatch.chdir(nt_relocated.parent)
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.connect("wt.db").close()
+    assert _targets(calls) == _files("wt.db")
+    db.connect().close()
+    assert calls == []
+
+    os.link(nt_relocated, "link.db")
+    db.connect("link.db").close()
+    assert _targets(calls) == _files("link.db")
+
+
+def test_windows_reading_neither_creates_nor_needs_the_sidecar_check(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    with pytest.raises(sqlite3.OperationalError):
+        db.connect(read_only=True)
+    assert os.listdir(nt_relocated.parent) == []
+
+    nt_relocated.write_bytes(b"")
+    db.connect(read_only=True).close()
+    assert _targets(calls) == [str(nt_relocated)]
+
+
+def test_windows_closing_folds_committed_data_into_the_database(
+    nt_relocated, monkeypatch
+):
+    """A -wal that stays must be empty, or it would be applied to whatever
+    database is put in place of this one. Uncommitted work is dropped."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    conn = db.connect()
+    _write(conn)
+    _add_user(conn)
+    assert os.path.getsize(f"{nt_relocated}-wal") > 0
+    conn.close()
+    conn.close()  # harmless, as for any connection
+
+    assert os.path.getsize(f"{nt_relocated}-wal") == 0
+    copy = nt_relocated.with_name("copy.db")
+    copy.write_bytes(nt_relocated.read_bytes())
+    with closing(sqlite3.connect(copy)) as alone:
+        assert alone.execute("SELECT count(*) FROM users").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["own", "other-program"])
+def test_windows_closing_leaves_the_wal_to_a_connection_that_reads_it(
+    nt_relocated, monkeypatch, own
+):
+    from wattracker import db
+
+    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    _targets(calls)
+    writer = db.connect()
+    reader = db.connect() if own else sqlite3.connect(nt_relocated)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM users").fetchall()
+    _write(writer)
+    began = time.monotonic()
+    writer.close()
+    assert time.monotonic() - began < 5  # no wait for the reader
+    assert os.path.getsize(f"{nt_relocated}-wal") > 0
+
+    reader.close()  # another program deletes it, as SQLite always does
+    assert os.path.exists(f"{nt_relocated}-wal") is own
+    assert not own or os.path.getsize(f"{nt_relocated}-wal") == 0
+    with closing(db.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 1
+    assert _targets(calls) == ([] if own else _files(nt_relocated)[1:])
+
+
+def test_windows_an_abandoned_connection_does_not_count_as_open(
+    nt_relocated, monkeypatch
+):
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    abandoned = db.connect()
+    conn = db.connect()
+    _write(conn)
+    del abandoned
+    gc.collect()
+    conn.close()
+    assert os.path.getsize(f"{nt_relocated}-wal") == 0
+
+
+def test_windows_only_the_last_connection_to_close_folds_the_wal(
+    nt_relocated, monkeypatch
+):
+    """As with SQLite itself: folding waits for the disk."""
+    from wattracker import db
+
+    _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
+    db.init_db()
+    first, last = db.connect(), db.connect()
+    _write(first)
+    first.close()
+    assert os.path.getsize(f"{nt_relocated}-wal") > 0
+    last.close()
+    assert os.path.getsize(f"{nt_relocated}-wal") == 0
+
+
+def test_windows_threads_do_not_restrict_one_database_at_once(
+    nt_relocated, monkeypatch
+):
+    """A reset in one thread would undo the grant another one relies on."""
+    from wattracker import db
+
+    db.init_db(str(nt_relocated))
+    active, overlaps = [], []
+
+    def out(argv):
+        active.append(argv)
+        overlaps.append(len(active) > 1)
+        time.sleep(0.01)
+        active.pop()
+        return FINDSID_NO_MATCH
+
+    calls = _capture_run(monkeypatch, stdout=out)
+    threads = [
+        threading.Thread(target=lambda: db.connect().close()) for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not any(overlaps)
+    assert sorted(_targets(calls)) == sorted(_files(nt_relocated))
+
+
+def test_windows_a_restore_restricts_the_relocated_database_first(
+    nt_relocated, monkeypatch
+):
+    """The restored data goes through the -wal, which must be restricted while
+    it is still empty."""
+    from wattracker import backup, db, restore_backup
+
+    sizes = {}
+
+    def out(argv):
+        if "/grant:r" in argv:
+            sizes.setdefault(argv[1], os.path.getsize(argv[1]))
+        return FINDSID_NO_MATCH
+
+    _capture_run(monkeypatch, stdout=out)
+    db.init_db()
+    backup.create_backup("manual")  # its own connection deletes the sidecars
+    os.rename(nt_relocated, nt_relocated.with_name("old.db"))
+    db.init_db(str(nt_relocated.with_name("other.db")))
+    os.rename(nt_relocated.with_name("other.db"), nt_relocated)
+    sizes.clear()
+
+    assert restore_backup.restore(1, server_check=lambda: (False, "")) == 0
+
+    live = os.path.realpath(nt_relocated)
+    assert sizes[live + "-wal"] == 0
+    assert live in sizes
+
+
+def test_windows_connecting_retries_while_the_data_dir_is_refused(
     nt_data_dir, monkeypatch
 ):
-    """Where no grant ever succeeds, a connection must not cost more than the
-    data dir's own retry. Once that succeeds the database gets its turn."""
+    """Without the data dir's ACL there is nothing to inherit either."""
     from wattracker import db
 
     failing = [True]
@@ -1047,7 +1371,9 @@ def test_windows_connecting_retries_only_the_data_dir_when_grants_fail(
     calls = _capture_run(monkeypatch, stdout=out)
     for _ in range(3):
         db.connect().close()
-        assert _targets(calls) == [str(nt_data_dir)]
+        assert _targets(calls) == [
+            str(nt_data_dir), str(nt_data_dir / "wattracker.db")
+        ]
 
     failing[0] = False
     db.connect().close()
@@ -1139,36 +1465,6 @@ def test_windows_every_backup_is_restricted(nt_data_dir, monkeypatch):
 
     (temp,) = _targets(calls)
     assert os.path.basename(temp).startswith(backup._TEMP_PREFIX)
-
-
-def test_windows_new_sidecars_are_restricted_by_init_db(tmp_path, monkeypatch):
-    """SQLite deletes and recreates -wal and -shm; each new pair counts as new.
-
-    With WATTRACKER_DB set, as here, nothing restricts the folder around them.
-    """
-    from wattracker import db
-
-    monkeypatch.setattr(os, "name", "nt")
-    calls = _capture_run(monkeypatch, stdout=FINDSID_NO_MATCH)
-    live = config.db_path()
-    sidecars = [live + "-wal", live + "-shm"]
-    db.init_db()
-    assert _targets(calls) == [live]
-
-    for turn in range(2):
-        holder = db.connect()
-        try:
-            holder.execute("SELECT count(*) FROM users").fetchone()
-            assert calls == []  # connect() itself leaves a relocated db alone
-            db.init_db()
-            assert _targets(calls) == sidecars
-            db.init_db()
-            assert calls == []
-            # Keep the inodes in use, so the next pair cannot be given them.
-            for i, p in enumerate(sidecars):
-                os.link(p, tmp_path / f"held-{turn}-{i}")
-        finally:
-            holder.close()
 
 
 @pytest.mark.parametrize("broken", ["/reset", "/grant:r"])

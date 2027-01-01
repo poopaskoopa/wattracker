@@ -302,8 +302,10 @@ def _is_restricted(path: str) -> bool:
     return now is not None and _acl_done.get(os.path.abspath(path)) == now
 
 
-def _restrict_windows(path: str, is_dir: bool, once: bool) -> None:
+def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
     """Apply the owner-only ACL, unless ``once`` and this very file has it.
+
+    Returns whether it is in place.
 
     Only a complete success is remembered, and only when the path named the same
     file before and after. Attempts on one path can overlap, and one that ends
@@ -311,7 +313,7 @@ def _restrict_windows(path: str, is_dir: bool, once: bool) -> None:
     and a success is recorded only by the attempt that started last.
     """
     if once and _is_restricted(path):
-        return
+        return True
     key = os.path.abspath(path)
     before = _file_identity(path)
     attempt = object()
@@ -326,11 +328,12 @@ def _restrict_windows(path: str, is_dir: bool, once: bool) -> None:
                 _acl_done.pop(key, None)
             elif _acl_done.get(key) is attempt:
                 _acl_done[key] = before
+    return ok
 
 
 def _restrict(
     path: str, mode: int, *, is_dir: Optional[bool] = None, once: bool = False
-) -> None:
+) -> bool:
     """Best-effort owner-only lockdown of the data dir/files.
 
     On POSIX this is a plain ``chmod`` (makedirs()'s mode is umask-masked, and
@@ -343,24 +346,31 @@ def _restrict(
     each application starts several processes, so it then runs once per file
     per process, and again if the path names another file or the last try failed.
     Leave it off right after writing a file. It has no effect on POSIX.
+
+    Returns whether it worked; False also when there is nothing at ``path``.
     """
     try:
         if not os.path.exists(path):
-            return
+            return False
         if os.name == "nt":
             if is_dir is None:
                 is_dir = os.path.isdir(path)
-            _restrict_windows(path, is_dir, once)
-        else:
-            os.chmod(path, mode)
+            return _restrict_windows(path, is_dir, once)
+        os.chmod(path, mode)
+        return True
     except OSError:
         _log.debug("could not restrict %s to %o", path, mode, exc_info=True)
+        return False
+
+
+def _data_dir_name() -> str:
+    override = os.environ.get("WATTRACKER_DATA_DIR")
+    return override or os.path.join(os.path.expanduser("~"), ".wattracker")
 
 
 def app_data_dir() -> str:
     """Directory for wattracker's own data (db + config.json), owner-only (0700)."""
-    override = os.environ.get("WATTRACKER_DATA_DIR")
-    base = override or os.path.join(os.path.expanduser("~"), ".wattracker")
+    base = _data_dir_name()
     os.makedirs(base, mode=0o700, exist_ok=True)
     _restrict(base, 0o700, once=True)
     return base
@@ -375,6 +385,21 @@ def db_path() -> str:
     if override:
         return override
     return os.path.join(app_data_dir(), "wattracker.db")
+
+
+def is_db_path(path: str) -> bool:
+    """Whether ``path`` is the database ``db_path`` names. Touches no folder."""
+    own = os.environ.get("WATTRACKER_DB") or os.path.join(
+        _data_dir_name(), "wattracker.db"
+    )
+    if os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+        os.path.abspath(own)
+    ):
+        return True
+    try:
+        return os.path.samefile(path, own)
+    except OSError:
+        return False
 
 
 @dataclass

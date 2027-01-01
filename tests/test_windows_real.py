@@ -22,6 +22,8 @@ cannot, because a mock is the belief being tested.
 
 import getpass
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -219,6 +221,68 @@ def test_the_database_and_its_sidecars_stay_owner_only(
 
     # The helpers above use icacls too; only config's own argv lists count.
     assert [a for a in spawned if "/grant:r" in a] == []
+
+
+def _check_live_database(path):
+    """Write through an ordinary connection, then look at all three files."""
+    from wattracker import db
+
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, created,"
+            " onboarding_complete) VALUES (hex(randomblob(8)), 'x', 'x', 1)"
+        )
+        conn.commit()
+        assert os.path.getsize(path + "-wal") > 0
+        for suffix in ("", "-wal", "-shm"):
+            assert not _names_the_path(path + suffix), suffix or "database"
+    finally:
+        conn.close()
+
+
+def test_a_relocated_database_is_restricted_in_a_shared_folder(
+    tmp_path, monkeypatch, spawned
+):
+    """WATTRACKER_DB in a folder that passes Users access on to new files."""
+    from wattracker import db
+
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    _icacls(str(folder), "/grant", f"{USERS_SID}:(OI)(CI)(M)")
+    folder_acl = _icacls(str(folder)).stdout
+    path = str(folder / "wt.db")
+    monkeypatch.setenv("WATTRACKER_DB", path)
+
+    db.init_db()  # first creation
+    _check_live_database(path)
+
+    # Unchanged files, with each connection the only one.
+    del spawned[:]
+    for _ in range(3):
+        db.connect().close()
+        db.init_db()
+    assert spawned == []
+    assert os.path.getsize(path + "-wal") == 0
+
+    # A separate valid database takes its place while every handle is closed.
+    other = str(folder / "other.db")
+    db.init_db(other)
+    incoming = str(folder / "incoming.db")
+    shutil.copyfile(other, incoming)
+    os.replace(incoming, path)
+    assert _names_the_path(path), "setup failed: the folder passed nothing on"
+    _check_live_database(path)
+
+    # Another program is the last to close, so SQLite deletes both sidecars.
+    for _ in range(2):
+        plain = sqlite3.connect(path)
+        plain.execute("SELECT count(*) FROM users").fetchall()
+        plain.close()
+        assert not os.path.exists(path + "-wal")
+        _check_live_database(path)
+
+    assert _icacls(str(folder)).stdout == folder_acl
 
 
 # ----------------------------------------------------------------- the DPAPI

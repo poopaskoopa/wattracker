@@ -85,7 +85,7 @@ from typing import Callable, Iterator, List, Optional
 
 from . import backup
 from .config import _restrict, db_path, server_host, server_port
-from .db import read_only_uri
+from .db import _restrict_db_files, read_only_uri
 
 # A callable returning (running: bool, why: str). Injectable so tests can force
 # either verdict without a real server or process table.
@@ -312,6 +312,9 @@ def _exclusive(live: str, had_tables: bool = True) -> Iterator[sqlite3.Connectio
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
         if mode != "wal":
             raise sqlite3.OperationalError(f"cannot use WAL mode (got {mode})")
+        if os.name == "nt":
+            # The whole database passes through the -wal, which exists by now.
+            _restrict_db_files(live)
         # The new data must reach the disk before the old is overwritten.
         # Without fullfsync, macOS may leave it in the drive's cache.
         conn.execute("PRAGMA synchronous=FULL")

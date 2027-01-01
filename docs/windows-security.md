@@ -55,6 +55,20 @@ file moved into the data folder by hand while the app runs can also keep its old
 permissions until a restart. The database and `config.json` are the exceptions: a
 replacement is noticed and restricted the next time the app opens it.
 
+The database's `-wal` and `-shm` files are covered in one of two ways:
+
+- In the data folder they inherit its ACL when SQLite creates them.
+- If `WATTRACKER_DB` names a database in another folder, that folder is not
+  changed. The app restricts the files one by one: the database before SQLite
+  opens it (a new one while it is still empty), and `-wal` and `-shm` before the
+  connection writes anything. So that this is not repeated for every connection,
+  the app leaves an empty `-wal` and the `-shm` beside such a database when it
+  closes it. The same applies if the data folder itself could not be restricted.
+
+If Windows refuses, the app carries on and tries again on the next connection.
+Windows checks access when a file is opened, so a program that already has a file
+open keeps the access it has.
+
 `icacls.exe` is named by **absolute path**, built from `%SystemRoot%`
 (`config._icacls_path`). Passing a list to `subprocess.run` reaches
 `CreateProcessW` with `lpApplicationName=NULL`, and Windows then resolves a
