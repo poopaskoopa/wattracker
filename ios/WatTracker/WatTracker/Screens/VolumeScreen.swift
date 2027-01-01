@@ -297,18 +297,30 @@ private struct VolumeChartPoint: Identifiable {
     var id: Date { weekStart }
 }
 
-private struct VolumeChart: View {
+struct VolumeChart: View {
     let weeks: [VolumeWeek]
     let metric: VolumeMetric
 
     private var points: [VolumeChartPoint] {
         weeks.compactMap { week in
-            guard let date = VolumeFormat.date(week.weekStart) else { return nil }
+            guard let date = DashboardData.date(week.weekStart) else { return nil }
             return VolumeChartPoint(
                 weekStart: date,
                 value: metric.value(from: week)
             )
         }
+    }
+
+    private var spoken: [SpokenSpan] {
+        let weeks = points.map {
+            SpokenSpan(
+                label: "Week of " + DateTicks.spoken($0.weekStart),
+                value: VolumeFormat.value($0.value, metric: metric)
+            )
+        }
+        return weeks + (average.map {
+            [SpokenSpan(label: "Weekly average", value: VolumeFormat.value($0, metric: metric))]
+        } ?? [])
     }
 
     private var average: Double? {
@@ -350,6 +362,13 @@ private struct VolumeChart: View {
             .chartYAxisLabel { AxisTitle(metric.unit) }
             .chartXScale(domain: domain)
             .fittedXAxis { DateTicks.weekTicks(for: weekStarts, plotWidth: $0, measure: $1) }
+            .spokenSpans(spoken, audioGraph: DayAudioGraph(
+                title: metric.title, unit: metric.unit,
+                series: [.init(
+                    name: metric.title, isContinuous: false,
+                    points: points.map { (day: $0.weekStart, value: $0.value) }
+                )]
+            ))
             .chartYAxis { gridYAxis() }
             .frame(minHeight: 230)
             .accessibilityIdentifier("volume-chart")
@@ -378,16 +397,6 @@ private struct VolumePeriodSummaryRow: View {
 }
 
 private enum VolumeFormat {
-    static func date(_ value: String?) -> Date? {
-        guard let value else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: value)
-    }
-
     static func value(_ value: Double, metric: VolumeMetric) -> String {
         let decimals = metric == .hours || metric == .distanceKm ? 1 : 0
         let format = decimals == 0 ? "%.0f" : "%.1f"

@@ -261,6 +261,26 @@ extension View {
         modifier(FittedXAxis(labels: labels))
     }
 
+    /// What VoiceOver reads in place of a chart's own marks. Swift Charts names
+    /// a span of marks in the device's zone, whatever calendar or environment
+    /// it is given, which puts a date-only value a day out in the Americas.
+    ///
+    /// `audioGraph` is the same data for the audio graph, which would otherwise
+    /// go with the marks.
+    func spokenSpans(_ spans: [SpokenSpan], audioGraph: DayAudioGraph) -> some View {
+        accessibilityChildren {
+            HStack(spacing: 0) {
+                ForEach(spans, id: \.label) { span in
+                    Color.clear
+                        .accessibilityElement()
+                        .accessibilityLabel(span.label)
+                        .accessibilityValue(span.value)
+                }
+            }
+        }
+        .accessibilityChartDescriptor(audioGraph)
+    }
+
     /// `fittedXAxis` for a linear scale of numbers from zero to `end`.
     func fittedXAxis(
         _ values: [Double], upTo end: Double, text: @escaping (Double) -> String
@@ -271,6 +291,59 @@ extension View {
                 position: { width * CGFloat($0 / end) }, texts: { $0.map(text) }
             )
         }
+    }
+}
+
+/// A stretch of a chart as VoiceOver reads it.
+struct SpokenSpan: Equatable {
+    let label: String
+    let value: String
+}
+
+/// A chart of days as VoiceOver's audio graph plays it, naming days in UTC as
+/// `DateTicks` does.
+struct DayAudioGraph: AXChartDescriptorRepresentable {
+    struct Series {
+        let name: String
+        let isContinuous: Bool
+        let points: [(day: Date, value: Double)]
+    }
+
+    let title: String
+    let unit: String
+    let series: [Series]
+
+    func makeChartDescriptor() -> AXChartDescriptor {
+        let days = series.flatMap(\.points).map(\.day.timeIntervalSince1970)
+        let values = series.flatMap(\.points).map(\.value)
+        return AXChartDescriptor(
+            title: title, summary: nil,
+            xAxis: AXNumericDataAxisDescriptor(
+                title: "Date", range: (days.min() ?? 0)...(days.max() ?? 0), gridlinePositions: []
+            ) { DateTicks.spoken(Date(timeIntervalSince1970: $0)) },
+            yAxis: AXNumericDataAxisDescriptor(
+                title: unit, range: min(0, values.min() ?? 0)...max(0, values.max() ?? 0),
+                gridlinePositions: []
+            ) { DashboardData.number($0) },
+            additionalAxes: [],
+            series: series.map { series in
+                AXDataSeriesDescriptor(
+                    name: series.name, isContinuous: series.isContinuous,
+                    dataPoints: series.points.map {
+                        AXDataPoint(x: $0.day.timeIntervalSince1970, y: $0.value)
+                    }
+                )
+            }
+        )
+    }
+
+    /// The default does nothing, which would leave the last window's data.
+    func updateChartDescriptor(_ descriptor: AXChartDescriptor) {
+        let new = makeChartDescriptor()
+        descriptor.title = new.title
+        descriptor.xAxis = new.xAxis
+        descriptor.yAxis = new.yAxis
+        descriptor.series = new.series
     }
 }
 
@@ -349,6 +422,11 @@ enum DateTicks {
             weeks.sorted(), strides: [1, 2, 4, 8, 13, 26], in: domain, plotWidth: plotWidth,
             measure: measure
         ) { $0.map(style(locale).day().format) }
+    }
+
+    /// A day in full, for VoiceOver.
+    static func spoken(_ day: Date, locale: Locale = .current) -> String {
+        style(locale).day().year().format(day)
     }
 
     private static func style(_ locale: Locale) -> Date.FormatStyle {

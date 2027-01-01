@@ -449,3 +449,114 @@ final class StreamChartDataTests: XCTestCase {
         wait(for: [changed], timeout: 0)
     }
 }
+
+/// Ride start times as the server publishes them: naive strings meaning UTC,
+/// with Python's microseconds when there are any (#585).
+final class PublishedTimeTests: XCTestCase {
+    private let newYork = TimeZone(identifier: "America/New_York")!
+    private let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+
+    /// 2026-01-02 18:04:00 UTC.
+    private let sixOhFour = Date(timeIntervalSince1970: 1_767_377_040)
+
+    /// The text in `zone`, with the narrow no-break space before AM/PM as a
+    /// plain one.
+    private func text(_ value: String?, _ zone: TimeZone) -> String? {
+        PublishedTime.text(
+            value, timeZone: zone, calendar: Calendar(identifier: .gregorian),
+            locale: Locale(identifier: "en_US")
+        )?.replacingOccurrences(of: "\u{202F}", with: " ")
+    }
+
+    func testANaiveStampIsReadAsUTC() {
+        XCTAssertEqual(PublishedTime.instant("2026-01-02T18:04:00"), sixOhFour)
+        XCTAssertEqual(PublishedTime.instant("2026-01-02T18:04"), sixOhFour)
+        XCTAssertEqual(text("2026-01-02T18:04:00", newYork), "Jan 2, 2026 at 1:04 PM")
+        XCTAssertEqual(text("2026-01-02T18:04:00", .gmt), "Jan 2, 2026 at 6:04 PM")
+        XCTAssertEqual(text("2026-01-02T18:04:00", tokyo), "Jan 3, 2026 at 3:04 AM")
+    }
+
+    func testAnEveningRideKeepsItsLocalDate() {
+        for value in ["2026-01-03T01:30:00", "2026-01-03T01:30:00.123456", "2026-01-03T01:30:00Z"] {
+            XCTAssertEqual(text(value, newYork), "Jan 2, 2026 at 8:30 PM", value)
+        }
+        XCTAssertEqual(text("2026-01-01T03:00:00", newYork), "Dec 31, 2025 at 10:00 PM")
+    }
+
+    func testEachSideOfADaylightSavingChangeHasItsOwnOffset() {
+        XCTAssertEqual(text("2026-03-08T06:59:00", newYork), "Mar 8, 2026 at 1:59 AM")
+        XCTAssertEqual(text("2026-03-08T07:00:00", newYork), "Mar 8, 2026 at 3:00 AM")
+        XCTAssertEqual(text("2026-11-01T05:30:00", newYork), "Nov 1, 2026 at 1:30 AM")
+        XCTAssertEqual(text("2026-11-01T06:30:00", newYork), "Nov 1, 2026 at 1:30 AM")
+        XCTAssertEqual(text("2026-11-01T07:30:00", newYork), "Nov 1, 2026 at 2:30 AM")
+    }
+
+    func testAFractionOfAnyWidthIsAFractionOfASecond() throws {
+        for (fraction, seconds) in [
+            ("", 0), (".1", 0.1), (".123", 0.123), (".123456", 0.123456), (".999999999", 0.999999999),
+        ] {
+            for suffix in ["", "Z", "+00:00"] {
+                let value = "2026-01-02T18:04:00" + fraction + suffix
+                let instant = try XCTUnwrap(PublishedTime.instant(value), value)
+                XCTAssertEqual(instant.timeIntervalSince(sixOhFour), seconds, accuracy: 1e-5, value)
+            }
+        }
+    }
+
+    func testAnOffsetIsReadAtItsOffset() {
+        for value in [
+            "2026-01-02T18:04:00Z", "2026-01-02T13:04:00-05:00", "2026-01-03T03:04:00+09:00",
+            "2026-01-02T23:34:00+05:30",
+        ] {
+            XCTAssertEqual(PublishedTime.instant(value), sixOhFour, value)
+        }
+    }
+
+    /// The same strings `PublishedTimeTest.kt` refuses, and a few more.
+    func testNothingIsGuessedAt() {
+        for value in [
+            "", "   ", "2026-01-02", "2024-05-10T18:04:00+0200", "2024-05-10T18:04:00Garbage",
+            "10/05/2024 18:04", "2024-13-45", "2026-02-30T10:00:00", "2026-01-02T24:00:00",
+            "2026-01-02T18:60:00", "2026-01-02T18:04:60", "2026-01-02T18:04:00+19:00",
+            "2026-01-02T18:04:00+01:60", "2026-01-02 18:04:00", "2026-01-02T18:04:00\n",
+            "2026-01-02T18:04:00.1234567890", "٢٠٢٦-٠١-٠٢T18:04:00",
+        ] {
+            XCTAssertNil(PublishedTime.instant(value), "\"\(value)\"")
+        }
+        XCTAssertNil(PublishedTime.instant(nil))
+    }
+
+    /// The Activities list and detail, the dashboard's Recent rides and the
+    /// calendar all show the same local time.
+    func testEveryScreenShowsTheSameLocalTime() throws {
+        let value = "2026-01-03T01:30:00.123456"
+        for zone in [newYork, .gmt, tokyo] {
+            let shown = try XCTUnwrap(PublishedTime.text(value, timeZone: zone))
+            let summary = ActivitySummary(
+                id: 1, startTime: value, durationS: nil, distanceM: nil, avgPower: nil,
+                avgHr: nil, np: nil, intensityFactor: nil, tss: nil, rpe: nil
+            )
+            XCTAssertEqual(RideFormatting.date(value, timeZone: zone), shown)
+            XCTAssertEqual(RecentRideLine(summary, timeZone: zone).date, shown)
+            XCTAssertEqual(CalendarJSON.displayDateTime(value, timeZone: zone), shown)
+        }
+        XCTAssertNotEqual(
+            RideFormatting.date(value, timeZone: newYork), RideFormatting.date(value, timeZone: tokyo)
+        )
+    }
+
+    /// What is not a timestamp is shown as it always was, and a bare date is
+    /// never moved by the zone.
+    func testFallbacksAreUnchanged() {
+        for zone in [newYork, .gmt, tokyo] {
+            XCTAssertEqual(RideFormatting.date(nil, timeZone: zone), "Unknown date")
+            XCTAssertEqual(RideFormatting.date("not aTime", timeZone: zone), "not a ime")
+            XCTAssertEqual(RideFormatting.date("2026-01-05", timeZone: zone), "2026-01-05")
+            XCTAssertEqual(CalendarJSON.displayDateTime("someTime", timeZone: zone), "someTime")
+            XCTAssertEqual(
+                CalendarJSON.displayDateTime("2026-01-05", timeZone: zone),
+                CalendarJSON.displayDate("2026-01-05")
+            )
+        }
+    }
+}

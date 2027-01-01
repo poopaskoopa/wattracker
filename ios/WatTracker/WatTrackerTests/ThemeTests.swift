@@ -1,3 +1,4 @@
+import Accessibility
 import CoreText
 import SwiftUI
 import UIKit
@@ -232,6 +233,135 @@ final class ThemeTests: XCTestCase {
             ).map(\.label.text),
             ["Dec 7", "Dec 14", "Dec 21"]
         )
+    }
+
+    // MARK: - Date-only values in any zone (#585)
+
+    /// Runs `check` with the device in each zone, for each first weekday.
+    private func inEveryZone(_ check: (Calendar, Locale, String) throws -> Void) rethrows {
+        let original = NSTimeZone.default
+        defer { NSTimeZone.default = original }
+        for zone in ["America/New_York", "UTC", "Asia/Tokyo"] {
+            NSTimeZone.default = TimeZone(identifier: zone)!
+            for (firstWeekday, name) in [(1, "sun"), (2, "mon")] {
+                let locale = Locale(identifier: "en_US@fw=\(name)")
+                var device = Calendar(identifier: .gregorian)
+                device.timeZone = .current
+                device.locale = locale
+                device.firstWeekday = firstWeekday
+                try check(device, locale, "\(zone), weeks from \(name)")
+            }
+        }
+    }
+
+    /// Two weeks over the end of daylight saving time in New York.
+    private let loadPoints = (0..<14).map { index -> DatedLoadPoint in
+        let day = index < 6 ? "2026-10-\(26 + index)" : String(format: "2026-11-%02d", index - 5)
+        return DatedLoadPoint(
+            point: LoadPoint(
+                date: day, tss: Double(20 + index * 10), ctl: 40 + Double(index), atl: 50, tsb: -10
+            ),
+            date: DashboardData.date(day)
+        )
+    }
+
+    private let volumeWeeks = ["2026-10-19", "2026-10-26", "2026-11-02"].enumerated().map {
+        VolumeWeek(weekStart: $1, hours: Double($0 + 2), tss: 0, distanceKm: 0, calories: 0)
+    }
+
+    func testDatesAreBinnedAndNamedAsPublishedInEveryZone() {
+        let measure = AxisLabels.measure(at: .large)
+        inEveryZone { _, locale, what in
+            for week in volumeWeeks {
+                let date = DashboardData.date(week.weekStart)!
+                XCTAssertEqual(DateTicks.calendar.dateInterval(of: .day, for: date)?.start, date, what)
+                XCTAssertEqual(
+                    DateTicks.calendar.dateInterval(of: .weekOfYear, for: date)?.start, date, what
+                )
+            }
+            XCTAssertEqual(
+                DateTicks.weekTicks(
+                    for: volumeWeeks.compactMap { DashboardData.date($0.weekStart) },
+                    plotWidth: 600, locale: locale, measure: measure
+                ).map(\.label.text),
+                ["Oct 19", "Oct 26", "Nov 2"], what
+            )
+            XCTAssertEqual(
+                DateTicks.ticks(
+                    for: loadPoints.compactMap(\.date), plotWidth: 500, locale: locale, measure: measure
+                ).map(\.label.text),
+                ["Oct 26", "Oct 28", "Oct 30", "Nov 1", "Nov 3", "Nov 5", "Nov 7"], what
+            )
+        }
+    }
+
+    /// The charts themselves, drawn: a bar in another day's or week's bin
+    /// would move.
+    @MainActor func testChartsDrawTheSameInEveryZone() throws {
+        var drawn: [String: Data] = [:]
+        try inEveryZone { device, locale, what in
+            let charts: [(String, AnyView)] = [
+                ("load", AnyView(LoadChart(points: loadPoints, window: .constant(.sixWeeks)))),
+                ("volume", AnyView(VolumeChart(weeks: volumeWeeks, metric: .hours))),
+            ]
+            for (name, chart) in charts {
+                let renderer = ImageRenderer(
+                    content: chart
+                        .environment(\.timeZone, device.timeZone)
+                        .environment(\.calendar, device)
+                        .environment(\.locale, locale)
+                        .frame(width: 400, height: 420)
+                )
+                let image = try XCTUnwrap(renderer.uiImage?.pngData(), what)
+                if let first = drawn[name] {
+                    XCTAssertTrue(image == first, "\(name) differs: \(what)")
+                } else {
+                    drawn[name] = image
+                }
+            }
+        }
+        XCTAssertNotEqual(drawn["load"], drawn["volume"])
+    }
+
+    func testVoiceOverNamesThePublishedDaysInEveryZone() {
+        inEveryZone { _, locale, what in
+            let spans = DashboardData.spoken(loadPoints, locale: locale)
+            XCTAssertEqual(spans.count, 7, what)
+            XCTAssertEqual(spans.first, SpokenSpan(
+                label: "Oct 26, 2026 to Oct 27, 2026",
+                value: "TSS 50 in total, CTL 40 to 41, ATL 50, TSB -10"
+            ), what)
+            XCTAssertEqual(spans.last?.label, "Nov 7, 2026 to Nov 8, 2026", what)
+            XCTAssertEqual(DashboardData.spoken(Array(loadPoints.prefix(1)), locale: locale), [
+                SpokenSpan(label: "Oct 26, 2026", value: "TSS 20, CTL 40, ATL 50, TSB -10"),
+            ], what)
+            XCTAssertEqual(
+                DateTicks.spoken(DashboardData.date("2026-11-02")!, locale: locale), "Nov 2, 2026", what
+            )
+        }
+        XCTAssertEqual(DashboardData.spoken([]), [])
+    }
+
+    func testTheAudioGraphFollowsItsData() throws {
+        func graph(_ points: [DatedLoadPoint]) -> DayAudioGraph {
+            DayAudioGraph(title: "Load", unit: "TSS", series: [.init(
+                name: "TSS", isContinuous: false,
+                points: DashboardData.tssBars(points).map { (day: $0.date, value: $0.tss) }
+            )])
+        }
+        let descriptor = graph(loadPoints).makeChartDescriptor()
+        XCTAssertEqual(descriptor.series.first?.dataPoints.count, 14)
+        graph(Array(loadPoints.prefix(2))).updateChartDescriptor(descriptor)
+        XCTAssertEqual(descriptor.series.first?.dataPoints.count, 2)
+        try inEveryZone { _, _, what in
+            let axis = try XCTUnwrap(descriptor.xAxis as? AXNumericDataAxisDescriptor)
+            XCTAssertEqual(
+                axis.valueDescriptionProvider(axis.range.lowerBound),
+                DateTicks.spoken(DashboardData.date("2026-10-26")!), what
+            )
+            XCTAssertTrue(axis.valueDescriptionProvider(axis.range.lowerBound).contains("26"), what)
+        }
+        XCTAssertEqual(graph([]).makeChartDescriptor().series.first?.dataPoints.count, 0)
     }
 
     func testNoDatesOrNoRoomDrawsNoLabel() {
