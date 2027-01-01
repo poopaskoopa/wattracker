@@ -1042,6 +1042,232 @@ def test_skipped_sync_still_counts_as_unfinished(tmp_path):
         desktop.stop()
 
 
+class WatchedLock:
+    """Reports a thread about to enter, finding the lock taken, and leaving."""
+
+    def __init__(self, lock, *, entering=None, blocked=None, left=None):
+        self._lock = lock
+        self._entering, self._blocked, self._left = entering, blocked, left
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+    def __enter__(self):
+        if self._entering:
+            self._entering()
+        if not self._lock.acquire(blocking=False):
+            if self._blocked:
+                self._blocked()
+            self._lock.acquire()
+
+    def __exit__(self, *_exc):
+        self._lock.release()
+        if self._left:
+            self._left()
+
+
+@pytest.mark.parametrize("outcome", ["published", "backing-off", "failed", "disabled"])
+@pytest.mark.parametrize("order", ["worker-first", "resume-first"])
+def test_skipped_sync_is_unfinished_until_its_replacement_settles(
+    tmp_path, order, outcome,
+):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    _add_ride(path, user_id, 9)
+    expected = _local_ids(path, user_id)
+    if outcome == "backing-off":
+        # Left by an earlier attempt; the new ride's sync has not failed.
+        db.save_cloud_sync_state(user_id, {"next_retry_at": 2_000}, path=path)
+    cloud.pushed_by.clear()
+    attempts = []
+
+    def transport(url, headers, body, method="POST"):
+        attempts.append(url)
+        if outcome == "failed":
+            raise OSError("offline")
+        return cloud.transport(url, headers, body, method)
+
+    transport.supports_method = True
+    desktop.transport = transport
+    entered, leave = threading.Event(), threading.Event()
+    requeueing, decided = threading.Event(), threading.Event()
+    observer = threading.local()
+    early = []
+
+    def hold():
+        with desktop._installation(user_id):
+            entered.set()
+            assert leave.wait(20)
+
+    holding, _ = _in_thread(hold)
+    assert entered.wait(10)
+
+    def observe():
+        """What quitting would be told at this moment."""
+        if getattr(observer, "busy", False):
+            return
+        observer.busy = True
+        try:
+            unfinished = desktop.sync_unfinished()
+            failed = desktop.sync_failed({user_id})
+            if not attempts and desktop._state_enabled(user_id):
+                early.append((unfinished, failed))
+            if (
+                requeueing.is_set() and not decided.is_set()
+                and threading.current_thread() is desktop._worker
+            ):
+                # The worker has settled the skipped cycle, or cannot before
+                # the holder continues.
+                if outcome == "disabled":
+                    desktop._store_enabled(user_id, False)
+                decided.set()
+        finally:
+            observer.busy = False
+
+    def entering():
+        # Stop the holder just before it queues the skipped sync.
+        if order == "resume-first" and threading.current_thread() is holding:
+            requeueing.set()
+            assert decided.wait(20)
+
+    sync_once = desktop.sync_once
+
+    def skipped(user_id):
+        results = sync_once(user_id)
+        if order == "resume-first" and not leave.is_set():
+            leave.set()
+            assert requeueing.wait(10)
+        return results
+
+    desktop.sync_once = skipped
+    desktop.request_sync(user_id)
+    desktop._scheduler_lock = WatchedLock(
+        desktop._scheduler_lock, entering=entering, left=observe,
+    )
+    desktop._installation_guard = WatchedLock(
+        desktop._installation_guard, blocked=observe,
+    )
+    with desktop._scheduler_lock:  # until ``_worker`` names the new thread
+        desktop.start()
+    try:
+        if order == "worker-first":
+            _wait_for(lambda: user_id in desktop._deferred_syncs)
+            _wait_for(lambda: desktop._running is None)
+            desktop.request_sync(user_id)  # joins the replacement
+            _wait_for(lambda: not desktop._scheduled and desktop._running is None)
+            if outcome == "disabled":
+                desktop.set_enabled(user_id, False)
+            leave.set()
+        else:
+            assert decided.wait(10)
+        holding.join(10)
+        _wait_for(lambda: not desktop.sync_unfinished())
+        if outcome == "disabled":
+            _wait_for(lambda: not desktop._scheduled and desktop._running is None)
+            assert not desktop._requested and not attempts
+        assert desktop.sync_failed({user_id}) == (outcome == "failed")
+        assert set(early) == {(frozenset({user_id}), False)}
+    finally:
+        leave.set()
+        decided.set()
+        desktop.stop()
+    published = outcome in ("published", "backing-off")
+    assert len(cloud.pushed_by) == published
+    assert (cloud.object_ids(writer) == expected) == published
+
+
+def test_disabling_sync_during_the_handoff_leaves_no_request_behind(tmp_path):
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    _enroll_and_sync(desktop, cloud, user_id)
+    entered, leave = threading.Event(), threading.Event()
+    armed, disabled = threading.Event(), threading.Event()
+
+    def hold():
+        with desktop._installation(user_id):
+            entered.set()
+            assert leave.wait(20)
+
+    holding, _ = _in_thread(hold)
+    assert entered.wait(10)
+    sync_once = desktop.sync_once
+
+    def skipped(user_id):
+        results = sync_once(user_id)
+        armed.set()
+        return results
+
+    def left():
+        # The worker has just seen that its cycle was skipped.
+        if (
+            armed.is_set() and not leave.is_set()
+            and threading.current_thread() is desktop._worker
+        ):
+            leave.set()
+            holding.join(10)
+            desktop.set_enabled(user_id, False)
+            disabled.set()
+
+    desktop.sync_once = skipped
+    desktop._installation_guard = WatchedLock(desktop._installation_guard, left=left)
+    desktop.request_sync(user_id)
+    desktop.start()
+    try:
+        assert disabled.wait(10)
+    finally:
+        leave.set()
+        desktop.stop()
+    assert not desktop._requested and not desktop._scheduled
+
+
+def test_quitting_does_not_wait_for_a_skipped_retry(tmp_path):
+    """Nor for any other retry: an offline rider gains nothing by waiting."""
+    cloud = Cloud()
+    path, user_id = _database(tmp_path)
+    desktop = _desktop(path, cloud, MemorySecrets())
+    writer = _enroll_and_sync(desktop, cloud, user_id)
+    _add_ride(path, user_id, 9)
+    now = [1_000]
+
+    def offline(url, headers, body, method="POST"):
+        raise OSError("offline")
+
+    offline.supports_method = True
+
+    def retry_due():
+        now[0] = desktop.status(user_id).next_retry_at
+        with desktop._scheduler_lock:
+            desktop._scheduler_lock.notify_all()
+
+    desktop.clock = lambda: now[0]
+    desktop.transport = offline
+    desktop.request_sync(user_id)
+    desktop.start()
+    try:
+        _wait_for(lambda: desktop.sync_failed({user_id}))
+        with desktop._installation(user_id):
+            retry_due()
+            _wait_for(lambda: user_id in desktop._deferred_syncs)
+            _wait_for(lambda: desktop._running is None)
+            assert not desktop.sync_unfinished()
+            assert desktop.sync_failed({user_id})
+        # Its turn comes as soon as the installation is free.
+        _wait_for(lambda: desktop.status(user_id).retry == 2)
+        _wait_for(lambda: desktop.sync_failed({user_id}))
+        assert not desktop.sync_unfinished()
+
+        desktop.transport = cloud.transport
+        _wait_for(lambda: user_id in desktop._scheduled)
+        retry_due()
+        _wait_for(lambda: not desktop.sync_failed({user_id}))
+        assert cloud.object_ids(writer) == _local_ids(path, user_id)
+    finally:
+        desktop.stop()
+
+
 @pytest.mark.parametrize("sync_endpoint", [SYNC_ENDPOINT, None], ids=["current", "migrated"])
 def test_devices_stay_manageable_while_sync_is_off(tmp_path, sync_endpoint):
     cloud = Cloud()

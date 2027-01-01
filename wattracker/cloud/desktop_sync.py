@@ -366,6 +366,8 @@ class DesktopCloudSync:
         # reentrant: take it only through ``_installation`` or ``sync_once``,
         # and never from code that already holds it.  Operations waiting for it
         # are counted, which stops a running upload at its next page.
+        # ``_installation_guard`` protects this bookkeeping and may be held
+        # while taking ``_scheduler_lock``, never the other way round.
         self._installation_guard = threading.Lock()
         self._installation_locks: dict[int, threading.Lock] = {}
         self._installation_waiters: Counter[int] = Counter()
@@ -764,8 +766,11 @@ class DesktopCloudSync:
         with self._installation_guard:
             if self._installation_waiters[user_id] or user_id not in self._deferred_syncs:
                 return
+            # Queued before the mark goes, and in one step for the worker:
+            # otherwise it could settle the skipped cycle in between, and
+            # quitting would not wait for the one that replaces it.
+            self.request_sync(user_id)
             self._deferred_syncs.discard(user_id)
-        self.request_sync(user_id)
 
     def _state_enabled(self, user_id: int) -> bool:
         try:
@@ -1340,11 +1345,14 @@ class DesktopCloudSync:
                 # moment at which skipping here could lose the cycle, and
                 # queueing it now would only spin until the lock is free.
                 skipped = user_id in self._deferred_syncs
+                if skipped:
+                    with self._scheduler_lock:
+                        self._running = None
+                        # Quitting now would still cut this sync short, unless
+                        # it only retries one that has already failed.
+                        if user_id not in self._failed:
+                            self._requested.add(user_id)
             if skipped:
-                with self._scheduler_lock:
-                    self._running = None
-                    # Quitting now would still cut this rider's sync short.
-                    self._requested.add(user_id)
                 continue
             try:
                 state = db.get_cloud_sync_state(user_id, path=self.path)
