@@ -423,6 +423,9 @@ def build_ble_handlers(
 
         0 W without ``force_rearm`` is how a server takes the load off before
         a stop. It never starts the trainer, and calls off anything that would.
+        With ERG off there is no load to take off, so the trainer is sent
+        nothing: a write that hung would keep the stop from it. The answer is
+        then ``unarmed``, for a server in mid-ride to turn ERG on again.
         """
         conn = state.conn or {}
         trainer = conn.get("trainer")
@@ -432,6 +435,13 @@ def build_ble_handlers(
         unload = enabled and watts == 0 and not force_rearm
         if unload or not enabled:
             state.disarmed += 1
+        if unload and not getattr(trainer, "erg_enabled", False):
+            return {
+                "available": bool(getattr(trainer, "erg_available", True)),
+                "enabled": False,
+                "error": "ERG is off.",
+                "unarmed": True,
+            }
         began = (state.attempt, state.disarmed)
 
         def cancelled() -> bool:

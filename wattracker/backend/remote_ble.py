@@ -174,7 +174,7 @@ class RemoteTrainer:
         self, enabled: bool, watts: Optional[int] = None,
         force_rearm: bool = False,
         cancelled: Optional[Callable[[], bool]] = None,
-    ) -> None:
+    ) -> dict:
         if cancelled is not None and cancelled():
             raise asyncio.CancelledError
         try:
@@ -190,6 +190,7 @@ class RemoteTrainer:
         self._available = bool(result.get("available", True))
         self._enabled = bool(result.get("enabled", enabled))
         self.last_error = result.get("error")
+        return result
 
     async def async_enable_erg(
         self, target_watts: Optional[int] = None,
@@ -210,9 +211,13 @@ class RemoteTrainer:
         # decides when a bare target is enough and when a re-arm is genuinely
         # needed; collapsing both onto the same RPC (as this used to) erased
         # that distinction and cost three FTMS writes on every 1 Hz tick.
-        await self._command(
+        result = await self._command(
             True, watts, force_rearm=False, cancelled=cancelled
         )
+        if result.get("unarmed"):
+            # 0 W is a step of the workout here, not the end of the ride, and
+            # ERG went off without our hearing of it.
+            await self.async_enable_erg(watts, cancelled=cancelled)
 
     async def async_unload(self) -> None:
         """Set 0 W before a stop, without ever starting the trainer.
