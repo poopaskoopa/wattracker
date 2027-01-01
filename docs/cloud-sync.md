@@ -279,6 +279,15 @@ permanent poll against a deployment switched off to stop it spending. No client
 change was needed for any of this: the iOS session already classified 503 as
 throttling rather than as a revoked credential, and still does.
 
+A fault in the credential, context, enrollment, pairing or replay storage gives
+that same 503 on every route, enrollment and pairing included, and so does a
+scope guard held by another process. It is never a 404, because two 404s make a
+phone remove itself. The container log names the error type. The write behind a
+503 may still have committed. Repeating it with a new nonce is safe, but a
+pairing code or invitation may already be spent, and then the repeat answers
+404 and a new one is needed. A wipe that fails after it started answers 503
+without `Retry-After`, because the writer credential is deleted first.
+
 Because refresh consumes replay nonces, the read plane now claims them
 durably. It writes those claims to the `CloudAuth` table its managed identity
 already writes; it still never touches `CloudReplay`, for which it holds no

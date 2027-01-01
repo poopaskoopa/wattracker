@@ -7,6 +7,7 @@ credential, context, and invitation.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import base64
@@ -174,7 +175,12 @@ MAX_WRITER_LISTING: Final = 64
 
 
 class SecurityStateUnavailable(RuntimeError):
-    """The durable authorization backend is unavailable."""
+    """The durable authorization backend is unavailable.
+
+    Also raised when a row with a fresh random id already exists.  That is
+    far likelier to be this call's own write, committed and then sent again by
+    the SDK, than a real collision, and either way a new request succeeds.
+    """
 
 
 def _validate_counter_charge(day: object, amount: object, ceiling: object) -> None:
@@ -423,6 +429,33 @@ class MemorySecurityStateBackend:
         return found
 
 
+def _storage_faults_are_unavailable(method):
+    """Raise :class:`SecurityStateUnavailable` for any azure-core error.
+
+    Wrapped around a whole method, so it sees only what the method did not
+    already read as an answer: its own 404, 409 and 412 handling runs first.
+    Nothing is retried here, because a failed write may still have committed.
+    azure-core is optional, so its base error is looked up when needed.
+    """
+
+    @functools.wraps(method)
+    def call(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except Exception as exc:
+            try:
+                from azure.core.exceptions import AzureError
+            except ImportError:
+                AzureError = ()
+            if isinstance(exc, AzureError):
+                raise SecurityStateUnavailable(
+                    "security state storage is unavailable"
+                ) from exc
+            raise
+
+    return call
+
+
 class AzureTableSecurityStateBackend:
     """Azure Table implementation shared by the read and sync Container Apps.
 
@@ -495,7 +528,9 @@ class AzureTableSecurityStateBackend:
             metadata = getattr(entity, "metadata", None)
             etag = metadata.get("etag") if isinstance(metadata, Mapping) else None
         if not etag:
-            raise RuntimeError("Azure security record is missing concurrency metadata")
+            raise SecurityStateUnavailable(
+                "Azure security record is missing concurrency metadata"
+            )
         return str(etag)
 
     @staticmethod
@@ -517,6 +552,7 @@ class AzureTableSecurityStateBackend:
             raise ValueError("invalid persisted security record")
         return value
 
+    @_storage_faults_are_unavailable
     def create(self, kind: str, key: str, value: Mapping[str, Any]) -> bool:
         entity = {
             "PartitionKey": _AUTH_PARTITION,
@@ -542,12 +578,14 @@ class AzureTableSecurityStateBackend:
                 return None
             raise
 
+    @_storage_faults_are_unavailable
     def read(self, kind: str, key: str) -> dict[str, Any] | None:
         entity = self._entity(kind, key)
         if entity is None or bool(entity.get("Consumed", False)):
             return None
         return self._decode(entity)
 
+    @_storage_faults_are_unavailable
     def write(self, kind: str, key: str, value: Mapping[str, Any]) -> None:
         self._table.upsert_entity({
             "PartitionKey": _AUTH_PARTITION,
@@ -556,6 +594,7 @@ class AzureTableSecurityStateBackend:
             "Consumed": False,
         })
 
+    @_storage_faults_are_unavailable
     def update(
         self,
         kind: str,
@@ -598,6 +637,7 @@ class AzureTableSecurityStateBackend:
                     raise
         raise SecurityStateUnavailable("security record is too contended to update")
 
+    @_storage_faults_are_unavailable
     def consume(self, kind: str, key: str, *, now: float) -> dict[str, Any] | None:
         entity = self._entity(kind, key)
         if entity is None or bool(entity.get("Consumed", False)):
@@ -623,11 +663,15 @@ class AzureTableSecurityStateBackend:
             raise
         return value
 
+    @_storage_faults_are_unavailable
     def claim_replay(
         self, kind: str, key: str, *, expires_at: float, now: float
     ) -> bool:
         """Atomically claim a replay key, replacing only an expired record."""
-        payload = {"expires_at": float(expires_at)}
+        # The SDK retries a 5xx itself, so a claim that committed can come back
+        # as a conflict with its own row.  The random ``claim`` tells that row
+        # from a real replay, as the owner does for the pairing scope guard.
+        payload = {"expires_at": float(expires_at), "claim": secrets.token_hex(16)}
         row_key = self._row_key(kind, key)
         try:
             self._table.create_entity({
@@ -646,6 +690,8 @@ class AzureTableSecurityStateBackend:
             return False
         try:
             current = self._decode(entity)
+            if current.get("claim") == payload["claim"]:
+                return True
             if float(current.get("expires_at", 0)) > now:
                 return False
         except (KeyError, TypeError, ValueError):
@@ -669,6 +715,7 @@ class AzureTableSecurityStateBackend:
                 return False
             raise
 
+    @_storage_faults_are_unavailable
     def charge_counter(
         self,
         kind: str,
@@ -760,6 +807,7 @@ class AzureTableSecurityStateBackend:
         # the resource it was meant to pay for.
         raise SecurityStateUnavailable("quota counter is too contended to charge")
 
+    @_storage_faults_are_unavailable
     def delete(self, kind: str, key: str) -> bool:
         """Remove one row, addressed exactly as every other method addresses it.
 
@@ -815,6 +863,7 @@ class AzureTableSecurityStateBackend:
             return self._not_found(exc)
         return True
 
+    @_storage_faults_are_unavailable
     def iter_records(
         self, kind: str, *, limit: int
     ) -> list[tuple[str, dict[str, Any] | None]]:
@@ -857,6 +906,7 @@ class AzureTableSecurityStateBackend:
                 break
         return found
 
+    @_storage_faults_are_unavailable
     def verify_access(self, *, writable: bool) -> None:
         """Fail startup if the managed identity lacks required table access."""
         probe_key = hashlib.sha256(b"wattracker-cloud-auth-access-probe").hexdigest()
@@ -1965,7 +2015,7 @@ class EnrollmentRegistry:
     def _store_record(self, digest: bytes, record: _InvitationRecord) -> None:
         if self._backend is not None:
             if not self._backend.create("invitation", digest.hex(), _invitation_value(record)):
-                raise RuntimeError("invitation identifier collision")
+                raise SecurityStateUnavailable("invitation identifier collision")
             return
         if len(self._records) >= self._capacity:
             raise RuntimeError("invitation capacity is full")
@@ -2774,7 +2824,7 @@ class CredentialRegistry:
             raise RuntimeError("credential capacity is full")
         if self._backend is not None:
             if not self._backend.create("writer", digest.hex(), _writer_value(credential)):
-                raise RuntimeError("credential identifier collision")
+                raise SecurityStateUnavailable("credential identifier collision")
         self._writers[digest] = credential
 
     def _write_writer_locked(self, credential: WriterCredential) -> None:
@@ -3130,7 +3180,7 @@ class CredentialRegistry:
             if not self._backend.create(
                 "device", digest.hex(), _device_value(credential)
             ):
-                raise RuntimeError("credential identifier collision")
+                raise SecurityStateUnavailable("credential identifier collision")
         self._devices[digest] = credential
 
     def _write_device_locked(self, credential: DeviceCredential) -> None:
@@ -3808,7 +3858,7 @@ class CredentialRegistry:
             if not self._backend.create(
                 "context", token_digest.hex(), _context_value(record)
             ):
-                raise RuntimeError("context token collision")
+                raise SecurityStateUnavailable("context token collision")
             if not self._backend.create(
                 "context-index",
                 context_id_digest.hex(),
@@ -3822,7 +3872,7 @@ class CredentialRegistry:
                     "expires_at": float(record.expires_at),
                 },
             ):
-                raise RuntimeError("context identifier collision")
+                raise SecurityStateUnavailable("context identifier collision")
         self._contexts[token_digest] = record
         self._contexts_by_id[context_id_digest] = token_digest
 
