@@ -806,6 +806,62 @@ def test_a_zero_step_turns_erg_on_again_if_it_went_off_unseen(
         assert len(saved) == 1
 
 
+@pytest.mark.parametrize("ending", ["stop", "page closed"])
+def test_a_ride_that_ends_as_erg_is_found_off_does_not_turn_it_on_again(
+    installation, gatt, page, pedals, saved, goal, ending
+):
+    """The end and the answer that ERG is off arrive in the same moment."""
+    held, answered = [], threading.Event()
+    with installation("connector") as setup:
+        set_erg, went_off = setup.handlers["ble.set_erg"], []
+
+        async def goes_off_before_zero(**params):
+            if params["watts"] == 0 and not went_off:
+                went_off.append(True)
+                setup.attached._ble_state.conn["trainer"]._erg_enabled = False
+            return await set_erg(**params)
+
+        setup.handlers["ble.set_erg"] = goes_off_before_zero
+        with setup.ride(WITH_PEDALS) as ws:
+            _ride_with_erg(ws, "connector")
+            _receive_until(ws, lambda m: m.get("elapsed", 0) >= 1, "a second")
+            peer, over = connectorhub.get(setup.uid).peer, gatt.page._over
+            resolve, end = peer.resolve, over.set
+
+            def hold_the_answer(message):
+                if not held and (message.get("result") or {}).get("unarmed"):
+                    held.append(message)
+                    answered.set()
+                    return True
+                return resolve(message)
+
+            def end_and_answer():
+                end()
+                if not any(entry == ("over",) for entry in gatt.log):
+                    gatt.log.append(("over",))
+                    setup.calls.clear()
+                    resolve(held[0])
+
+            peer.resolve, over.set = hold_the_answer, end_and_answer
+            goal.watts = 0
+            assert answered.wait(WAIT)
+            if ending == "stop":
+                ws.send_json({"action": "stop"})
+                told = _drain_until_close(ws)
+                assert told[-1]["status"] == "finished"
+            else:
+                ws.close()
+                _until(lambda: gatt.log[-1][0] == "disconnect"
+                       and not transfergate.is_recording(setup.uid),
+                       "the release")
+        assert [params["enabled"] and params["force_rearm"]
+                for method, params in setup.calls
+                if method == "ble.set_erg"] == [False, False]
+        assert _written_after(gatt.log, ("over",)) == [(STOP,), (STOP,)]
+        setup.is_released()
+        assert len(saved) == 1
+
+
 def test_a_target_that_hangs_does_not_keep_the_stop_from_an_idle_trainer(
     installation, gatt, page, pedals, saved
 ):
