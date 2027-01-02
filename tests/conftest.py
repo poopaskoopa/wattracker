@@ -95,7 +95,7 @@ def isolated_env(tmp_path, monkeypatch):
     # LOCALAPPDATA there, which nothing above touches. So a test that starts a
     # ride through the connector's real handlers - conftest_connector's
     # attach_connector builds a BleState with the default buffer - wrote its
-    # ride-buffer.jsonl into the rider's own directory, where the next real
+    # ride buffer into the rider's own directory, where the next real
     # connect would find it and upload it as their ride. On POSIX the same
     # path lands under the redirected HOME, which is why CI never saw it.
     monkeypatch.setenv(

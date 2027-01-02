@@ -338,6 +338,7 @@ class TrayIcon:
         # One balloon per outage, not one per poll. Cleared again by a
         # successful connection, so the *next* outage is announced too.
         self._warned_unreachable = False
+        self._noticed: Optional[str] = None  # the notice shown last
         self._added = False
         self._add_attempts = 0
         self._quitting = False
@@ -568,6 +569,10 @@ class TrayIcon:
         elif state == _STATE_OFFLINE and error and not self._warned_unreachable:
             self._warned_unreachable = True
             self._balloon_unreachable(error)
+        notice = getattr(self._status, "notice", None)
+        if notice and notice != self._noticed:
+            self._noticed = notice
+            self.notify("wattracker connector", notice, level="warning")
         if state == self._state and not force:
             return
         previous, self._state = self._state, state

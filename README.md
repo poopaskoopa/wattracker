@@ -338,6 +338,30 @@ upgrade the proxy will not forward. The tray will then report a revoked device
 when the token is fine. If re-pairing does not help, check the proxy before
 you check the pairing.
 
+#### Rides waiting to be uploaded
+
+The connector keeps its own copy of each ride, one `ride-*.jsonl` file per ride
+beside `connector.json`, until the server has it. A ride the server missed is
+uploaded when the connector reconnects, or once you finish the ride you have
+started since, oldest first. An upload that fails is tried again on the next
+connection, and starting another ride does not touch the ones that wait.
+
+- **Up to 50 rides** can be there. None is deleted to make room. With 50 there,
+  a new ride still works and the server saves it, but the connector keeps no
+  copy of it, so anything ridden while the connection is down is missing. The
+  Ride page warns you when that is the case.
+- **A ride the server rejects** is renamed to `*.rejected` and no longer
+  uploaded. The log says why, and so does the tray icon on Windows. It is never
+  deleted, and counts towards the 50 until you remove the file.
+- **If the server could not fetch every second it missed**, it stores its own
+  copy of the ride and the connector's. Only the longer one is listed and counts
+  towards training load.
+- **With an older server** a ride can appear twice if you reload the Ride page
+  while riding: that server cannot tell the connector which ride it saved, and
+  a second copy is better than none.
+- **Going back to an older connector** leaves these files alone: it does not
+  upload them, and a later upgrade does.
+
 #### How a finished ride reaches the server
 
 The connector watches the Zwift Activities folder and tells the server when a

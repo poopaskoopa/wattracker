@@ -78,6 +78,17 @@ def dedup_hash(start_time: Optional[str], duration_s: int) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
+def ride_hash(ride_id: str, partial: bool = False) -> str:
+    """``dedup_hash`` of a ride the server and a connector both recorded.
+
+    Their copies differ in start and length, as only the connector's has the
+    pauses. ``ride_id`` is the start time the server gave the connector.
+    A copy that is not complete has a hash of its own, so that both are stored.
+    """
+    kind = "part" if partial else "ride"
+    return hashlib.sha1(f"{kind}|{ride_id}".encode("utf-8")).hexdigest()
+
+
 FTP_UPDATE_DAYS = 21  # re-evaluate at least every 3 weeks
 
 # ------------------------------------------------- cross-source duplicates
@@ -647,7 +658,9 @@ def _same_ride(a: dict, b: dict) -> bool:
 
 def _link_pair(user_id: int, primary: dict, secondary: dict) -> Optional[int]:
     """Mark ``secondary`` a duplicate of ``primary``, carrying its data over."""
-    if not db.set_duplicate_of(user_id, secondary["id"], primary["id"]):
+    if not db.set_duplicate_of(
+        user_id, secondary["id"], primary["id"], with_duplicates=True
+    ):
         return None
     if not primary.get("rpe") and secondary.get("rpe"):
         db.set_activity_rpe(user_id, primary["id"], int(secondary["rpe"]))
@@ -714,6 +727,38 @@ def link_duplicate_activity(user_id: int, activity_id: int) -> Optional[int]:
     if is_in_app_activity(activity.get("filename")):
         return _link_pair(user_id, other, activity)
     return _link_pair(user_id, activity, other)
+
+
+def _counted_copy(
+    user_id: int, activity_id: int, path: Optional[str] = None
+) -> int:
+    """The activity that counts of a ride recorded in-app and stored twice.
+
+    Two in-app rides are only ever linked by ``_link_other_copy``.
+    """
+    activity = db.get_activity(user_id, activity_id, path=path) or {}
+    other_id = activity.get("duplicate_of")
+    if other_id is None or not is_in_app_activity(activity.get("filename")):
+        return activity_id
+    other = db.get_activity(user_id, other_id, path=path) or {}
+    return other_id if is_in_app_activity(other.get("filename")) else activity_id
+
+
+def _link_other_copy(
+    user_id: int, activity_id: int, ride_id: str, partial: bool
+) -> None:
+    """Have only the longer copy of a ride count, if it is stored twice."""
+    other_id = db.activity_id_for_hash(
+        user_id, ride_hash(ride_id, partial=not partial)
+    )
+    copies = [
+        {**activity, "id": row}
+        for row in (activity_id, other_id) if row is not None
+        for activity in [db.get_activity(user_id, row)] if activity
+    ]
+    if len(copies) == 2:
+        copies.sort(key=lambda copy: copy.get("duration_s") or 0)
+        _link_pair(user_id, copies[1], copies[0])
 
 
 def _repair_linked_distances(user_id: int, rows: list) -> int:
@@ -1086,6 +1131,8 @@ def save_ride_record(
     session_name: str,
     ftp: float,
     workout_id: Optional[int] = None,
+    ride_id: Optional[str] = None,
+    partial: bool = False,
 ) -> "tuple[Optional[int], dict]":
     """Store a ride recorded in-app as an activity. Returns (activity_id, record).
 
@@ -1098,6 +1145,11 @@ def save_ride_record(
     ``started_at`` is naive UTC, like the timestamps parsed out of .fit files:
     the same ride recorded by both the app and Zwift has to land on the same
     instant, not four hours apart.
+
+    With ``ride_id`` (see ``ride_hash``) the ride is stored once, whichever of
+    the two copies comes first: the other one is then refused, and deleted. A
+    copy that lacks some of the ride is ``partial``, and then both are stored,
+    the shorter as a duplicate of the longer.
     """
     from ..metrics import profile_store
 
@@ -1121,10 +1173,17 @@ def save_ride_record(
     # late-evening ride west of Greenwich reads as the next day.
     name = f"Ride {started_at.date().isoformat()} {session_name}"
     record = _build_record(parsed, name, ftp)
-    activity_id = db.insert_activity(user_id, record)
+    stored = False
+    if ride_id:
+        # An upload of this same copy, from before there was a ride_id.
+        stored = db.activity_exists(user_id, record["dedup_hash"])
+        record["dedup_hash"] = ride_hash(ride_id, partial)
+    activity_id = None if stored else db.insert_activity(user_id, record)
     if activity_id is not None and workout_id is not None:
         link_selected_plan_workout(user_id, workout_id, activity_id)
     if activity_id is not None:
+        if ride_id:
+            _link_other_copy(user_id, activity_id, ride_id, partial)
         link_duplicate_activity(user_id, activity_id)
         from ..metrics import curve_store
         curve_store.ensure(user_id)
@@ -1542,10 +1601,16 @@ def rate_ride(
     a verified workout); this only reads the training FTP and the pending FTP
     suggestion either side of it, so the caller can tell the rider whether the
     rating moved their FTP, filed a suggestion, or was banked as evidence.
+
+    The ride page names the copy it was told of as the ride ended. If the
+    connector's has been linked over it since, that one gets the rating.
     """
     ftp_before = _training_ftp_watts(user_id, path)
     suggestion_before = db.pending_ftp_suggestion(user_id, path=path)
-    target = set_ride_rpe(user_id, activity_id, rpe, path=path)
+    target = set_ride_rpe(
+        user_id, _counted_copy(user_id, activity_id, path=path), rpe,
+        path=path,
+    )
     outcome = {
         "id": activity_id,
         "rpe": target.current,

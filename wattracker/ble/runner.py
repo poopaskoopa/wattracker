@@ -121,6 +121,8 @@ class RideController:
         erg_enabled: Optional[bool] = None,
         manage_trainer_commands: bool = True,
         cadence_source=None,
+        ride_id: Optional[str] = None,
+        is_whole: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.session = session
         self.ftp = float(ftp)
@@ -173,6 +175,14 @@ class RideController:
         self.started_at = started_at
         self.activity_id: Optional[int] = None
         self.saved_record: Optional[dict] = None
+        # What a connector knows this ride by, if one records it too.
+        self.ride_id = ride_id
+        # Whether this copy may lack seconds that are in the connector's. Only
+        # ``_save`` decides, as every ride ends there, however it does.
+        self._is_whole = is_whole
+        self.partial = False
+        # Whether the ride is stored. ``activity_id`` may be None even so.
+        self.saved = False
         # ``tick`` is deterministic for simulations and replay. Live polling
         # can additionally provide the monotonic time at which a sample was
         # read, so a slow event-loop iteration cannot make the workout clock
@@ -545,17 +555,20 @@ class RideController:
         if self.autosave and self.user_id is not None and self._ever_started:
             try:
                 self._save()
+                self.saved = True
             except Exception:
                 # Recording must never crash the ride; leave activity_id None.
-                pass
+                _log.warning("could not save the ride", exc_info=True)
 
     def _save(self) -> None:
         # Imported lazily: saving is the one thing this controller does that
         # needs the database. Keeping it out of module scope is what lets the
         # connector run the same state machine without pulling in
         # numpy/scipy/pandas (tests/test_connector_client.py enforces that).
+        from .. import db
         from ..ingest import importer
 
+        self.partial = self._is_whole is not None and not self._is_whole()
         self.activity_id, self.saved_record = importer.save_ride_record(
             user_id=self.user_id,
             started_at=self.started_at or utc_now(),
@@ -564,7 +577,14 @@ class RideController:
             session_name=self.session.name,
             ftp=self.ftp,
             workout_id=self.workout_id,
+            ride_id=self.ride_id,
+            partial=self.partial,
         )
+        if self.activity_id is None and self.ride_id:
+            # The connector's copy was first.
+            self.activity_id = db.activity_id_for_hash(
+                self.user_id, importer.ride_hash(self.ride_id, self.partial)
+            )
 
     # ------------------------------------------------------------- state
     def state(self) -> dict:

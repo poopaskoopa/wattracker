@@ -190,3 +190,26 @@ def test_the_real_known_folder_call_resolves_to_a_real_directory():
     assert known, "shell32 gave no Documents known folder"
     assert os.path.isabs(known)
     assert os.path.isdir(known)
+
+
+# ------------------------------------------------- the connector's ride files
+def test_a_locked_ride_can_be_written_read_and_then_moved(tmp_path):
+    """Windows locks keep others from reading, and open files from moving."""
+    from wattracker_connector.buffer import RideStore
+
+    store = RideStore(str(tmp_path))
+    ride = store.new_ride()
+    ride.start("2026-09-01T10:00:00", "Ride", 200.0, None)
+    assert ride.append(power=100) == 0 and ride.append(power=110) == 1
+    [other] = store.rides()
+    assert other.hold() is False
+    assert [row[0] for row in other.samples_from(0)] == [100, 110]
+    ride.finish()
+    assert other.hold() is True
+    other.set_aside("no")
+    assert other.rejected and store.rides() == []
+
+    ride = store.new_ride()
+    ride.start("2026-09-01T11:00:00", "Ride", 200.0, None)
+    ride.discard()
+    assert store.rides() == []

@@ -17,7 +17,7 @@ from wattracker import connectorauth, connectorhub, db  # noqa: E402
 from wattracker.backend.remote_ble import RemoteSampleSink  # noqa: E402
 from wattracker.ingest import importer  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
-from wattracker_connector.buffer import RideBuffer  # noqa: E402
+from wattracker_connector.buffer import RideBuffer, RideStore  # noqa: E402
 
 
 @pytest.fixture()
@@ -122,16 +122,18 @@ def test_buffer_survives_a_torn_final_line(tmp_path):
     assert loaded["samples"]["power"] == [100, 200]
 
 
-def test_starting_a_ride_discards_the_previous_buffer(tmp_path):
-    buffer = RideBuffer(str(tmp_path / "ride.jsonl"))
-    buffer.start("2026-08-01T10:00:00", "Old", 250.0, None)
-    buffer.append(power=100)
+def test_starting_a_ride_never_overwrites_a_file(tmp_path):
+    path = str(tmp_path / "ride.jsonl")
+    earlier = RideBuffer(path)
+    earlier.start("2026-08-01T10:00:00", "Old", 250.0, None)
+    earlier.append(power=100)
+    earlier.finish()
+    buffer = RideBuffer(path)
     buffer.start("2026-08-02T10:00:00", "New", 250.0, None)
-    buffer.append(power=200)
 
-    loaded = buffer.load()
-    assert loaded["name"] == "New"
-    assert loaded["samples"]["power"] == [200]
+    assert not buffer.recording and buffer.append(power=200) is None
+    assert earlier.load()["name"] == "Old"
+    assert earlier.load()["samples"]["power"] == [100]
 
 
 def test_an_empty_or_missing_buffer_loads_as_nothing(tmp_path):
@@ -473,7 +475,7 @@ def test_the_connector_samples_a_standalone_cadence_sensor(tmp_path, monkeypatch
 
     async def _drive():
         sent = []
-        state = BleState(buffer=RideBuffer(str(tmp_path / "ride-buffer.jsonl")))
+        state = BleState(store=RideStore(str(tmp_path)))
 
         async def _send_event(event, **fields):
             sent.append((event, fields))

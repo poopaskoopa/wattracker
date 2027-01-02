@@ -40,6 +40,7 @@ class ConnectorSession:
         loop: asyncio.AbstractEventLoop,
         closer=None,
         prepares: bool = False,
+        settles: bool = False,
     ) -> None:
         self.user_id = user_id
         self.device_id = device_id
@@ -55,6 +56,8 @@ class ConnectorSession:
         # Whether it can connect a trainer without commanding it: see
         # rpc.PREPARES_HEADER.
         self.prepares = prepares
+        # Whether it has to be told which ride was saved: rpc.SETTLES_HEADER.
+        self.settles = settles
         # Where inbound ble.sample events land while a ride is connected. Set
         # by remote_ble.connect_sensors, cleared when the ride ends. None means
         # "no ride in progress", and a stray sample is simply dropped.

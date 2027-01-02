@@ -29,7 +29,7 @@ from wattracker.ingest import importer  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
-from wattracker_connector.buffer import RideBuffer  # noqa: E402
+from wattracker_connector.buffer import RideStore  # noqa: E402
 
 import conftest_connector  # noqa: E402
 from conftest import _drain_until_close, _receive_until  # noqa: E402
@@ -1227,7 +1227,7 @@ def test_a_trainer_that_hangs_is_given_up_on(gatt, monkeypatch):
 def _handlers(tmp_path, monkeypatch, scenario):
     async def main():
         monkeypatch.setattr(blemod, "bledevices", devices)
-        state = BleState(buffer=RideBuffer(str(tmp_path / "b.jsonl")))
+        state = BleState(store=RideStore(str(tmp_path)))
 
         async def send_event(event, **fields):
             pass

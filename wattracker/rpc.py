@@ -80,6 +80,20 @@ RECORDING_HEADER = "X-Wattracker-Recording"
 # the same for it.
 PREPARES_HEADER = "X-Wattracker-Prepares"
 
+# Handshake header in which a connector says ("1") that it deletes its copy of
+# a ride only when told which: it takes ``ride`` on ble.release, and has
+# ble.settled. A ride is named by the ``started_at`` it was given on
+# ble.connect, and named only once its save is committed, or if it never began.
+#
+# An older connector is not sent a name. Its ble.release means "the ride you
+# are recording", which is also how the connector takes one without a name,
+# from an older server.
+#
+# A name that gets lost is no matter. The connector uploads what it was not
+# told about, and the server knows that ride by the same ``started_at``, which
+# is stored with it: see ``importer.ride_hash``.
+SETTLES_HEADER = "X-Wattracker-Settles"
+
 
 class RpcError(RuntimeError):
     """The far end reported that it could not do what was asked."""

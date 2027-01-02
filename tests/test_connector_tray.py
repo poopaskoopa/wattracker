@@ -336,6 +336,17 @@ def test_a_server_that_comes_back_and_goes_again_is_announced_twice(tray):
     assert len(tray._balloons) == 2
 
 
+@windows_only
+def test_a_ride_that_could_not_be_uploaded_is_announced_once(tray):
+    tray._refresh(force=True)
+    tray._status.notice = "A ride could not be uploaded."
+    for _ in range(3):
+        tray._refresh()
+
+    [(_title, text, level)] = tray._balloons
+    assert (text, level) == ("A ride could not be uploaded.", "warning")
+
+
 # ------------------------------------------------------- one window at a time
 def test_two_opens_in_flight_mint_only_one_ticket():
     """The gap present() cannot cover, which is where the ticket dies.

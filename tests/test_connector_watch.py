@@ -573,11 +573,10 @@ def test_the_news_goes_out_when_the_session_itself_connects(
     from wattracker_connector import client as clientmod
 
     order = []
-    # Runs in a worker thread via to_thread; the session awaits it, so the
-    # append is ordered against the socket writes regardless.
+    # Started, not awaited: see test_connector_unsent_rides.
     monkeypatch.setattr(
-        clientmod, "upload_pending",
-        lambda *a, **k: order.append("the buffered ride"),
+        clientmod.Connector, "_start_ride_uploads",
+        lambda self: order.append("the buffered ride"),
     )
     connector = clientmod.Connector(
         server_url="http://server.invalid:8000", token="t",

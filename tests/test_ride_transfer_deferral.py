@@ -36,7 +36,7 @@ from wattracker.server import create_app  # noqa: E402
 from wattracker_connector import ble_handlers as blemod  # noqa: E402
 from wattracker_connector import client as clientmod  # noqa: E402
 from wattracker_connector.ble_handlers import BleState, build_ble_handlers  # noqa: E402
-from wattracker_connector.buffer import RideBuffer  # noqa: E402
+from wattracker_connector.buffer import RideStore  # noqa: E402
 from wattracker_connector.handlers import ConnectorConfig, build_handlers  # noqa: E402
 
 from conftest import _drain_until_close, _receive_until  # noqa: E402
@@ -916,6 +916,8 @@ def test_a_ride_that_has_the_radio_is_not_asked_to_let_go(monkeypatch):
     asked = []
 
     class Session:
+        settles = False
+
         async def call(self, method, params, timeout):
             asked.append(params["discard_buffer"])
 
@@ -939,6 +941,43 @@ def test_a_ride_that_has_the_radio_is_not_asked_to_let_go(monkeypatch):
         assert asked == [False] and not transfergate.is_recording(1)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("end", ["released", "connected late"])
+@pytest.mark.parametrize("settles", [True, False])
+def test_a_connector_asked_again_is_told_which_ride(monkeypatch, end, settles):
+    asked = []
+
+    class Session:
+        async def call(self, method, params, timeout):
+            asked.append(params)
+
+    session = Session()
+    session.settles = settles
+    monkeypatch.setattr(connectorhub, "get", lambda uid: session)
+    monkeypatch.setattr(transfergate, "UNCONFIRMED_MAX_S", 0.02)
+
+    async def scenario():
+        ride = transfergate.RideHold()
+        ride.ride = "2026-09-01T10:00:00"
+        await ride.acquire(1)
+        if end == "released":
+            # The release went unanswered, and the ride is saved.
+            ride.still_recording = ride.settled = True
+            ride.release()
+        else:
+            with pytest.raises(rpc.ConnectorTimeout):
+                with ride.connecting() as ended:
+                    raise rpc.ConnectorTimeout("late")
+            ride.still_recording = False
+            ride.release()
+            ended({"result": {}})
+        transfergate.connector_ready(1)
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    named = {"ride": "2026-09-01T10:00:00"} if settles else {}
+    assert asked[0] == {"discard_buffer": True, **named}
 
 
 def test_no_answer_counts_while_a_connect_is_unanswered():
@@ -1434,7 +1473,7 @@ def test_a_reconnect_during_the_ride_does_not_let_transfers_in(
 ):
     rider.add_file(1)
     async def catchup(since=0):
-        return {"samples": [], "count": 0, "active": True}
+        return {"samples": [], "count": since, "active": True}
 
     async def done(**_params):
         return {"available": True, "enabled": False}
@@ -1750,7 +1789,7 @@ class SimulatedConnector:
 
     def __init__(self, uid, folder, tmp_path):
         self.uid = uid
-        self.state = BleState(buffer=RideBuffer(str(tmp_path / "b.jsonl")))
+        self.state = BleState(store=RideStore(str(tmp_path)))
         self.handlers = build_handlers(
             ConnectorConfig(activities_dir=str(folder)))
         self.handlers.update(build_ble_handlers(self.state, self._send_event))
@@ -1992,7 +2031,7 @@ def _at_the_connector(tmp_path, monkeypatch, scenario):
     async def main():
         radio = _SlowRadio()
         monkeypatch.setattr(blemod, "bledevices", radio)
-        state = BleState(buffer=RideBuffer(str(tmp_path / "b.jsonl")))
+        state = BleState(store=RideStore(str(tmp_path)))
 
         async def send_event(event, **fields):
             pass
