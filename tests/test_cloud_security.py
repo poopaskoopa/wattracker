@@ -1584,15 +1584,17 @@ def test_partial_cascade_failure_releases_guard_for_retry(
     first, second, writer, binding, _table = pairing_replicas
     device = first._pair_device_binding(binding, b"k" * 32)
     code = first._pairing_registry.create(writer.namespace, "scope").code
-    write = second._backend.write
 
-    def fail_write(kind, key, value):
-        if kind == failed_kind:
-            raise OSError("cascade write failed")
-        return write(kind, key, value)
+    def failing(write):
+        def call(kind, *args):
+            if kind == failed_kind:
+                raise OSError("cascade write failed")
+            return write(kind, *args)
+        return call
 
     with monkeypatch.context() as patch:
-        patch.setattr(second._backend, "write", fail_write)
+        for op in ("write", "update"):
+            patch.setattr(second._backend, op, failing(getattr(second._backend, op)))
         with pytest.raises(OSError, match="cascade write failed"):
             second.revoke_writer_and_devices(writer.credential_id)
     # A different replica can finish the partial cascade after release.

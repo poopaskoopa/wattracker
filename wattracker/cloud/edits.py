@@ -25,6 +25,10 @@ class EditQueueFull(ValueError):
     """An edit would exceed a bounded queue or serialized payload limit."""
 
 
+class _NoQueue(Exception):
+    """There is no queue row, and this update must not create one."""
+
+
 def edit_queue_key(namespace: str, local_user_scope: str) -> str:
     parts = (namespace, local_user_scope)
     if any(not isinstance(part, str) or "\0" in part for part in parts):
@@ -158,10 +162,19 @@ class EditQueue:
         self._clock = clock
         self._resolve_device = resolve_device
 
-    def _update(self, namespace: str, scope: str, transform: Callable[[dict[str, Any], float], None]) -> dict[str, Any]:
+    def _update(
+        self,
+        namespace: str,
+        scope: str,
+        transform: Callable[[dict[str, Any], float], None],
+        *,
+        create: bool = False,
+    ) -> dict[str, Any]:
         key = edit_queue_key(namespace, scope)
 
         def apply(current: Mapping[str, Any] | None) -> Mapping[str, Any]:
+            if current is None and not create:
+                raise _NoQueue
             now = float(self._clock())
             queue = _pruned(current, namespace, scope, now)
             transform(queue, now)
@@ -176,7 +189,7 @@ class EditQueue:
 
         try:
             return self._backend.update(EDIT_QUEUE_KIND, key, apply)
-        except (EditQueueFull, SecurityStateUnavailable):
+        except (EditQueueFull, SecurityStateUnavailable, _NoQueue):
             raise
         except Exception as exc:
             raise SecurityStateUnavailable("edit queue unavailable") from exc
@@ -233,8 +246,17 @@ class EditQueue:
             })
             result.update(status="pending", expires_at=now + _PENDING_TTL)
 
-        self._update(namespace, scope, transform)
+        self._update(namespace, scope, transform, create=True)
         return result["status"], result.get("expires_at")
+
+    def discard(self, namespace: str, scope: str) -> None:
+        """Delete the whole queue of a scope that is gone."""
+        try:
+            self._backend.delete(EDIT_QUEUE_KIND, edit_queue_key(namespace, scope))
+        except SecurityStateUnavailable:
+            raise
+        except Exception as exc:
+            raise SecurityStateUnavailable("edit queue unavailable") from exc
 
     def status(self, namespace: str, scope: str, submitted_by: str) -> list[dict[str, Any]]:
         key = edit_queue_key(namespace, scope)
@@ -318,7 +340,10 @@ class EditQueue:
             queue["pending"] = kept
             result.extend(sorted(pullable, key=lambda item: (item["created_at"], item["edit_id"]))[:_PENDING_LIMIT])
 
-        self._update(namespace, scope, transform)
+        try:
+            self._update(namespace, scope, transform)
+        except _NoQueue:
+            return []
         # Devices can change while the update runs. Resolve the pulled ones
         # once more, outside the CAS lock, and if any is no longer allowed
         # repeat the update with the fresh answers: it settles that device's
@@ -327,7 +352,10 @@ class EditQueue:
         confirmed = self._resolve_submitters({item["submitted_by"] for item in result})
         if not all(allowed(device) for device in confirmed.values()):
             resolved = confirmed
-            self._update(namespace, scope, transform)
+            try:
+                self._update(namespace, scope, transform)
+            except _NoQueue:
+                return []
         return [{field: item[field] for field in ("edit_id", "activity_id", "rpe", "base_rpe", "created_at")} for item in result]
 
     def ack(self, namespace: str, scope: str, results: list[dict[str, str]]) -> int:
@@ -357,7 +385,10 @@ class EditQueue:
                 acked += 1
             queue["pending"] = pending
 
-        self._update(namespace, scope, transform)
+        try:
+            self._update(namespace, scope, transform)
+        except _NoQueue:
+            return 0
         return acked
 
     def drop_submitter(self, namespace: str, scope: str, submitted_by: str) -> int:
@@ -376,7 +407,10 @@ class EditQueue:
             queue["pending"] = [item for item in queue["pending"] if item["submitted_by"] != submitted_by]
             removed = before - len(queue["pending"])
 
-        self._update(namespace, scope, transform)
+        try:
+            self._update(namespace, scope, transform)
+        except _NoQueue:
+            return 0
         return removed
 
 

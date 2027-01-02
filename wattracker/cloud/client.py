@@ -330,7 +330,7 @@ class CloudSyncClient:
             status_code = int(status)
         except (TypeError, ValueError):
             return None, {}
-        if status_code == 429 and isinstance(response_headers, Mapping):
+        if status_code in (429, 503) and isinstance(response_headers, Mapping):
             retry_after = next(
                 (value for name, value in response_headers.items()
                  if isinstance(name, str) and name.lower() == "retry-after"),
@@ -342,7 +342,10 @@ class CloudSyncClient:
                 and retry_after.isdigit()
                 and len(retry_after) <= 6
             ):
-                self.last_retry_after_seconds = min(int(retry_after), 86_400)
+                # A spent quota can last the day; an outage should not.
+                self.last_retry_after_seconds = min(
+                    int(retry_after), 86_400 if status_code == 429 else 3_600,
+                )
         return status_code, payload
 
     @classmethod
