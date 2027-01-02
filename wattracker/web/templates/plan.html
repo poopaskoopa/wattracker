@@ -561,7 +561,9 @@
                 if (!row) return;
                 row.querySelector(".wk-graph-title").textContent =
                     detail.name + " · " + window.fmtDur(detail.total_duration) +
-                    " · targets at FTP " + detail.ftp + " W";
+                    (detail.ftp == null
+                        ? " · no FTP yet: take a ramp test or enter one for watt targets"
+                        : " · targets at FTP " + detail.ftp + " W");
                 row.querySelector(".wk-graph-svg").innerHTML =
                     window.profileSvg(detail.profile, detail.total_duration, detail.ftp);
             }

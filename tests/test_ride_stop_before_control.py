@@ -262,6 +262,9 @@ def installation(monkeypatch, tmp_path, gatt):
         app.post("/register",
                  data={"username": "rider", "password": "password123"})
         uid = db.get_user_by_username("rider")["id"]
+        # Every rider has an FTP of their own before riding (#540): give this
+        # one the placeholder's value as a typed FTP, so targets are unchanged.
+        db.add_ftp_entry(uid, "2026-01-01", 200.0, "manual")
         for name in ("Activities", "Workouts"):
             (tmp_path / "zwift" / name).mkdir(parents=True)
         return Setup(app, uid, kind, tmp_path / "zwift")

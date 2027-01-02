@@ -10,6 +10,9 @@ from wattracker.analysis.state import TrainingState
 from wattracker.prescribe import adapt
 from wattracker.timeutil import utc_today
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 NOW = dt.datetime(2026, 7, 10, 9, 0)
 
 

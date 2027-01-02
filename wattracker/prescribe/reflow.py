@@ -44,7 +44,7 @@ import logging
 from typing import Dict, List, Optional
 
 from .. import db
-from ..ingest.importer import current_ftp
+from ..ingest.importer import training_ftp
 from ..metrics import profile_store
 from ..timeutil import utc_now
 from . import goals, zwo
@@ -300,8 +300,11 @@ def reflow_plan(
               "raced_lost": 0, "failed": 0, "conflicts": len(conflicted)}
     # Stamped on rows this sweep inserts, so a completion match can check the
     # wattage it fitted against the FTP the fractions were written for. Read
-    # once: it is the same answer for every date in the plan.
-    export_ftp = current_ftp(user_id)
+    # once: it is the same answer for every date in the plan. A rider with no
+    # training FTP has nothing to prescribe against, so nothing is rewritten.
+    export_ftp = training_ftp(user_id)
+    if export_ftp is None:
+        return _not_reflowable("no_ftp")
 
     for date in sorted(set(fresh_by_date) | set(stored_by_date)):
         if date in conflicted:

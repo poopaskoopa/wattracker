@@ -21,6 +21,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from wattracker.server import create_app  # noqa: E402
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 DAYS = [0, 2, 4, 6]
 HOURS_PER_WEEK = 6.0
 START = dt.date(2026, 8, 3)

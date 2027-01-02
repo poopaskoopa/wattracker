@@ -124,8 +124,8 @@ def test_post_scan_work_gated_on_new_imports(uid, tmp_path, monkeypatch):
     ev = {"n": 0}
     mp = {"n": 0}
     monkeypatch.setattr(
-        importer, "evaluate_ftp",
-        lambda *a, **k: (ev.__setitem__("n", ev["n"] + 1) or False),
+        importer, "rescore_imported_activities",
+        lambda *a, **k: (ev.__setitem__("n", ev["n"] + 1) or 0),
     )
     monkeypatch.setattr(
         importer, "match_plan_completions",
@@ -133,7 +133,7 @@ def test_post_scan_work_gated_on_new_imports(uid, tmp_path, monkeypatch):
     )
     monkeypatch.setattr(importer, "parse_fit", lambda path: _fake_parsed())
 
-    # Empty dir -> nothing imported -> FTP eval + matching NOT run.
+    # Empty dir -> nothing imported -> rescore + matching NOT run.
     empty = tmp_path / "Empty"
     empty.mkdir()
     importer.scan_activities(uid, directory=str(empty))

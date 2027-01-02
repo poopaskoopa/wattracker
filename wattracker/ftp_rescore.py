@@ -1,7 +1,7 @@
 """Recompute stored activity metrics that depend on historical FTP."""
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from . import db
 from .config import db_path
@@ -57,33 +57,74 @@ def score_activity(row: dict, path: Optional[str] = None) -> Optional[dict]:
     }
 
 
+def scoring_basis(
+    user_id: int, path: Optional[str] = None,
+    fallback_ftp: Optional[float] = None,
+) -> Callable[[str], Optional[float]]:
+    """``day -> FTP`` an imported ride dated ``day`` (YYYY-MM-DD) is scored at.
+
+    - On or after the newest usable history row: the current training FTP,
+      override included. An override is the rider's FTP from when it was set,
+      and every setter writes it with a history row of the same date
+      (``db.set_rider_ftp``); an older override with no row (one saved before
+      that) is still newer than the history it outranks.
+    - Before it: the newest usable row on or before that day, else the
+      earliest usable row.
+    - No usable row and no training FTP: ``fallback_ftp``.
+
+    "Usable" is ``importer.history_ftp``'s rule, the one the training FTP
+    uses: a legacy estimated row below the plausibility floor (0.64 W) is no
+    FTP and is skipped, rather than scoring every ride IF 0 / TSS 0.
+    """
+    from .ingest import importer
+
+    rows = []
+    for row in db.ftp_history_all(user_id, path):
+        value = importer.history_ftp(row, user_id=user_id)
+        if value is not None:
+            rows.append((str(row["date"]), value))
+    current = importer.training_ftp(user_id, path=path)
+    newest = rows[-1][0] if rows else None
+
+    def ftp_on(day: str) -> Optional[float]:
+        if current is not None and (newest is None or day >= newest):
+            return current
+        before = [value for date, value in rows if date <= day]
+        if before:
+            return before[-1]
+        if rows:
+            return rows[0][1]
+        return fallback_ftp
+
+    return ftp_on
+
+
 def rescore_imported_activities(
-    user_id: int, activity_ids: Sequence[int], path: Optional[str] = None
+    user_id: int, activity_ids: Sequence[int], path: Optional[str] = None,
+    *, fallback_ftp: Optional[float] = None,
 ) -> int:
-    """Refresh IF and TSS without retaining the whole import in memory."""
+    """Refresh IF and TSS without retaining the whole import in memory.
+
+    Each ride is scored against ``scoring_basis`` for its date.
+    ``fallback_ftp`` scores rides for a rider with no FTP at all - a new rider
+    importing past rides before entering an FTP or taking a ramp test. It is a
+    scoring basis only: nothing here writes FTP history.
+    """
     path = path or db_path()
+    ftp_on = scoring_basis(user_id, path, fallback_ftp)
     updated = 0
     for rows in db.activities_for_ftp_rescore(user_id, activity_ids, path):
         updates = []
         for row in rows:
-            ftp = row.get("ftp_watts")
+            ftp = ftp_on(str(row.get("start_time") or "")[:10])
             np_value = row.get("np")
             duration_s = row.get("duration_s")
             if ftp is None or np_value is None or duration_s is None:
                 continue
-            ftp_value = float(ftp)
             np_float = float(np_value)
             duration_float = float(duration_s)
-            ifv = (
-                intensity_factor(np_float, ftp_value, path=path)
-                if ftp_value > 0 else 0.0
-            )
-            tss = (
-                training_stress_score(
-                    duration_float, np_float, ftp_value, path=path
-                )
-                if ftp_value > 0 else 0.0
-            )
+            ifv = intensity_factor(np_float, ftp, path=path)
+            tss = training_stress_score(duration_float, np_float, ftp, path=path)
             updates.append({
                 "id": row["id"],
                 "if_": round(ifv, 3),

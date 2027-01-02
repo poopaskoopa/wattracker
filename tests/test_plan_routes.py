@@ -14,6 +14,9 @@ from wattracker.prescribe.planner import build_workout  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 from wattracker.timeutil import utc_today  # noqa: E402
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 
 @pytest.fixture()
 def client():

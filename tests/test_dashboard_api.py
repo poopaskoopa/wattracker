@@ -56,20 +56,25 @@ def test_api_load_months_filters(client):
 
 
 def test_api_ftp_series_shape_and_content(client):
-    _setup(client)
+    """The FTP chart's data is the stored training FTP history and the
+    weekly-check markers only. Rides alone are no FTP (#540 revision 9): the
+    estimate from them is not a series here at all."""
+    uid = _setup(client)
     data = client.get("/api/ftp_series").json()
-    assert set(data.keys()) == {"estimated", "recorded"}
-    assert isinstance(data["estimated"], list)
-    assert len(data["estimated"]) > 0
-    for p in data["estimated"]:
-        assert "date" in p and "ftp" in p
+    assert data == {"recorded": [], "checks": []}
+    db.add_ftp_entry(uid, utc_today().isoformat(), 250.0, "manual")
+    data = client.get("/api/ftp_series").json()
+    assert set(data.keys()) == {"recorded", "checks"}
+    assert data["recorded"] == [
+        {"date": utc_today().isoformat(), "ftp_watts": 250.0, "source": "manual"}
+    ]
 
 
 def test_api_ftp_series_months_param_accepted(client):
     _setup(client)
     r = client.get("/api/ftp_series?months=1")
     assert r.status_code == 200
-    assert set(r.json().keys()) == {"estimated", "recorded"}
+    assert set(r.json().keys()) == {"recorded", "checks"}
 
 
 def test_api_ftp_still_returns_recorded_list(client):
@@ -84,5 +89,5 @@ def test_api_ftp_still_returns_recorded_list(client):
 def test_api_endpoints_empty_user_no_error(client):
     client.post("/register", data={"username": "fresh", "password": "password123"})
     assert client.get("/api/load").json() == []
-    assert client.get("/api/ftp_series").json() == {"estimated": [], "recorded": []}
+    assert client.get("/api/ftp_series").json() == {"recorded": [], "checks": []}
     assert client.get("/api/ftp").json() == []

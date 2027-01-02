@@ -14,6 +14,9 @@ from wattracker import db, exporter
 from wattracker.ingest import importer
 from wattracker.prescribe import adapt, plan as planmod, reflow, zwo
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 MONDAY = dt.date(2026, 7, 6)          # plan starts here
 NOW = dt.datetime(2026, 7, 8, 9, 0)   # a Wednesday inside week 1
 
@@ -38,7 +41,7 @@ def _seed_plan(user_id, recipe=None, name="Base", start=MONDAY, weeks=10,
         db.add_plan_workout(
             plan_id, user_id, w["date"], w["name"], w["type"], w["duration_s"],
             w["tss"], zwo.zwo_string(w["session"]), variant=w.get("variant"),
-            origin=reflow.GENERATED, export_ftp=importer.current_ftp(user_id),
+            origin=reflow.GENERATED, export_ftp=importer.training_ftp(user_id),
         )
     if active:
         db.set_active_plan(user_id, plan_id)

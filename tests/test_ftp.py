@@ -1,4 +1,4 @@
-"""Tests for per-user FTP history storage and the monthly auto-update logic."""
+"""Tests for per-user FTP history storage, and that nothing updates it automatically."""
 import datetime as dt
 
 import pytest
@@ -55,40 +55,58 @@ def test_manual_overwrites_same_date(user_id):
     assert rows[0]["ftp_watts"] == pytest.approx(275.0)
 
 
-def test_update_not_due_when_recent(user_id):
-    now = dt.datetime(2026, 7, 1, 12, 0)
-    db.add_ftp_entry(user_id, now.date().isoformat(), 250.0, "manual")
-    _insert_activity(user_id, now.isoformat())
-    assert importer.ftp_update_due(user_id, now) is False
-    assert importer.maybe_update_ftp(user_id, now) is False
-    assert len(db.ftp_history_list(user_id)) == 1
+def _sweep(monkeypatch, now):
+    """The daily sweep, minus the watch-folder scan (nothing to import)."""
+    monkeypatch.setattr(importer, "scan_activities", lambda uid: {})
+    monkeypatch.setattr(importer, "utc_now", lambda: now)
+    importer.run_auto_scan(now)
 
 
-def test_update_due_after_30_days_appends_row(user_id):
+def test_the_sweep_leaves_a_stale_estimated_ftp_frozen(user_id, monkeypatch):
+    """#540 revision 7 (owner decision A): nothing changes FTP automatically.
+    Before, an estimated row 31 days old was superseded by a fresh estimate
+    from the new 300 W ride (~285 W)."""
     now = dt.datetime(2026, 7, 1, 12, 0)
     last = (now - dt.timedelta(days=31)).date().isoformat()
     db.add_ftp_entry(user_id, last, 200.0, "estimated")
     _insert_activity(user_id, (now - dt.timedelta(days=5)).isoformat(), power_watts=300.0)
 
-    assert importer.ftp_update_due(user_id, now) is True
-    assert importer.maybe_update_ftp(user_id, now) is True
+    _sweep(monkeypatch, now)
 
-    latest = db.latest_ftp(user_id)
-    assert latest["date"] == now.date().isoformat()
-    assert latest["source"] == "estimated"
-    # ~285 (300 * 0.95); a few days of active staleness shave a fraction of a watt.
-    assert latest["ftp_watts"] == pytest.approx(285.0, abs=1.5)
+    assert db.ftp_history_list(user_id) == [
+        {"date": last, "ftp_watts": 200.0, "source": "estimated"}
+    ]
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(200.0)
 
 
-def test_update_seeds_first_entry_when_empty(user_id):
+def test_the_sweep_never_seeds_a_first_ftp(user_id, monkeypatch):
+    """A rider with rides but no FTP gets no estimated row (it used to seed
+    one); the estimate is read live, to pre-fill setup, and never stored."""
     now = dt.datetime(2026, 7, 1, 12, 0)
     _insert_activity(user_id, (now - dt.timedelta(days=2)).isoformat(), power_watts=300.0)
+
+    _sweep(monkeypatch, now)
+
     assert db.latest_ftp(user_id) is None
-    assert importer.maybe_update_ftp(user_id, now) is True
-    assert db.latest_ftp(user_id)["ftp_watts"] == pytest.approx(285.0, abs=1.5)
+    assert not importer.has_ftp_basis(user_id)
+    assert importer.recent_best_effort_ftp(user_id, now=now) == pytest.approx(285.0)
 
 
-def test_evaluate_ftp_uses_a_zwift_ramp_test(user_id):
+def test_the_sweep_never_touches_a_manual_row(user_id, monkeypatch):
+    now = dt.datetime(2026, 7, 3, 12, 0)
+    _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(),
+                     power_watts=300.0)
+    db.add_ftp_entry(user_id, now.date().isoformat(), 260.0, "manual")
+
+    _sweep(monkeypatch, now + dt.timedelta(days=60))
+
+    rows = db.ftp_history_list(user_id)
+    assert len(rows) == 1
+    assert rows[0]["ftp_watts"] == pytest.approx(260.0)
+    assert rows[0]["source"] == "manual"
+
+
+def test_the_live_estimate_reads_a_zwift_ramp_test(user_id):
     now = dt.datetime(2026, 8, 14, 12, 0)
     stream = [100.0] * 180 + [
         watts for watts in (200.0, 220.0, 240.0, 260.0, 284.0, 304.0)
@@ -107,10 +125,8 @@ def test_evaluate_ftp_uses_a_zwift_ramp_test(user_id):
         },
     )
 
-    assert importer.evaluate_ftp(user_id, now) is True
-    latest = db.latest_ftp(user_id)
-    assert latest["source"] == "estimated"
-    assert latest["ftp_watts"] == pytest.approx(228.0, abs=0.5)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(228.0, abs=0.5)
+    assert db.latest_ftp(user_id) is None
 
 
 def test_recent_best_effort_ftp_is_undecayed_90_day_estimate(user_id):
@@ -127,7 +143,7 @@ def test_recent_best_effort_ftp_is_undecayed_90_day_estimate(user_id):
     )
 
     assert importer.recent_best_effort_ftp(user_id, now=now) == pytest.approx(237.5)
-    assert importer.current_ftp(user_id, now=now) < 285.0
+    assert importer.scoring_ftp(user_id, now=now) < 285.0
 
 
 def test_recent_best_effort_ftp_is_zero_without_usable_power(user_id):
@@ -164,18 +180,6 @@ def test_recent_best_effort_window_edges_come_from_the_utc_clock(monkeypatch,
     assert importer.recent_best_effort_ftp(user_id) == pytest.approx(285.0)
 
 
-def test_update_cadence_is_three_weeks(user_id):
-    # >= 21 days since the last entry -> due; < 21 -> not due.
-    assert importer.FTP_UPDATE_DAYS == 21
-    now = dt.datetime(2026, 7, 1, 12, 0)
-    db.add_ftp_entry(user_id, (now - dt.timedelta(days=20)).date().isoformat(),
-                     250.0, "manual")
-    assert importer.ftp_update_due(user_id, now) is False
-    db.init_db()
-    other_now = now + dt.timedelta(days=1)  # 21 days since the entry
-    assert importer.ftp_update_due(user_id, other_now) is True
-
-
 def _decayed(watts, effort, anchor, days):
     """Expected estimate for a single effort given the activity calendar."""
     from wattracker.metrics.power import detraining_factor, _idle_active_days
@@ -196,63 +200,30 @@ def test_estimate_decays_after_layoff_anchored_at_now(user_id):
     effort = now - dt.timedelta(days=33)
     _insert_activity(user_id, effort.isoformat(), power_watts=300.0)
     expected = _decayed(300.0, effort, now, [effort])
-    assert importer.evaluate_ftp(user_id, now) is True
-    latest = db.latest_ftp(user_id)
-    assert latest["ftp_watts"] == pytest.approx(expected, abs=0.5)
-    assert latest["date"] == now.date().isoformat()
-    assert latest["ftp_watts"] > 250.0
-    # current_ftp everywhere now reflects that evaluation.
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(expected, abs=0.5)
-
-
-def test_evaluate_self_heals_stale_estimated_row(user_id):
-    # A stale collapsed 'estimated' row (from the old hard-window anchoring) is
-    # refreshed in place on the next evaluation, without waiting out the 21-day
-    # gate and without appending a second row.
-    now = dt.datetime(2026, 7, 3, 12, 0)
-    effort = now - dt.timedelta(days=33)
-    _insert_activity(user_id, effort.isoformat(), power_watts=300.0)
-    db.add_ftp_entry(user_id, now.date().isoformat(), 160.9, "estimated")
-    expected = _decayed(300.0, effort, now, [effort])
-    assert importer.evaluate_ftp(user_id, now) is True
-    rows = db.ftp_history_list(user_id)
-    assert len(rows) == 1
-    assert rows[0]["ftp_watts"] == pytest.approx(expected, abs=0.5)
-    assert rows[0]["source"] == "estimated"
-
-
-def test_evaluate_never_touches_recent_manual_row(user_id):
-    now = dt.datetime(2026, 7, 3, 12, 0)
-    _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(),
-                     power_watts=300.0)
-    db.add_ftp_entry(user_id, now.date().isoformat(), 260.0, "manual")
-    assert importer.evaluate_ftp(user_id, now) is False
-    rows = db.ftp_history_list(user_id)
-    assert len(rows) == 1
-    assert rows[0]["ftp_watts"] == pytest.approx(260.0)
-    assert rows[0]["source"] == "manual"
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(expected, abs=0.5)
+    assert importer.scoring_ftp(user_id, now=now) > 250.0
 
 
 def test_current_ftp_precedence(user_id):
     now = dt.datetime(2026, 7, 1, 12, 0)
     _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(), power_watts=300.0)
     # No history, no override -> estimate (~285, minus a fraction for staleness).
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(285.0, abs=1.5)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(285.0, abs=1.5)
     # A manual history row now wins.
     db.add_ftp_entry(user_id, now.date().isoformat(), 260.0, "manual")
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(260.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(260.0)
     # An explicit Rider Profile override wins over history.
     db.set_user_ftp_override(user_id, 275.0)
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(275.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(275.0)
     db.set_user_ftp_override(user_id, None)
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(260.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(260.0)
 
 
 def test_settings_ftp_override_used_before_estimate(user_id):
     now = dt.datetime(2026, 7, 1, 12, 0)
     _insert_activity(user_id, (now - dt.timedelta(days=3)).isoformat(), power_watts=300.0)
     db.save_user_settings(user_id, {"ftp": 270.0})
-    assert importer.current_ftp(user_id, now=now) == pytest.approx(270.0)
+    assert importer.scoring_ftp(user_id, now=now) == pytest.approx(270.0)
 
 
 def test_ftp_history_isolated_per_user():

@@ -38,6 +38,9 @@ from wattracker.prescribe.planner import (
 )
 from wattracker.server import create_app
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 
 @pytest.fixture()
 def client():
@@ -512,7 +515,7 @@ def test_an_ftp_history_write_reaches_the_next_prescription(user_id):
     db.add_ftp_entry(user_id, "2026-07-15", 240.0, "manual")
     profile_store.refresh(user_id)
     assert profile_store.for_user(user_id).ftp == pytest.approx(240.0)
-    assert importer.current_ftp(user_id) == pytest.approx(240.0)
+    assert importer.scoring_ftp(user_id) == pytest.approx(240.0)
 
 
 def test_reads_never_compute_however_many_there_are(user_id, monkeypatch):
@@ -616,7 +619,6 @@ def test_import_refreshes_the_snapshot(user_id, monkeypatch):
     from wattracker.ingest import importer
 
     _measures_as(monkeypatch, RiderMetrics(vo2_ratio=1.25, sprint_ratio=4.35))
-    monkeypatch.setattr(importer, "evaluate_ftp", lambda *a, **k: False)
     monkeypatch.setattr(importer, "match_plan_completions", lambda *a, **k: 0)
     monkeypatch.setattr(importer, "ingest_file", lambda *a, **k: 1)
     monkeypatch.setattr(importer.db, "record_scanned_file", lambda *a, **k: None)

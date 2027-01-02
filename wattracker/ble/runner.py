@@ -173,6 +173,9 @@ class RideController:
         self.started_at = started_at
         self.activity_id: Optional[int] = None
         self.saved_record: Optional[dict] = None
+        # Whether rating the saved ride feeds the weekly FTP check, so the
+        # ride-done dialog only says so when it will.
+        self.rating_feeds_ftp = False
         # ``tick`` is deterministic for simulations and replay. Live polling
         # can additionally provide the monotonic time at which a sample was
         # read, so a slow event-loop iteration cannot make the workout clock
@@ -565,6 +568,13 @@ class RideController:
             ftp=self.ftp,
             workout_id=self.workout_id,
         )
+        if self.activity_id is not None:
+            try:
+                self.rating_feeds_ftp = importer.rating_feeds_weekly_check(
+                    self.user_id, self.activity_id
+                )
+            except Exception:
+                self.rating_feeds_ftp = False
 
     # ------------------------------------------------------------- state
     def state(self) -> dict:
@@ -596,6 +606,7 @@ class RideController:
             # the save failed) from "ended before the first pedal stroke".
             "started": self._ever_started,
             "workout_id": self.workout_id,
+            "rating_feeds_ftp": self.rating_feeds_ftp,
             "erg_available": self.erg_available,
             "erg_enabled": self.erg_enabled,
             "start_countdown": round(

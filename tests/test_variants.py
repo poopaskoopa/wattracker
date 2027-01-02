@@ -15,6 +15,9 @@ from wattracker.prescribe import zwo
 from wattracker.prescribe.planner import (
     MEASUREMENT_TYPES, VARIANTS, WORKOUT_TYPE_INFO, build_workout)
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 
 def _if(session):
     tot = session.total_duration()

@@ -60,7 +60,11 @@ def _clean_hub():
 
 def _register(client, username="rider"):
     client.post("/register", data={"username": username, "password": "password123"})
-    return db.get_user_by_username(username)["id"]
+    uid = db.get_user_by_username(username)["id"]
+    # Every rider has an FTP of their own before riding (#540): give this
+    # one the placeholder's value as a typed FTP, so targets are unchanged.
+    db.add_ftp_entry(uid, "2026-01-01", 200.0, "manual")
+    return uid
 
 
 # --------------------------------------------------------------- doubles

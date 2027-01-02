@@ -493,7 +493,9 @@ def test_profile_and_validation_post_survive_scalar_power_payload(client, monkey
 
     page = client.get("/profile")
     assert page.status_code == 200
-    assert "Training FTP: 237.5 W" in page.text
+    # Rides alone are no Training FTP (#540 revision 8): no 237.5 W estimate.
+    assert "Training FTP: 237.5 W" not in page.text
+    assert 'id="noFtpYet"' in page.text
     assert "250 W" in page.text
     bad = client.post("/profile/ftp", data={"ftp": "bad", "action": "save"})
     assert bad.status_code == 200

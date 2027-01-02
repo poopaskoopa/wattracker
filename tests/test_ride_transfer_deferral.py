@@ -81,6 +81,9 @@ class Rider:
         client.post("/register",
                     data={"username": name, "password": "password123"})
         self.uid = db.get_user_by_username(name)["id"]
+        # Every rider has an FTP of their own before riding (#540): give this
+        # one the placeholder's value as a typed FTP, so targets are unchanged.
+        db.add_ftp_entry(self.uid, "2026-01-01", 200.0, "manual")
         self.calls = []
         self.before_read = lambda name: None
         self.threads = []
@@ -236,7 +239,7 @@ def test_a_ride_starting_between_two_files_defers_the_second(
 ):
     rider.add_file(1)
     rider.add_file(2)
-    parsed, started, evaluated = (
+    parsed, started, followed_up = (
         threading.Event(), threading.Event(), [])
     good = importer.parse_fit
 
@@ -249,9 +252,9 @@ def test_a_ride_starting_between_two_files_defers_the_second(
         return result
 
     monkeypatch.setattr(importer, "parse_fit", parse)
-    real = importer.evaluate_ftp
-    monkeypatch.setattr(importer, "evaluate_ftp",
-                        lambda u, *a, **k: evaluated.append(u) or real(u, *a, **k))
+    real = importer.match_plan_completions
+    monkeypatch.setattr(importer, "match_plan_completions",
+                        lambda u, *a, **k: followed_up.append(u) or real(u, *a, **k))
     with rider.connector():
         servermod._start_user_scan(rider.uid, None)
         assert parsed.wait(WAIT)
@@ -261,7 +264,7 @@ def test_a_ride_starting_between_two_files_defers_the_second(
             assert (status["imported"], status["deferred"]) == (1, True)
             assert (status["incomplete"], status["unread"]) == (False, 0)
             assert rider.imported() == ["ride1.fit"]
-            assert evaluated == [rider.uid], "the import missed its follow-up"
+            assert followed_up == [rider.uid], "the import missed its follow-up"
             assert [os.path.basename(p) for p in db.seen_files(rider.uid)] == [
                 "ride1.fit"]
             assert not importer._stalled_files[rider.uid]

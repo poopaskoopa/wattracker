@@ -32,6 +32,9 @@ from wattracker.prescribe.phases import (  # noqa: E402
 from wattracker.prescribe.planner import build_workout  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 MONDAY = dt.date(2026, 7, 6)  # a Monday
 NOW = dt.datetime(2026, 7, 15, 9, 0)
 REPO = Path(__file__).resolve().parents[1]

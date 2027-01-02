@@ -23,6 +23,9 @@ from wattracker.prescribe.phases import (
     minimum_viable_weeks, resolve_phases,
 )
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 MIN_VIABLE = minimum_viable_weeks(DEFAULT_ARC)
 
 MONDAY = dt.date(2026, 7, 6)  # a Monday

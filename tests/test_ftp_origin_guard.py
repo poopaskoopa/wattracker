@@ -1,7 +1,7 @@
 """Cross-origin guard on every route that writes a rider's FTP or scoring basis.
 
-That includes a workout RPE rating: save_workout_rpe reruns FTP feedback, so a
-rating posted from another origin can move the FTP without naming it.
+That includes a workout RPE rating: ratings are evidence for the weekly FTP
+check, so one posted from another origin can sway the suggestion it files.
 
 POST /ftp-suggestion had no Origin check, and a cross-origin POST applied a
 suggested 247 W as the rider's FTP. The session cookie is SameSite=Lax, which
@@ -59,18 +59,12 @@ def client(monkeypatch):
 
 
 def _pending_suggestion(uid, suggested=247.0):
-    conn = db.connect()
-    try:
-        cur = conn.execute(
-            "INSERT INTO ftp_suggestions(user_id,batch_id,current_ftp,"
-            "suggested_ftp,workouts,evidence,status,created) "
-            "VALUES (?,NULL,240.0,?,1,'[]','pending',?)",
-            (uid, suggested, utc_now().isoformat()),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
-    finally:
-        conn.close()
+    """Filed by a weekly check, the only source of suggestions (#540)."""
+    return db.record_ftp_check(
+        uid, expected_latest_id=db.latest_ftp_check_id(uid), current_ftp=240.0,
+        estimate_ftp=suggested, proposed_ftp=suggested, direction="up",
+        confidence=0.7, low_confidence=False, reasons=["x"], signals=[], rides=1,
+    )["suggestion_id"]
 
 
 def _suggestion_status(suggestion_id):
@@ -87,7 +81,8 @@ def _ramp_test_activity(uid):
     stream = _ridden_stream(209, steps_completed=13)
     activity_id, _ = importer.save_ride_record(
         user_id=uid,
-        started_at=dt.datetime.combine(utc_now().date(), dt.time(10, 0, 0)),
+        # Never ahead of the clock: a test from the future has no usable time.
+        started_at=dt.datetime.combine(utc_now().date(), dt.time(0, 0, 0)),
         duration_s=len(stream),
         samples={"power": stream, "cadence": [], "heartrate": []},
         session_name=RAMP_TEST_NAME,
@@ -135,6 +130,7 @@ def _snapshot(uid):
         "history": _ftp_history(uid),
         "llm_endpoint": cfg.llm_endpoint,
         "pending": (db.pending_ftp_suggestion(uid) or {}).get("id"),
+        "check_dismissed": (db.latest_ftp_check(uid) or {}).get("dismissed"),
     }
 
 
@@ -142,18 +138,24 @@ def _snapshot(uid):
 # a successful post makes). `send` returns kwargs for client.post.
 def _suggestion_use(client):
     sid = _pending_suggestion(client.uid)
-    return {"data": {"suggestion_id": sid, "action": "use",
+    return {"data": {"suggestion_id": sid, "decision": "use",
                      "next_path": "/settings"}}
 
 
 def _suggestion_dismiss(client):
     sid = _pending_suggestion(client.uid)
-    return {"data": {"suggestion_id": sid, "action": "dismiss",
+    return {"data": {"suggestion_id": sid, "decision": "dismiss",
                      "next_path": "/profile"}}
 
 
+def _typed_ftp(uid):
+    """An edited FTP field, with the state its form was rendered from (#540)."""
+    return {"ftp": "247", "ftp_original": "240",
+            "ftp_version": str(db.latest_ftp_check_id(uid) or 0)}
+
+
 def _profile_ftp(client):
-    return {"data": {"ftp": "247"}}
+    return {"data": _typed_ftp(client.uid)}
 
 
 def _profile_ftp_reset(client):
@@ -164,12 +166,29 @@ def _profile_hr_max(client):
     return {"data": {"hr_max": "195"}}
 
 
+def _profile_hr_max_reset(client):
+    return {"data": {"hr_action": "reset"}}
+
+
+def _check_dismiss(client):
+    _pending_suggestion(client.uid)
+    return {"data": {"check_id": db.latest_ftp_check_id(client.uid)}}
+
+
+def _ftp_confirm(client):
+    """A rider still on an automatic estimate, which the prompt makes theirs."""
+    db.set_user_ftp_override(client.uid, None)
+    db.complete_onboarding(client.uid)
+    db.add_ftp_entry(client.uid, DATE, 231.6, "estimated")
+    return {"data": {"answer": "confirm"}}
+
+
 def _ramp_accept(client):
     return {"json": {"activity_id": _ramp_test_activity(client.uid)}}
 
 
 def _settings(client):
-    return {"data": {"ftp": "247", "llm_endpoint": "custom",
+    return {"data": {**_typed_ftp(client.uid), "llm_endpoint": "custom",
                      "llm_custom_url": "http://evil.example/v1"}}
 
 
@@ -187,8 +206,11 @@ ROUTES = [
     pytest.param("/ftp-suggestion", _suggestion_dismiss,
                  id="ftp-suggestion-dismiss"),
     pytest.param("/profile/ftp", _profile_ftp, id="profile-ftp"),
-    pytest.param("/profile/ftp", _profile_ftp_reset, id="profile-ftp-reset"),
     pytest.param("/profile/hr-max", _profile_hr_max, id="profile-hr-max"),
+    pytest.param("/profile/hr-max", _profile_hr_max_reset,
+                 id="profile-hr-max-reset"),
+    pytest.param("/ftp-check/dismiss", _check_dismiss, id="ftp-check-dismiss"),
+    pytest.param("/ftp-confirm", _ftp_confirm, id="ftp-confirm"),
     pytest.param("/api/ftp/ramp-test/accept", _ramp_accept,
                  id="ramp-test-accept"),
     pytest.param("/settings", _settings, id="settings"),
@@ -197,7 +219,11 @@ ROUTES = [
 
 
 @pytest.mark.parametrize("origin", FOREIGN_ORIGINS)
-@pytest.mark.parametrize("path,build", ROUTES)
+@pytest.mark.parametrize("path,build", ROUTES + [
+    # Refused from the same origin too (#540: there is no FTP reset), so it is
+    # not one of the posts that go through below.
+    pytest.param("/profile/ftp", _profile_ftp_reset, id="profile-ftp-reset"),
+])
 def test_a_cross_origin_post_is_refused_and_changes_nothing(
     client, path, build, origin
 ):
@@ -234,18 +260,18 @@ def test_the_reported_attack_no_longer_applies_247_watts(client):
     sid = _pending_suggestion(client.uid, 247.0)
     response = client.post(
         "/ftp-suggestion",
-        data={"suggestion_id": sid, "action": "use", "next_path": "/settings"},
+        data={"suggestion_id": sid, "decision": "use", "next_path": "/settings"},
         headers={"host": HOST, "origin": "http://evil.example"},
         follow_redirects=False,
     )
     assert response.status_code == 403
     assert db.get_user_settings(client.uid)["ftp"] == 240
-    assert importer.current_ftp(client.uid) == 240.0
+    assert importer.training_ftp(client.uid) == 240.0
     assert _suggestion_status(sid) == "pending"
 
     response = client.post(
         "/ftp-suggestion",
-        data={"suggestion_id": sid, "action": "use", "next_path": "/settings"},
+        data={"suggestion_id": sid, "decision": "use", "next_path": "/settings"},
         headers={"host": HOST, "origin": SAME_ORIGIN},
         follow_redirects=False,
     )

@@ -22,6 +22,9 @@ from wattracker import db  # noqa: E402
 from wattracker.prescribe import plan as planmod, reflow, zwo  # noqa: E402
 from wattracker.server import create_app  # noqa: E402
 
+# Plan mechanics, not FTP: every rider has a training FTP (#540 rev 8).
+pytestmark = pytest.mark.usefixtures("rider_has_ftp")
+
 MONDAY = dt.date(2026, 8, 3)
 NOW = dt.datetime(2026, 8, 5, 9, 0)   # a Wednesday inside week 1
 RIDE_DAYS = [0, 2, 4, 5]              # Mon/Wed/Fri/Sat

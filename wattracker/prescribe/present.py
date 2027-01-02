@@ -39,9 +39,13 @@ _LABELS = {
 }
 
 
-def watts(fraction: Optional[float], ftp: float) -> Optional[int]:
-    """A %FTP fraction as whole watts, or None when there is no target."""
-    if fraction is None:
+def watts(fraction: Optional[float], ftp: Optional[float]) -> Optional[int]:
+    """A %FTP fraction as whole watts, or None when there is no target.
+
+    ``ftp`` is None for a rider with no training FTP yet: the session still
+    has its %FTP fractions, but no wattage target.
+    """
+    if fraction is None or ftp is None:
         return None
     return int(round(float(fraction) * ftp))
 
@@ -61,7 +65,7 @@ def fmt_clock(seconds: int) -> str:
     return f"{minutes}min" if not secs else f"{minutes}min {secs}s"
 
 
-def segment_rows(session: Session, ftp: float) -> List[dict]:
+def segment_rows(session: Session, ftp: Optional[float]) -> List[dict]:
     """Every segment of ``session`` as one presentation row.
 
     Keys: everything ``Segment.to_dict`` stores (kind, duration, the %FTP

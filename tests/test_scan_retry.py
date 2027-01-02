@@ -82,10 +82,10 @@ ALL = [f"ride{i}.fit" for i in range(1, 6)]
 def test_connector_drop_stops_the_scan_and_the_next_one_resumes(
     uid, backend, rides, monkeypatch
 ):
-    evaluated = []
-    real = importer.evaluate_ftp
-    monkeypatch.setattr(importer, "evaluate_ftp",
-                        lambda u, *a, **k: evaluated.append(u) or real(u, *a, **k))
+    followed_up = []
+    real = importer.match_plan_completions
+    monkeypatch.setattr(importer, "match_plan_completions",
+                        lambda u, *a, **k: followed_up.append(u) or real(u, *a, **k))
     gone = ConnectorUnavailable("connector disconnected")
     backend.fail = {name: gone for name in ALL[1:]}
 
@@ -94,7 +94,7 @@ def test_connector_drop_stops_the_scan_and_the_next_one_resumes(
     assert (first["found"], first["imported"], first["skipped"]) == (1, 1, 0)
     assert backend.reads == ALL[:2], "kept asking a connector that had gone"
     assert _cached(uid) == ALL[:1]
-    assert evaluated == [uid], "the imported ride missed its post-scan work"
+    assert followed_up == [uid], "the imported ride missed its post-scan work"
 
     backend.fail = {}
     second = importer.scan_activities(uid, directory=str(rides))
@@ -356,8 +356,9 @@ def test_deleting_the_file_a_scan_stopped_on_keeps_its_place(
 def test_a_failed_duplicate_check_still_counts_as_an_import(
     uid, backend, rides, monkeypatch
 ):
-    evaluated = []
-    monkeypatch.setattr(importer, "evaluate_ftp", evaluated.append)
+    followed_up = []
+    monkeypatch.setattr(importer, "match_plan_completions",
+                        lambda u: followed_up.append(u) or 0)
 
     def locked(*args):
         raise sqlite3.OperationalError("database is locked")
@@ -365,7 +366,7 @@ def test_a_failed_duplicate_check_still_counts_as_an_import(
     monkeypatch.setattr(importer, "link_duplicate_activity", locked)
     result = importer.scan_activities(uid, directory=str(rides))
     assert (result["imported"], result["unread"]) == (5, 0)
-    assert evaluated == [uid]
+    assert followed_up == [uid]
     assert _cached(uid) == ALL
 
 
