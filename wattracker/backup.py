@@ -54,7 +54,7 @@ def backups_dir() -> str:
     """The directory holding backup files, created on demand."""
     d = os.path.join(app_data_dir(), "backups")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    _restrict(d, 0o700)  # makedirs mode is umask-masked; enforce owner-only.
+    _restrict(d, 0o700, once=True)  # makedirs mode is umask-masked; enforce owner-only.
     return d
 
 

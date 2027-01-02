@@ -49,7 +49,7 @@ jobs:
     # output shape for weeks while every one of its tests passed.
     #
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +68,12 @@ jobs:
       - name: Real Windows APIs
         shell: pwsh
         run: python -m pytest tests/test_windows_real.py -q
+
+      # A restore depends on what Windows does with files that are open, linked
+      # or left behind, and restricts each one with the real icacls.
+      - name: Offline restore
+        shell: pwsh
+        run: python -m pytest tests/test_restore_backup.py -q
 
       # Separate step so a failure here is legible: these drive real Win32
       # windows and HKCU and execute on no other platform.

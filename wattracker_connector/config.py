@@ -38,7 +38,7 @@ def config_dir() -> str:
         )
         base = os.path.join(root, _DIR_NAME)
     os.makedirs(base, mode=0o700, exist_ok=True)
-    _restrict(base, 0o700)
+    _restrict(base, 0o700, once=True)
     return base
 
 
@@ -63,7 +63,7 @@ def load() -> dict:
         return {}
     # Self-heal permissions on files written before this was tightened - the
     # token lives in here.
-    _restrict(path, 0o600)
+    _restrict(path, 0o600, once=True)
     try:
         with open(path, "r", encoding="utf-8") as handle:
             return json.load(handle) or {}

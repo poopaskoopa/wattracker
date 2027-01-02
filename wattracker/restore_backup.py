@@ -59,6 +59,11 @@ refuses, and leaves everything as it was, when:
 
 * a ``-wal`` / ``-shm`` / ``-journal`` file is there. SQLite would apply it to the
   restored file, and it may be in use or hold the only copy of someone's data.
+  The exception is Windows with an empty ``-wal``, which WatTracker itself leaves
+  beside a relocated DB, and the ``-shm`` that goes with it, if that is an
+  ordinary file. The ``-wal`` holds
+  nothing, and nobody is using the pair, because Windows does not let a DB that
+  SQLite has open be deleted or moved away.
 * a DB has appeared since the start, whether or not it is still open. The temp
   file is hard-linked into place, which fails if the name is taken, however early
   or late that happened.
@@ -77,6 +82,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,7 +91,7 @@ from typing import Callable, Iterator, List, Optional
 
 from . import backup
 from .config import _restrict, db_path, server_host, server_port
-from .db import read_only_uri
+from .db import _restrict_db_files, read_only_uri
 
 # A callable returning (running: bool, why: str). Injectable so tests can force
 # either verdict without a real server or process table.
@@ -312,6 +318,9 @@ def _exclusive(live: str, had_tables: bool = True) -> Iterator[sqlite3.Connectio
         mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
         if mode != "wal":
             raise sqlite3.OperationalError(f"cannot use WAL mode (got {mode})")
+        if os.name == "nt":
+            # The whole database passes through the -wal, which exists by now.
+            _restrict_db_files(live)
         # The new data must reach the disk before the old is overwritten.
         # Without fullfsync, macOS may leave it in the drive's cache.
         conn.execute("PRAGMA synchronous=FULL")
@@ -345,11 +354,33 @@ def _check_written(conn: sqlite3.Connection) -> None:
     _quick_check(conn)
 
 
+def _unused_wal_left(live: str) -> bool:
+    """Whether ``live``, which is gone, left an empty -wal that nobody can use.
+
+    Only if the -shm is absent or an ordinary file too: SQLite could not open
+    the restored DB beside anything else.
+    """
+    if os.name != "nt":
+        return False  # a program may still have the deleted DB open
+    try:
+        wal = os.lstat(live + "-wal")
+        if not stat.S_ISREG(wal.st_mode) or wal.st_size:
+            return False
+        try:
+            shm = os.lstat(live + "-shm")
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(shm.st_mode)
+    except OSError:
+        return False
+
+
 def _check_no_sidecars(live: str) -> None:
     """Raise if any file that SQLite would apply to ``live`` exists."""
     found = []
     problem = None
-    for suffix in ("-wal", "-shm", "-journal"):
+    suffixes = ("-wal", "-shm", "-journal")
+    for suffix in suffixes[2:] if _unused_wal_left(live) else suffixes:
         try:
             os.lstat(live + suffix)  # unlike exists(), sees a broken symlink
         except FileNotFoundError:
@@ -370,8 +401,8 @@ def _check_no_sidecars(live: str) -> None:
 def _sidecar_refusal(problem: str) -> _NotInstalled:
     return _NotInstalled(
         f"{problem}\n"
-        "Such files may hold data that is saved nowhere else, so do not "
-        "delete them. Nothing was changed.\n"
+        "Such files may still be in use, or hold data that is saved nowhere "
+        "else, so do not delete them. Nothing was changed.\n"
         "Quit WatTracker, its server and any other program that uses this "
         "database. Then move these files, and the database if one has "
         "appeared since, together to a new folder. Keep them, and try again."

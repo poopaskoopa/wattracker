@@ -9,6 +9,7 @@ plaintext, and that is what most of this module is about.
 import logging
 import os
 import stat
+import subprocess
 import sys
 
 import pytest
@@ -85,6 +86,41 @@ def test_a_rotated_log_is_owner_only_too(connector_dir, monkeypatch):
     assert rotated.exists(), sorted(p.name for p in connector_dir.iterdir())
     mode = stat.S_IMODE(os.stat(rotated).st_mode)
     assert mode == 0o600, oct(mode)
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_a_rotated_log_that_cannot_be_restricted_says_so_once(
+    connector_dir, monkeypatch, verbose
+):
+    """The refusal is logged by the handler that is opening the file."""
+    from wattracker_connector import __main__ as connector_main
+
+    _configure_logging(verbose)
+    (handler,) = [
+        h for h in logging.getLogger().handlers
+        if isinstance(h, connector_main._OwnerOnlyRotatingFileHandler)
+    ]
+    attempts = []
+
+    def refuse(argv, *args, **kwargs):
+        attempts.append(argv)
+        raise subprocess.CalledProcessError(5, argv)
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(subprocess, "run", refuse)
+    handler.acquire()
+    try:
+        handler.doRollover()
+    finally:
+        handler.release()
+    logging.getLogger("wattracker_connector.test").info("still logging")
+
+    assert len(attempts) == 3  # one probe, one reset, one grant
+    text = _log_text(connector_dir)
+    assert text.count("WARNING") == 1
+    assert "connector.log to your Windows account" in text
+    assert text.count("still logging") == 1
+    assert ("returned non-zero exit status" in text) is verbose
 
 
 # ------------------------------------------------------ the missing stderr

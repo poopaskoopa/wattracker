@@ -40,8 +40,45 @@ account read the session secret and password hashes. The default
 the relocated-directory gap.
 
 The lockdown is best-effort and never crashes the app: if `icacls` is missing or
-fails (e.g. a filesystem that does not support ACLs), the failure is logged at
-debug and startup continues, mirroring the existing chmod-can-fail contract.
+fails (e.g. a filesystem that does not support ACLs), startup continues, mirroring
+the existing chmod-can-fail contract. A warning says once per file, for as long as the
+app runs, that other people who use the computer may be able to read it. It goes where
+the app's other warnings go: the console, or `connector.log` for the connector. A
+refusal on the connector's own folder or its first log file comes before that log is
+set up, so it reaches the console only. The packaged desktop window has neither. The `icacls` error itself is logged at debug.
+
+Each restriction starts several `icacls` processes: four for a path that is
+already clean, three to five for one that other accounts can reach, and two for
+a non-ASCII path, which is reset without a probe. So the checks that run on every
+database connection and config load apply it once per file per process.
+It is applied again when the path names a different file (by file ID), at the next
+use after an attempt that did not fully succeed (after two in a row, or one that hung,
+at the next use once a minute has passed), and always right after the app writes
+`config.json`, a backup or a key. An ACL that something else widens on an unchanged
+file while the app runs is not looked at again until the next start. A
+file moved into the data folder by hand while the app runs can also keep its old
+permissions until a restart. The database and `config.json` are the exceptions: a
+replacement is noticed and restricted the next time the app opens it.
+
+The database's `-wal` and `-shm` files are covered in one of two ways:
+
+- In the data folder they inherit its ACL when SQLite creates them.
+- If `WATTRACKER_DB` names a database in another folder, that folder is not
+  changed. The app restricts the files one by one: the database before SQLite
+  opens it (a new one while it is still empty), and `-wal` and `-shm` before the
+  connection writes anything. So that this is not repeated for every connection,
+  the app leaves an empty `-wal` and the `-shm` beside such a database when it
+  closes it. The same applies if the data folder itself could not be restricted.
+
+If Windows refuses, the app carries on and tries again on the next connection. After
+a second refusal in a row, or if `icacls` hangs once, it leaves that file alone for a
+minute at a time. If a hang left a file with its folder's permissions, the next
+connection still tries again, unless the attempt before had failed too. A replaced file is tried at once, except on a drive that
+gives no file IDs: the app cannot tell there, so such a file can wait for up to a minute
+too. Each file counts separately: a refusal on the database does not keep the app from
+restricting its `-wal` and `-shm`.
+Windows checks access when a file is opened, so a program that already has a file
+open keeps the access it has.
 
 `icacls.exe` is named by **absolute path**, built from `%SystemRoot%`
 (`config._icacls_path`). Passing a list to `subprocess.run` reaches

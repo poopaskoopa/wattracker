@@ -15,6 +15,8 @@ import os
 import re
 import secrets
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
@@ -101,12 +103,11 @@ def _acl_needs_reset(icacls: str, path: str, spawn: dict) -> bool:
     only re-expose what was exposed anyway, and on the clean path - which is
     every install that has not been relocated - the reset stops running at all.
 
-    COST, stated plainly because it is paid on every call: a clean path spends
-    one spawn per SID (three, all missing) plus the grant; an exposed one stops
-    at the first hit and adds the reset. That is more spawns than the two this
-    function used, and ``_restrict`` runs on every ``app_data_dir()``. A single
-    ``/findsid`` naming all three SIDs would collapse it, but the reference's
-    grammar admits only one ``/findsid Sid`` per invocation and an undocumented
+    COST, paid each time a path is restricted (``_restrict(once=True)`` keeps
+    that to once per file): a clean path spends one spawn per SID (three, all
+    missing) plus the grant; an exposed one stops at the first hit and adds the
+    reset. A single ``/findsid`` naming all three SIDs would collapse it, but
+    the grammar admits only one ``/findsid Sid`` per invocation and an undocumented
     repetition that silently kept just the last SID would be a false negative -
     the one direction this must not fail in - so the SIDs are walked separately
     until a real Windows box says otherwise.
@@ -164,8 +165,15 @@ def _acl_needs_reset(icacls: str, path: str, spawn: dict) -> bool:
     return False
 
 
-def _restrict_windows_acl(path: str, is_dir: bool) -> None:
+def _restrict_windows_acl(path: str, is_dir: bool) -> Optional[bool]:
     """Best-effort owner-only NTFS ACL on Windows.
+
+    True when every step that was needed succeeded: the grant, and the reset if
+    the probe asked for one. Not proof that only the owner is left: the probe
+    looks for ``_FOREIGN_SIDS`` and no others, so an explicit ace for any other
+    account goes unnoticed. False keeps ``_restrict`` from remembering the path.
+    None is a failure because ``icacls`` hung, so the next try would probably
+    take as long. Not if the reset went through: that file needs its grant.
 
     POSIX modes are inert on Windows: ``os.chmod`` only toggles the read-only
     attribute and sets no ACL. So when the data dir is relocated off the user
@@ -222,7 +230,7 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> None:
     except Exception:  # pragma: no cover - getuser is extremely robust
         user = os.environ.get("USERNAME", "")
     if not user:
-        return
+        return False
     # Dirs get object+container inheritance so new children (db, -wal, -shm,
     # backups) are owner-only too; files just get full control.
     grant = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
@@ -238,12 +246,14 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> None:
         "timeout": _ACL_SPAWN_TIMEOUT,
         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
     }
-    reset = False
-    if _acl_needs_reset(icacls, path, spawn):
+    reset = hung = False
+    needs_reset = _acl_needs_reset(icacls, path, spawn)
+    if needs_reset:
         try:
             subprocess.run([icacls, path, "/reset"], **spawn)
             reset = True
-        except (subprocess.SubprocessError, OSError, ImportError):
+        except (subprocess.SubprocessError, OSError, ImportError) as exc:
+            hung = isinstance(exc, subprocess.TimeoutExpired)
             # Nothing is lost by carrying on: without the reset this is exactly
             # what the function did before, so the grant is still worth trying.
             _log.debug("could not clear explicit aces on %s", path, exc_info=True)
@@ -251,18 +261,148 @@ def _restrict_windows_acl(path: str, is_dir: bool) -> None:
         subprocess.run(
             [icacls, path, "/inheritance:r", "/grant:r", grant], **spawn
         )
-    except (subprocess.SubprocessError, OSError, ImportError):
+    except (subprocess.SubprocessError, OSError, ImportError) as exc:
+        _log.debug("could not set owner-only ACL on %s", path, exc_info=True)
         if reset:
-            _log.warning(
-                "cleared the acl on %s but could not re-apply the owner-only "
-                "grant - it now carries whatever its parent grants", path,
-                exc_info=True,
-            )
-        else:
-            _log.debug("could not set owner-only ACL on %s", path, exc_info=True)
+            _warn_refused(path, widened=True)
+            return False
+        return None if hung or isinstance(exc, subprocess.TimeoutExpired) else False
+    if reset or not needs_reset:
+        return True
+    return None if hung else False
 
 
-def _restrict(path: str, mode: int, *, is_dir: Optional[bool] = None) -> None:
+#: Absolute path -> identity of the file that was there when it was last
+#: restricted, or a placeholder while an attempt is running. Windows only.
+_acl_done: "dict[str, object]" = {}
+#: Absolute path -> (identity, when, how many in a row) of the last failed
+#: attempt. A hang counts as two. Windows only.
+_acl_refused: "dict[str, tuple]" = {}
+#: Absolute path -> (identity, widened) of the last warning. Windows only.
+_acl_warned: "dict[str, tuple]" = {}
+#: Seconds before ``once`` tries the same file again after it was refused twice
+#: in a row, or hung once. One refusal can be a passing one, so the next use tries
+#: again. Some volumes refuse every grant, and a stalled one holds each attempt
+#: for several ``_ACL_SPAWN_TIMEOUT``, which must not be paid on every database
+#: connection.
+_ACL_RETRY_AFTER = 60
+_now = time.monotonic
+#: Guards writes to all three. Never held across a spawn or a log call: a log
+#: call can rotate the connector's log, and that handler restricts the new file.
+_acl_lock = threading.Lock()
+
+
+def _file_identity(path: str) -> Optional[tuple]:
+    """Which file ``path`` names right now, or None when that cannot be told.
+
+    On NTFS ``st_ino`` is the file ID, whose sequence number changes when the
+    record is reused, so a file deleted and created again under the same name
+    gets a new one. The creation time alone would not do: NTFS gives it back to
+    a name recreated within 15 seconds. Modification times are left out because
+    every database write moves them. Some network filesystems report no ID.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", None)
+
+
+def _is_restricted(path: str) -> bool:
+    """Whether ``path`` still names the file last restricted there. Windows only."""
+    now = _file_identity(path)
+    return now is not None and _acl_done.get(os.path.abspath(path)) == now
+
+
+def _was_just_refused(key: str, identity: Optional[tuple]) -> bool:
+    """Whether this very file failed too recently for ``once`` to try again.
+
+    Without an identity the path alone decides, or a volume that has none and
+    refuses everything would be asked on every use. A file replaced there can
+    therefore wait too.
+    """
+    refused, when, failures = _acl_refused.get(key, (None, 0.0, 0))
+    return (
+        refused == identity
+        and failures >= 2
+        and _now() - when < _ACL_RETRY_AFTER
+    )
+
+
+def _warn_refused(path: str, widened: bool = False) -> None:
+    """Say once per file, in words for the rider, that others may read it.
+
+    Once, because some volumes refuse on every attempt. ``widened`` is worse
+    than not having tried, so it is said even if the other was said before.
+    """
+    if not os.path.exists(path):
+        return  # nothing is exposed
+    key, identity = os.path.abspath(path), _file_identity(path)
+    with _acl_lock:
+        last = _acl_warned.get(key)
+        if last and last[0] == identity and last[1] >= widened:
+            return
+        _acl_warned[key] = (identity, widened)
+    _log.warning(
+        "Could not limit %s to your Windows account%s. Other people who use this "
+        "computer may be able to read it. If it is on a drive that does not "
+        "support Windows file permissions, move it to one that does.",
+        path,
+        ", and it now has the permissions of the folder it is in" if widened else "",
+    )
+
+
+def _restrict_windows(path: str, is_dir: bool, once: bool) -> bool:
+    """Apply the owner-only ACL, unless ``once`` and this very file has it.
+
+    Returns whether it is in place.
+
+    Only a complete success is remembered, and only when the path named the same
+    file before and after. Attempts on one path can overlap, and one that ends
+    badly may have undone another's grant, so a failure always forgets the path
+    and a success is recorded only by the attempt that started last.
+
+    The second failure in a row, or the first hang, makes ``once`` wait
+    ``_ACL_RETRY_AFTER`` seconds before it tries that file again, and so does
+    every further one. The first attempt on a file never waits.
+    """
+    if once and _is_restricted(path):
+        return True
+    key = os.path.abspath(path)
+    before = _file_identity(path)
+    if once and _was_just_refused(key, before):
+        return False
+    attempt = object()
+    with _acl_lock:
+        _acl_done[key] = attempt
+    applied = ok = False
+    try:
+        applied = _restrict_windows_acl(path, is_dir)
+        ok = bool(applied) and _file_identity(path) == before
+    finally:
+        with _acl_lock:
+            if applied:
+                _acl_refused.pop(key, None)
+            else:
+                last, _, failures = _acl_refused.get(key, (None, 0.0, 0))
+                failures = failures if last == before else 0
+                _acl_refused[key] = (
+                    before, _now(), failures + (2 if applied is None else 1)
+                )
+            if not ok:
+                _acl_done.pop(key, None)
+            elif _acl_done.get(key) is attempt:
+                _acl_done[key] = before
+    if not applied:
+        _warn_refused(path)
+    return ok
+
+
+def _restrict(
+    path: str, mode: int, *, is_dir: Optional[bool] = None, once: bool = False
+) -> bool:
     """Best-effort owner-only lockdown of the data dir/files.
 
     On POSIX this is a plain ``chmod`` (makedirs()'s mode is umask-masked, and
@@ -270,26 +410,39 @@ def _restrict(path: str, mode: int, *, is_dir: Optional[bool] = None) -> None:
     modes are meaningless, so enforce an owner-only ACL instead (see
     ``_restrict_windows_acl``). Never let an unsupported-FS failure crash the
     app. ``is_dir`` is inferred from the path when not given.
+
+    ``once`` is for callers that only re-check a path on every use. On Windows
+    each application starts several processes, so it then runs once per file
+    per process, and again if the path names another file, or the last
+    try failed (after a minute, if it failed twice in a row or hung).
+    Leave it off right after writing a file. It has no effect on POSIX.
+
+    Returns whether it worked; False also when there is nothing at ``path``.
     """
     try:
         if not os.path.exists(path):
-            return
+            return False
         if os.name == "nt":
             if is_dir is None:
                 is_dir = os.path.isdir(path)
-            _restrict_windows_acl(path, is_dir)
-        else:
-            os.chmod(path, mode)
+            return _restrict_windows(path, is_dir, once)
+        os.chmod(path, mode)
+        return True
     except OSError:
         _log.debug("could not restrict %s to %o", path, mode, exc_info=True)
+        return False
+
+
+def _data_dir_name() -> str:
+    override = os.environ.get("WATTRACKER_DATA_DIR")
+    return override or os.path.join(os.path.expanduser("~"), ".wattracker")
 
 
 def app_data_dir() -> str:
     """Directory for wattracker's own data (db + config.json), owner-only (0700)."""
-    override = os.environ.get("WATTRACKER_DATA_DIR")
-    base = override or os.path.join(os.path.expanduser("~"), ".wattracker")
+    base = _data_dir_name()
     os.makedirs(base, mode=0o700, exist_ok=True)
-    _restrict(base, 0o700)
+    _restrict(base, 0o700, once=True)
     return base
 
 
@@ -302,6 +455,21 @@ def db_path() -> str:
     if override:
         return override
     return os.path.join(app_data_dir(), "wattracker.db")
+
+
+def is_db_path(path: str) -> bool:
+    """Whether ``path`` is the database ``db_path`` names. Touches no folder."""
+    own = os.environ.get("WATTRACKER_DB") or os.path.join(
+        _data_dir_name(), "wattracker.db"
+    )
+    if os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+        os.path.abspath(own)
+    ):
+        return True
+    try:
+        return os.path.samefile(path, own)
+    except OSError:
+        return False
 
 
 @dataclass
@@ -318,7 +486,7 @@ def _load_json() -> dict:
     if os.path.exists(path):
         # Self-heal permissions on installs created before perms were tightened:
         # config.json can hold the session secret and LLM API key.
-        _restrict(path, 0o600)
+        _restrict(path, 0o600, once=True)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f) or {}
