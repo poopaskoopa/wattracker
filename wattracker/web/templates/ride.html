@@ -2527,7 +2527,7 @@
         var status = document.getElementById("rampTestStatus");
         status.hidden = true;
         status.textContent = "";
-        rampTestConfirmOlder = false;
+        clearRampTestConfirm();
         var accept = document.getElementById("rampTestAcceptBtn");
         accept.textContent = "Use this FTP";
         // Nothing to accept when the measurement failed or the activity was
@@ -2544,12 +2544,26 @@
         }
     }
     // Set once the server has said this test is older than the current FTP
-    // and the rider has been asked; the next click sends the confirmation.
-    var rampTestConfirmOlder = false;
+    // and the rider has been asked: {activityId, ftpVersion}, the test and the
+    // FTP the question was about. The next click confirms exactly that.
+    var rampTestConfirm = null;
+    // Which showing of the dialog a reply belongs to; one that outlived its
+    // dialog must not leave a confirmation behind for the next.
+    var rampTestShowing = 0;
+    function clearRampTestConfirm() {
+        rampTestConfirm = null;
+        rampTestShowing++;
+    }
     async function acceptRampTestFtp() {
         var accept = document.getElementById("rampTestAcceptBtn");
         var status = document.getElementById("rampTestStatus");
         if (rampTestActivityId == null) return;
+        var showing = rampTestShowing;
+        var request = {activity_id: rampTestActivityId};
+        if (rampTestConfirm && rampTestConfirm.activityId === rampTestActivityId) {
+            request.confirm_older = true;
+            request.ftp_version = rampTestConfirm.ftpVersion;
+        }
         accept.disabled = true;
         setLive(status, "Saving\u2026", "working");
         status.hidden = false;
@@ -2557,18 +2571,31 @@
             var resp = await fetch("/api/ftp/ramp-test/accept", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify(rampTestConfirmOlder
-                    ? {activity_id: rampTestActivityId, confirm_older: true}
-                    : {activity_id: rampTestActivityId})
+                body: JSON.stringify(request)
             });
             var data = await resp.json();
-            if (resp.status === 409 && data.needs_confirmation && !rampTestConfirmOlder) {
-                // Nothing was saved. Ask before replacing a newer FTP.
-                setLive(status, "This test is from " + data.ride_date
-                    + "; your FTP was set to " + Math.round(data.current_ftp)
-                    + " W since. Use the older result anyway?", "working");
-                rampTestConfirmOlder = true;
-                accept.textContent = "Use the older result";
+            if (!resp.ok && showing !== rampTestShowing) return;
+            if (resp.status === 409 && data.needs_confirmation) {
+                // Nothing was saved. Ask before replacing a newer FTP - again
+                // if it changed after the last time, so what the rider
+                // confirms is always the FTP they were just shown.
+                // Only an FTP set after the test makes this the older result; a
+                // weekly check landing meanwhile moves the record, not the FTP.
+                var older = data.set_since !== false && data.current_ftp != null;
+                setLive(status, (request.confirm_older || !older
+                        ? "Not saved: your FTP record changed. " : "")
+                    + (older
+                        ? "This test is from " + data.ride_date
+                            + "; your FTP was set to " + Math.round(data.current_ftp)
+                            + " W since. Use the older result anyway?"
+                        : (data.current_ftp != null
+                            ? "Your FTP is " + Math.round(data.current_ftp) + " W. "
+                            : "") + "Use this result?"), "working");
+                rampTestConfirm = {
+                    activityId: request.activity_id,
+                    ftpVersion: data.ftp_version
+                };
+                accept.textContent = older ? "Use the older result" : "Use this FTP";
                 accept.disabled = false;
                 return;
             }
@@ -2593,21 +2620,23 @@
                 saved += " It replaced the " + data.replaced.source + " entry of "
                     + Math.round(data.replaced.ftp_watts) + " W on that date.";
             }
-            setLive(status, saved, "success");
             // The dialog closes next; the page keeps the outcome.
             var notice = document.getElementById("rampTestNotice");
             notice.textContent = saved;
             notice.hidden = false;
             var needsFtp = document.getElementById("rideNeedsFtp");
             if (needsFtp) needsFtp.hidden = true;
+            if (showing !== rampTestShowing) return;
+            setLive(status, saved, "success");
             rampTestActivityId = null;
-            rampTestConfirmOlder = false;
+            clearRampTestConfirm();
             accept.hidden = true;
             if (rampTestDialog) {
                 if (typeof rampTestDialog.close === "function") rampTestDialog.close();
                 else rampTestDialog.removeAttribute("open");
             }
         } catch (error) {
+            if (showing !== rampTestShowing) return;
             setLive(status, "Could not save the new FTP.", "failure");
             accept.disabled = false;
         }
@@ -2620,9 +2649,11 @@
                 // close() only exists where showModal() did.
                 if (typeof rampTestDialog.close === "function") rampTestDialog.close();
                 else rampTestDialog.removeAttribute("open");
+                clearRampTestConfirm();
                 showPendingRideDone();
             });
         // Accept and Esc close it too; the ride-complete prompt follows.
+        rampTestDialog.addEventListener("close", clearRampTestConfirm);
         rampTestDialog.addEventListener("close", showPendingRideDone);
     }
 
@@ -2635,6 +2666,7 @@
         pendingRideDone = null;
         presentedRide = null;
         rampShown = false;
+        clearRampTestConfirm();
         rideRated = false;
         // A new ride: any rating still in flight belongs to the previous
         // one, and its answer must not touch this ride's dialog.

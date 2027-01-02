@@ -48,6 +48,10 @@
         <input type="number" step="any" min="{{ ftp_min }}" max="{{ ftp_max }}" name="ftp"
                value="{{ ftp_form_value }}">
     </label>
+    {# What the field held when this page was rendered, and the FTP state it was
+       rendered from: how the save tells an untouched prefill from an edit. #}
+    <input type="hidden" name="ftp_original" value="{{ ftp_original }}">
+    <input type="hidden" name="ftp_version" value="{{ ftp_version }}">
     {% if ftp_confirm_required %}
     <label class="ftp-confirm">
         <input type="checkbox" name="confirm_low_ftp" value="on">

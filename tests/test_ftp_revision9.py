@@ -285,7 +285,10 @@ def test_settings_change_from_a_ramp_test_ftp_is_written(client):
     uid = client.uid
     db.add_ftp_entry(uid, "2026-12-01", 250.0, "ramp_test")
     before = _state(uid)
-    client.post("/settings", data={"ftp": "255"})
+    # Revision 13: a changed FTP needs the version the form was rendered from.
+    client.post("/settings", data={
+        "ftp": "255", "ftp_original": "",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     after = _state(uid)
     assert after["override"] == 255.0
     assert after["history"][-1][1:] == (255.0, "manual")
@@ -304,25 +307,30 @@ def test_settings_label_does_not_say_override_estimate(client):
     assert "overrides estimate" not in client.get("/settings").text
 
 
-def test_legacy_rating_suggestion_renders_as_wattrackers(client):
-    """A pending row left by the retired per-workout RPE feedback."""
+def test_legacy_rating_suggestion_is_not_actionable(client):
+    """A pending row left by the retired per-workout RPE feedback is neither
+    shown nor accepted: FTP suggestions come only from the weekly check."""
     uid = client.uid
     db.set_user_ftp_override(uid, 250.0)
     conn = sqlite3.connect(config.db_path())
-    conn.execute(
+    suggestion_id = conn.execute(
         "INSERT INTO ftp_suggestions(user_id,current_ftp,suggested_ftp,"
         "workouts,evidence,status,created,source) "
         "VALUES (?,250,262,2,'[]','pending',?,'rpe')",
         (uid, utc_now().isoformat()),
-    )
+    ).lastrowid
     conn.commit()
     conn.close()
     for page in ("/profile", "/settings"):
         html = client.get(page).text
-        assert "wattracker&#39;s suggestion" in html or "wattracker's suggestion" in html
-        assert "Your ratings say" not in html
-        assert "you set it manually" not in html
-        assert "only you change it" in html
+        assert "wattracker&#39;s suggestion" not in html
+        assert "wattracker's suggestion" not in html
+        assert 'action="/ftp-suggestion"' not in html
+    before = _state(uid)
+    client.post("/ftp-suggestion", data={
+        "suggestion_id": suggestion_id, "decision": "use"})
+    assert _state(uid) == before
+    assert importer.training_ftp(uid) == 250.0
 
 
 # --------------------------------------------------- 7. rider_has_ftp fixture

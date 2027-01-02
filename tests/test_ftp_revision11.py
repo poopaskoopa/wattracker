@@ -206,7 +206,13 @@ def test_replaying_an_old_ramp_test_needs_confirmation(client):
     old = _ramp(uid, 60, ftp=180)
     first = _accept(client, old).json()
     new = _ramp(uid, 2, ftp=260)
-    newer = _accept(client, new).json()
+    # The old result was accepted just now, after the new test was ridden, so
+    # replacing it is asked about as well (revision 13).
+    asked = _accept(client, new)
+    assert asked.status_code == 409
+    assert asked.json()["current_ftp"] == first["ftp"]
+    newer = _accept(client, new, confirm_older=True,
+                    ftp_version=asked.json()["ftp_version"]).json()
     assert newer["ftp"] > first["ftp"]
     before = _history(uid)
 
@@ -219,12 +225,15 @@ def test_replaying_an_old_ramp_test_needs_confirmation(client):
     assert _history(uid) == before
     assert importer.training_ftp(uid) == newer["ftp"]
 
-    # Accepting the newest again is the normal case: no confirmation.
+    # Accepting the newest again asks too (revision 13): equal watts do not
+    # prove the current FTP came from this same ride.
     again = _accept(client, new)
-    assert again.status_code == 200
+    assert again.status_code == 409
+    assert _history(uid) == before
     assert importer.training_ftp(uid) == newer["ftp"]
 
-    confirmed = _accept(client, old, confirm_older=True)
+    confirmed = _accept(client, old, confirm_older=True,
+                        ftp_version=body["ftp_version"])
     assert confirmed.status_code == 200
     assert confirmed.json()["date"] == _day()
     assert importer.training_ftp(uid) == first["ftp"]
@@ -240,7 +249,8 @@ def test_an_old_ramp_test_does_not_silently_replace_a_typed_ftp(client):
     assert importer.training_ftp(uid) == 280
     assert db.get_user_settings(uid)["ftp"] == 280
 
-    ok = _accept(client, old, confirm_older=True).json()
+    ok = _accept(client, old, confirm_older=True,
+                 ftp_version=r.json()["ftp_version"]).json()
     assert importer.training_ftp(uid) == ok["ftp"] != 280
     assert ok["cleared_override"] == 280
 

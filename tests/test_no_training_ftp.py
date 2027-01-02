@@ -280,7 +280,10 @@ def test_settings_save_leaves_an_unchanged_ftp_history_alone(client):
     assert db.ftp_history_list(uid) == [
         {"date": "2020-01-01", "ftp_watts": 231.0, "source": "manual"}
     ]
-    client.post("/settings", data={"ftp": "240"})
+    # Revision 13: a changed FTP needs the version the form was rendered from.
+    client.post("/settings", data={
+        "ftp": "240", "ftp_original": "231",
+        "ftp_version": str(db.latest_ftp_check_id(uid) or 0)})
     assert [r["ftp_watts"] for r in db.ftp_history_list(uid)] == [231.0, 240.0]
 
 

@@ -16,7 +16,7 @@ import time as _time
 import urllib.parse as _url
 import zipfile
 from contextlib import asynccontextmanager, closing
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi import WebSocketDisconnect
@@ -70,6 +70,7 @@ from .ingest import importer
 from .metrics import durability as durabilitymod
 from .metrics import profile_store
 from .metrics.power import DEFAULT_FTP, is_plausible_ftp
+from .ftp_provenance import is_asserted_source
 from .ftp_input import (
     FTP_INPUT_MAX_WATTS,
     FTP_INPUT_MIN_WATTS,
@@ -1521,6 +1522,75 @@ def _ftp_field_value(watts) -> str:
     return str(int(value)) if value == int(value) else f"{value:g}"
 
 
+def _ftp_field_untouched(original: str, submitted: str) -> bool:
+    """Whether a form's FTP field came back as it was rendered.
+
+    Compared as numbers ("250" and "250.0" are the same FTP), with the 0.05 W
+    tolerance the save uses. Anything unparseable counts as an edit, so it
+    goes on to the input policy.
+    """
+    try:
+        return abs(float(original) - float(submitted)) < 0.05
+    except (TypeError, ValueError):
+        return False
+
+
+def _ftp_form_version(raw: str) -> Optional[int]:
+    """A form's ``ftp_version``, or None if absent or unreadable.
+
+    It is ``db.latest_ftp_check_id`` at render time, with 0 for "no row yet":
+    an empty form field cannot be told from a missing one.
+    """
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ftp_expected_check_id(uid: int, form_version: Optional[int]) -> Optional[int]:
+    """What ``db.set_rider_ftp`` must still find for this form's FTP to be
+    written: the state the form was rendered from, else the state now. Read it
+    before ``_ftp_entry_effect``."""
+    if form_version is None:
+        return db.latest_ftp_check_id(uid)
+    return form_version or None
+
+
+def _ftp_entry_effect(
+    uid: int, watts: float, form_version: Optional[int]
+) -> Tuple[bool, bool]:
+    """``(changed, conflict)`` for an accepted FTP entry from a form.
+
+    Only a changed value is the rider overwriting FTP. An unchanged one writes
+    nothing - no override, no history row - and leaves the weekly clock alone.
+    It is compared against the training FTP, not the stored override:
+    re-entering a ramp-test or accepted FTP is not a new one. The exception is
+    a legacy auto-estimated FTP: the field is not pre-filled with it, so typing
+    that same number is the rider confirming it as their own, and it is stored
+    as manual (which also answers the one-time confirm prompt).
+
+    Without a form version (a tab opened before the field existed, a script), a
+    value that differs from the rider's own FTP may be an old prefill, so it is
+    a conflict rather than guessed at.
+    """
+    current = importer.training_ftp(uid)
+    owned = importer.rider_owns_ftp(uid)
+    changed = (
+        current is None or abs(float(current) - watts) >= 0.05 or not owned
+    )
+    return changed, changed and form_version is None and owned
+
+
+def _ftp_conflict_message(uid: int, watts: float) -> str:
+    current = _ftp_field_value(_rounded_or_none(importer.training_ftp(uid), 1))
+    return (
+        "FTP not saved. Your FTP was updated or re-checked after this "
+        f"page was opened. It is now {current or 'not set'}"
+        f"{' W' if current else ''}. To change it to "
+        f"{_ftp_field_value(watts)} W, enter that again and save."
+    )
+
+
 def _weight_field_value(kg) -> str:
     """A stored weight as the text to prefill a weight field with (see
     _ftp_field_value: whole kilos render without a decimal point, fractions
@@ -2601,8 +2671,15 @@ def create_app() -> FastAPI:
         return JSONResponse({"id": activity_id, "status": "deleted"})
 
     def _profile_response(request: Request, error: Optional[str] = None,
-                          confirm_required: bool = False):
+                          confirm_required: bool = False,
+                          ftp_form_value: Optional[str] = None,
+                          ftp_original: Optional[str] = None,
+                          ftp_version: Optional[int] = None):
         uid = _uid(request)
+        # Read before the FTP it describes: a change landing in between makes
+        # the form look stale (refused), never current.
+        if ftp_version is None:
+            ftp_version = db.latest_ftp_check_id(uid) or 0
         settings = db.get_user_settings(uid)
         return templates.TemplateResponse(
             request,
@@ -2620,7 +2697,17 @@ def create_app() -> FastAPI:
                     profile_store.computed_at(uid),
                 ),
                 manual_ftp=settings.get("ftp"),
-                manual_ftp_value=_ftp_field_value(settings.get("ftp")),
+                # Passed in only when a rejected FTP is echoed back: the form
+                # then keeps the value and version the rider started from.
+                manual_ftp_value=(
+                    _ftp_field_value(settings.get("ftp"))
+                    if ftp_form_value is None else ftp_form_value
+                ),
+                ftp_original=(
+                    _ftp_field_value(settings.get("ftp"))
+                    if ftp_original is None else ftp_original
+                ),
+                ftp_version=ftp_version,
                 manual_hr_max=settings.get("hr_max"),
                 ftp_min=round(FTP_INPUT_MIN_WATTS),
                 ftp_max=round(FTP_INPUT_MAX_WATTS),
@@ -2725,6 +2812,8 @@ def create_app() -> FastAPI:
     def profile_ftp_save(
         request: Request,
         ftp: str = Form(""),
+        ftp_original: str = Form(""),
+        ftp_version: str = Form(""),
         action: str = Form("save"),
         confirm_low_ftp: str = Form(""),
     ):
@@ -2741,12 +2830,34 @@ def create_app() -> FastAPI:
             )
             response.status_code = 400
             return response
+        # Same rules as the Settings form (R13.7): the FTP state this form was
+        # rendered from decides what its FTP may overwrite.
+        form_version = _ftp_form_version(ftp_version)
+        expected_check_id = _ftp_expected_check_id(uid, form_version)
+        if form_version is not None and _ftp_field_untouched(ftp_original, ftp):
+            # Not an FTP entry at all, whatever the FTP has become since. Say
+            # so when that is no longer the number the rider pressed Save on.
+            current = _ftp_field_value(importer.training_ftp(uid))
+            outcome = "ftp" if _ftp_field_untouched(current, ftp) else "ftp-newer"
+            return RedirectResponse(f"/profile?saved={outcome}", status_code=303)
         parsed = parse_ftp_input(ftp, confirmed=_checked(confirm_low_ftp))
         if parsed.watts is None:
             return _profile_response(
-                request, parsed.error, confirm_required=parsed.needs_confirmation
+                request, parsed.error, confirm_required=parsed.needs_confirmation,
+                ftp_form_value=ftp,
+                ftp_original=ftp_original if form_version is not None else None,
+                ftp_version=form_version,
             )
-        db.set_rider_ftp(uid, parsed.watts, date_iso=utc_today().isoformat())
+        changed, conflict = _ftp_entry_effect(uid, parsed.watts, form_version)
+        if changed and not conflict:
+            conflict = db.set_rider_ftp(
+                uid, parsed.watts, date_iso=utc_today().isoformat(),
+                expected_latest_check_id=expected_check_id,
+            ) is None
+        if conflict:
+            return _profile_response(
+                request, _ftp_conflict_message(uid, parsed.watts)
+            )
         try:
             profile_store.refresh(uid)
         except Exception:
@@ -2786,7 +2897,10 @@ def create_app() -> FastAPI:
             # Judged against an FTP the rider is no longer on (every FTP change
             # retires pending suggestions; this is the backstop for one that
             # slipped through). Applying it would step from the wrong base.
-            db.resolve_ftp_suggestion(uid, suggestion_id, "superseded")
+            if db.resolve_ftp_suggestion(uid, suggestion_id, "superseded") is None:
+                # Resolved elsewhere meanwhile (accepted in another tab, say,
+                # which is what moved the FTP): that outcome stands.
+                return RedirectResponse(target, status_code=303)
             db.dismiss_ftp_checks_for_suggestion(uid, suggestion_id)
             return RedirectResponse(f"{target}?ftp_suggestion=stale", status_code=303)
         if decision == "use":
@@ -3167,10 +3281,101 @@ def create_app() -> FastAPI:
         response.headers["Cache-Control"] = "private, no-store"
         return response
 
+    def _ramp_accept_state(uid: int, act: dict, version: int) -> dict:
+        """The rider's FTP now, and whether it was set after this ramp test.
+
+        ``set_since`` errs towards asking: whenever the order of the two
+        cannot be established and there is an FTP to replace, it is True. It
+        never claims that the current FTP IS this test's result - nothing
+        stored ties an FTP to the activity it came from, and two tests can
+        measure the same watts.
+        """
+        now = utc_now()
+        started = parse_naive(act.get("start_time"))
+        if started is not None and started > now:
+            started = None  # orders nothing, and must not date an FTP row
+        # The ride is named by its UTC date (see importer.save_ride_record), so
+        # the entry is dated the same day the ride is filed under. Anything
+        # else would put the test and its result on different days. Without a
+        # usable start time that day is unknown, and today stands in for it.
+        ride_date = (started or now).date().isoformat()
+        # When the test was finished. The recorded duration leaves out pauses,
+        # so a sound one can only put this early, which asks rather than
+        # overwrites. A duration that ends in the future is not sound; the
+        # start is then the safe bound.
+        tested_at = started
+        duration_s = int(act.get("duration_s") or 0)
+        if tested_at is not None and (
+            0 < duration_s <= (now - tested_at).total_seconds()
+        ):
+            tested_at += _dt.timedelta(seconds=duration_s)
+        newest = db.latest_ftp(uid, path=config.db_path())
+        # Only resets are FTP changes; an ordinary weekly check is not.
+        reset = db.latest_ftp_check(uid, kind="reset", path=config.db_path())
+        reset_at = parse_naive(reset["checked"]) if reset else None
+        current = importer.training_ftp(uid)
+        if current is None and newest is not None:
+            current = newest["ftp_watts"]
+        current = float(current) if current is not None else None
+
+        def recorded_by_reset(watts) -> bool:
+            return reset is not None and watts is not None and (
+                abs(float(reset["current_ftp"]) - float(watts)) < 0.05
+            )
+
+        set_since = False
+        if newest is not None:
+            newest_date = str(newest["date"])
+            set_since = newest_date > ride_date or (
+                # A rider's own entry on the test's day that no reset accounts
+                # for (a database from before resets) has no time of day.
+                newest_date == ride_date
+                and is_asserted_source(newest["source"])
+                and not (
+                    reset_at is not None
+                    and reset_at.date().isoformat() == newest_date
+                    and recorded_by_reset(newest["ftp_watts"])
+                )
+            )
+        if tested_at is None:
+            # Any FTP may be the newer one, whether or not a reset dates it.
+            set_since = current is not None
+        elif reset is not None and (reset_at is None or reset_at >= tested_at):
+            set_since = True
+        return {
+            "set_since": set_since,
+            "ride_date": ride_date,
+            "current_ftp": round(current, 1) if current is not None else None,
+            "current_date": str(newest["date"]) if newest is not None else None,
+            "current_set_at": (
+                reset["checked"] if recorded_by_reset(current) else None
+            ),
+            "ftp_version": version,
+        }
+
+    def _ramp_accept_conflict(state: dict) -> JSONResponse:
+        """409: nothing was written; the rider decides against ``state``."""
+        if state["set_since"] and state["current_ftp"] is not None:
+            error = (
+                f"This test is from {state['ride_date']}; your FTP was set to "
+                f"{state['current_ftp']:.0f} W since."
+            )
+        else:
+            error = "Your FTP record changed, so this was not saved."
+        return JSONResponse({
+            "error": error,
+            "needs_confirmation": True,
+            **{key: state[key] for key in (
+                "set_since", "ride_date", "current_ftp", "current_date", "current_set_at",
+                "ftp_version",
+            )},
+        }, status_code=409)
+
     @app.post("/api/ftp/ramp-test/accept")
     def api_ramp_test_accept(
         request: Request, activity_id: int = Body(..., embed=True),
         confirm_older: bool = Body(False, embed=True),
+        ftp_version: Optional[int] = Body(None, embed=True),
     ):
         """Make an accepted ramp-test result the rider's FTP.
 
@@ -3185,8 +3390,17 @@ def create_app() -> FastAPI:
         recorded IF/TSS is a separate, explicit action
         (``ftp_rescore.rescore_imported_activities``), never a side effect of
         accepting a test.
+
+        ``ftp_version`` is the newest ``ftp_checks`` id (0: none yet), which
+        every FTP change advances. A 409 carries the one it describes, and
+        ``confirm_older`` counts only together with that same version: the
+        rider agreed to replace the FTP they were shown, not whatever is
+        there by the time the answer arrives.
         """
         uid = _uid(request)
+        # Read before anything the decision below rests on: the write is a
+        # compare-and-set against it.
+        expected = db.latest_ftp_check_id(uid, path=config.db_path())
         act = db.get_activity(uid, activity_id)
         if act is None:
             return JSONResponse({"error": "activity not found"}, status_code=404)
@@ -3219,39 +3433,23 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 {"error": result["message"], "result": result}, status_code=400
             )
-        # The ride is named by its UTC date (see importer.save_ride_record), so
-        # the entry is dated the same day the ride is filed under. Anything
-        # else would put the test and its result on different days.
-        started = parse_naive(act.get("start_time"))
-        ride_date = (started or utc_now()).date().isoformat()
-        # Accepting makes the result the rider's FTP now: that is what they
-        # asked for (confirmed, below, when the test is older than the
-        # current FTP). If an FTP dated after the test has been set since (typed,
-        # accepted from a suggestion, confirmed), a row on the test's own date
-        # would sit behind it and the accept would report success while
-        # changing nothing. So the result is then dated today instead.
-        newest = db.latest_ftp(uid, path=config.db_path())
-        set_since = newest is not None and str(newest["date"]) > ride_date
+        state = _ramp_accept_state(uid, act, expected or 0)
+        ride_date = state["ride_date"]
         # Re-posting an old test must not silently undo a newer FTP (a later
         # ramp test, a typed value). Accepting it anyway is the rider's call,
-        # so it needs ``confirm_older``. The newest row being this very
-        # result (a repeated accept) is not "an FTP set since".
-        if set_since and not confirm_older and not (
-            newest["source"] == ramp_test_mod.SOURCE
-            and abs(float(newest["ftp_watts"]) - float(result["ftp"])) < 0.05
+        # so it needs ``confirm_older`` for the FTP they were shown.
+        if (
+            ftp_version != state["ftp_version"] if confirm_older
+            else state["set_since"]
         ):
-            return JSONResponse({
-                "error": (
-                    f"This test is from {ride_date}; your FTP was set to "
-                    f"{float(newest['ftp_watts']):.0f} W since."
-                ),
-                "needs_confirmation": True,
-                "ride_date": ride_date,
-                "current_ftp": round(float(newest["ftp_watts"]), 1),
-                "current_date": str(newest["date"]),
-            }, status_code=409)
+            return _ramp_accept_conflict(state)
+        # Accepting makes the result the rider's FTP now: that is what they
+        # asked for. If an FTP has been set since the test (typed, accepted
+        # from a suggestion, confirmed), a row on the test's own date would
+        # sit behind it, or erase it from the day it did apply. So the result
+        # is then dated today instead.
         date_iso = (
-            utc_today().isoformat() if set_since else ride_date
+            utc_today().isoformat() if state["set_since"] else ride_date
         )
         # A confirmed test outranks whatever is already sitting on that date -
         # including a manual entry, which is why the row being replaced is
@@ -3263,11 +3461,18 @@ def create_app() -> FastAPI:
         # own earlier statement, so the statement goes - in the same
         # transaction as the history row and the clock reset.
         previous_override = db.get_user_settings(uid).get("ftp")
-        db.set_rider_ftp(
+        if db.set_rider_ftp(
             uid, result["ftp"], date_iso=date_iso,
             history_source=ramp_test_mod.SOURCE, override=False,
-            reset_source=ramp_test_mod.SOURCE, path=config.db_path(),
-        )
+            reset_source=ramp_test_mod.SOURCE,
+            expected_latest_check_id=expected, path=config.db_path(),
+        ) is None:
+            # Something landed after ``expected`` was read. Never retried
+            # here: the rider answers against the FTP as it is now.
+            latest = db.latest_ftp_check_id(uid, path=config.db_path())
+            return _ramp_accept_conflict(
+                _ramp_accept_state(uid, act, latest or 0)
+            )
         importer.profile_store.refresh(uid)
         effective = importer.training_ftp(uid)
         return JSONResponse({
@@ -4842,6 +5047,8 @@ def create_app() -> FastAPI:
                       ftp_message: Optional[str] = None,
                       ftp_confirm_required: bool = False,
                       ftp_form_value: Optional[str] = None,
+                      ftp_original: Optional[str] = None,
+                      ftp_version: Optional[int] = None,
                       weight_message: Optional[str] = None,
                       weight_form_value: Optional[str] = None,
                       connector_message: Optional[str] = None,
@@ -4851,6 +5058,10 @@ def create_app() -> FastAPI:
                       llm_message: Optional[str] = None,
                       timezone_message: Optional[str] = None,
                       cloud_message: Optional[str] = None) -> dict:
+        # Read before the FTP it describes: a change landing in between makes
+        # the form look stale (refused), never current.
+        if ftp_version is None:
+            ftp_version = db.latest_ftp_check_id(uid) or 0
         settings = db.get_user_settings(uid)
         # LLM refinement (app-level). The page shows the EFFECTIVE endpoint
         # (an env var wins silently) and the STORED model: blank falls back to
@@ -4902,6 +5113,13 @@ def create_app() -> FastAPI:
                 _ftp_field_value(settings.get("ftp"))
                 if ftp_form_value is None else ftp_form_value
             ),
+            # Passed in only when a rejected FTP is echoed back: the form then
+            # keeps the value and version the rider actually started from.
+            ftp_original=(
+                _ftp_field_value(settings.get("ftp"))
+                if ftp_original is None else ftp_original
+            ),
+            ftp_version=ftp_version,
             ftp_message=ftp_message,
             ftp_confirm_required=ftp_confirm_required,
             # Built HERE, per request, and never at import time: the label on
@@ -5245,6 +5463,8 @@ def create_app() -> FastAPI:
     def settings_save(
         request: Request,
         ftp: str = Form(""),
+        ftp_original: str = Form(""),
+        ftp_version: str = Form(""),
         zwift_id: str = Form(""),
         zwift_id_choice: str = Form(""),
         activities_dir: str = Form(""),
@@ -5262,10 +5482,11 @@ def create_app() -> FastAPI:
         anthropic_api_key: str = Form(""),
     ):
         uid = _uid(request)
-        # Compared against the training FTP, not the stored override: the field
-        # is pre-filled with it, so re-saving a ramp-test or accepted FTP
-        # unchanged is not the rider typing a new one.
-        previous_ftp = importer.training_ftp(uid)
+        # The FTP state this form was rendered from. A form without one (a tab
+        # opened before the field existed, a script) cannot say whether its FTP
+        # was typed or merely pre-filled; see ``_ftp_entry_effect``.
+        form_version = _ftp_form_version(ftp_version)
+        expected_check_id = _ftp_expected_check_id(uid, form_version)
         # The FTP field is a SCORING BASIS, so it gets the same policy as every
         # other place a rider types one (wattracker.ftp_input, issue #64). A
         # rejected value is reported and left unsaved; the rest of the form is
@@ -5273,23 +5494,23 @@ def create_app() -> FastAPI:
         ftp_message: Optional[str] = None
         ftp_confirm_required = False
         ftp_value: Optional[float] = None
-        if (ftp or "").strip():
+        ftp_rejected = False
+        # An untouched field is not an FTP entry at all, whatever the FTP has
+        # become since the page was opened.
+        if (ftp or "").strip() and not (
+            form_version is not None and _ftp_field_untouched(ftp_original, ftp)
+        ):
             parsed = parse_ftp_input(ftp, confirmed=_checked(confirm_low_ftp))
             ftp_value = parsed.watts
             if parsed.error:
+                ftp_rejected = True
                 ftp_message = "FTP not saved. " + parsed.error
             ftp_confirm_required = parsed.needs_confirmation
-        # Only a changed value is the rider overwriting FTP. An unchanged one
-        # writes nothing - no override, no history row - and leaves the
-        # weekly clock alone. The exception is a legacy auto-estimated FTP:
-        # the field is not pre-filled with it, so typing that same number is
-        # the rider confirming it as their own, and it is stored as manual
-        # (which also answers the one-time confirm prompt).
-        ftp_changed = ftp_value is not None and (
-            previous_ftp is None
-            or abs(float(previous_ftp) - ftp_value) >= 0.05
-            or not importer.rider_owns_ftp(uid)
-        )
+        ftp_changed = ftp_conflict = False
+        if ftp_value is not None:
+            ftp_changed, ftp_conflict = _ftp_entry_effect(
+                uid, ftp_value, form_version
+            )
         # A picked player folder (radio) wins over the free-text field.
         chosen_zwift_id = (zwift_id_choice or "").strip() or zwift_id
         # Weight follows the same single-policy shape as FTP: parse_weight_input
@@ -5359,9 +5580,16 @@ def create_app() -> FastAPI:
         if history_start_update is not None:
             db.save_user_settings(uid, {"history_start_date": clean_history_start})
         # A manual FTP entry: the override and a source='manual' row for
-        # today, in one transaction.
-        if ftp_changed:
-            db.set_rider_ftp(uid, ftp_value, date_iso=utc_today().isoformat())
+        # today, in one transaction. Refused if the FTP state moved on since
+        # the form was rendered; the page then shows the current FTP, and
+        # using the other value takes entering it again.
+        if ftp_changed and not ftp_conflict:
+            ftp_conflict = db.set_rider_ftp(
+                uid, ftp_value, date_iso=utc_today().isoformat(),
+                expected_latest_check_id=expected_check_id,
+            ) is None
+        if ftp_conflict:
+            ftp_message = _ftp_conflict_message(uid, ftp_value)
         # A typed weight is a measurement: a manual log for the rider's local
         # today. record_weight re-syncs the legacy scalar to it (a fresh manual
         # log is always the latest-dated row), so scalar readers stay current.
@@ -5507,7 +5735,13 @@ def create_app() -> FastAPI:
                           dir_message="; ".join(dir_msgs) or None,
                           ftp_message=ftp_message,
                           ftp_confirm_required=ftp_confirm_required,
-                          ftp_form_value=ftp if ftp_message else None,
+                          ftp_form_value=ftp if ftp_rejected else None,
+                          ftp_original=(
+                              ftp_original
+                              if ftp_rejected and form_version is not None
+                              else None
+                          ),
+                          ftp_version=form_version if ftp_rejected else None,
                           weight_message=weight_message,
                           weight_form_value=weight_kg if weight_message else None,
                           timezone_message=timezone_message,

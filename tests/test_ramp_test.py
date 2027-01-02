@@ -293,7 +293,8 @@ def _record_ramp_test(uid, ftp=209, steps_completed=13, name=RAMP_TEST_NAME):
     stream = _ridden_stream(ftp, steps_completed=steps_completed)
     activity_id, _record = importer.save_ride_record(
         user_id=uid,
-        started_at=dt.datetime.combine(_test_day(), dt.time(10, 0, 0)),
+        # Never ahead of the clock: a test from the future has no usable time.
+        started_at=dt.datetime.combine(_test_day(), dt.time(0, 0, 0)),
         duration_s=len(stream),
         samples={"power": stream, "cadence": [], "heartrate": []},
         session_name=name,
@@ -634,8 +635,16 @@ def test_accepting_reports_the_entry_it_replaced(client):
     db.add_ftp_entry(uid, _test_day().isoformat(), 250.0, "manual")
     activity_id, _ = _record_ramp_test(uid)
 
-    body = client.post(
+    # Entered the same day at an unknown time, so it may be the newer of the
+    # two: accepting has to be confirmed (#540 revision 13).
+    asked = client.post(
         "/api/ftp/ramp-test/accept", json={"activity_id": activity_id}
+    )
+    assert asked.status_code == 409
+    body = client.post(
+        "/api/ftp/ramp-test/accept",
+        json={"activity_id": activity_id, "confirm_older": True,
+              "ftp_version": asked.json()["ftp_version"]},
     ).json()
     assert body["replaced"] is not None
     assert body["replaced"]["source"] == "manual"

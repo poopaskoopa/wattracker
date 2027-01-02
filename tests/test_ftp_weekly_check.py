@@ -551,7 +551,9 @@ def test_manual_ftp_overwrites_and_resets_weekly_clock(client):
     six_days_ago = utc_now() - dt.timedelta(days=6)
     _check(client.uid, "up", 247.0, checked=six_days_ago)
     assert ftp_check.weekly_check_due(client.uid, utc_now() + dt.timedelta(days=1))
-    client.post("/profile/ftp", data={"ftp": "255"})
+    client.post("/profile/ftp", data={
+        "ftp": "255", "ftp_original": "240",
+        "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0)})
     assert float(importer.scoring_ftp(client.uid)) == 255.0
     latest = db.latest_ftp_check(client.uid)
     assert latest["kind"] == "reset" and latest["current_ftp"] == 255.0
@@ -639,7 +641,10 @@ def test_manual_ftp_during_the_estimate_discards_the_check(
     seen = []
 
     def change_ftp():
-        r = client.post("/profile/ftp", data={"ftp": "255"}, follow_redirects=False)
+        r = client.post("/profile/ftp", data={
+            "ftp": "255", "ftp_original": "240",
+            "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0),
+        }, follow_redirects=False)
         assert r.status_code == 303
         seen.append(_rows(client.uid))
     _during_estimate(monkeypatch, change_ftp)
@@ -690,7 +695,12 @@ def test_check_landing_just_before_an_ftp_save_is_retired(
         landed.append(ftp_check.run_weekly_check(client.uid, now))
         return real(*args, **kwargs)
     monkeypatch.setattr(db, "set_rider_ftp", save)
-    client.post("/profile/ftp", data={"ftp": "255"})
+    # The check moves the FTP state on under the first save, which is refused;
+    # entering the FTP again, on the page that answers with, applies it.
+    for _ in range(2):
+        client.post("/profile/ftp", data={
+            "ftp": "255", "ftp_original": "240",
+            "ftp_version": str(db.latest_ftp_check_id(client.uid) or 0)})
 
     assert landed[0]["suggestion_id"] is not None
     check, reset_row = _rows(client.uid)
@@ -808,7 +818,7 @@ def test_v39_migration_adds_ftp_checks_and_suggestion_source(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 43
         assert conn.execute(
             "SELECT source, suggested_ftp FROM ftp_suggestions"
         ).fetchall() == [("rpe", 255.0)]
@@ -1037,9 +1047,15 @@ def test_every_check_supersedes_a_pending_suggestion(user_id):
             (user_id,),
         )
         conn.commit()
-    assert db.pending_ftp_suggestion(user_id) is not None
     row = ftp_check.run_weekly_check(user_id, utc_now())
     assert row["direction"] == "unchanged"
+    assert db.pending_ftp_suggestion(user_id) is None
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM ftp_suggestions WHERE user_id=?",
+                            (user_id,)).fetchone()[0] == "superseded"
+    weekly = _check(user_id, "up", 247.0)["suggestion_id"]
+    assert db.pending_ftp_suggestion(user_id)["id"] == weekly
+    ftp_check.run_weekly_check(user_id, utc_now(), force=True)
     assert db.pending_ftp_suggestion(user_id) is None
 
 
@@ -1167,7 +1183,7 @@ def test_first_cut_v40_database_gains_rpe_feedback_and_checks_work(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 43
         cols = {r[1] for r in conn.execute("PRAGMA table_info(ftp_checks)")}
         assert "rpe_feedback" in cols
         assert conn.execute("SELECT count(*) FROM ftp_checks").fetchone()[0] == 1
@@ -1733,7 +1749,7 @@ def test_v41_database_gains_the_confirm_column(tmp_path):
 
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 42
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 43
         assert conn.execute(
             "SELECT ftp_confirm_answered FROM users WHERE id=?", (uid,)
         ).fetchone() == (None,)

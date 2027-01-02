@@ -1126,7 +1126,7 @@ def test_a_suggestion_belongs_to_its_owner(user_id):
     suggestion = _weekly_suggestion(user_id)
     other = db.create_user("intruder", auth.hash_password("password123"))
 
-    assert db.resolve_ftp_suggestion(other, suggestion["id"], "accepted") is None
+    assert db.resolve_ftp_suggestion(other, suggestion["id"], "dismissed") is None
     assert db.pending_ftp_suggestion(user_id)["id"] == suggestion["id"]
     assert db.get_user_settings(other).get("ftp") in (None, 0)
 
