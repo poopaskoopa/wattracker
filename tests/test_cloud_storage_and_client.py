@@ -34,6 +34,7 @@ from wattracker.cloud.security import (
     sign_request,
 )
 from wattracker.cloud.storage import (
+    TABLE_CLIENT_BOUNDS,
     AzureTenantStore,
     MemoryTenantStore,
     StorageConflict,
@@ -816,8 +817,10 @@ def _configure_container_runtime(
         runtime.AzureTableSecurityStateBackend,
         "from_managed_identity",
         staticmethod(
-            lambda name, *, table_name="CloudAuth", client_id: (
-                table_names.append(table_name)
+            lambda name, *, table_name="CloudAuth", client_id, client_options=None: (
+                table_names.append(
+                    (table_name, client_options) if client_options else table_name
+                )
                 or (control_backend if table_name == "CloudControl" else security_backend)
             )
         ),
@@ -841,7 +844,11 @@ def test_container_runtime_sync_plane_injects_azure_store_and_replay_backend(mon
     assert app.state.cloud.enrollments._backend is security_backend
     assert app.state.cloud.nonces._backend is security_backend
     assert app.state.cloud.quotas.kill_switch._backend is control_backend
-    assert table_names == ["CloudAuth", "CloudControl", "CloudReplay"]
+    # The second CloudAuth client is the one used under the scope lease.
+    assert table_names == [
+        "CloudAuth", "CloudControl", ("CloudAuth", TABLE_CLIENT_BOUNDS), "CloudReplay",
+    ]
+    assert app.state.cloud.recheck_credentials._backend is security_backend
     assert access_checks == [False, False, True]
     assert app.state.cloud.config.gateway_proof_value == ""
     assert app.state.cloud.config.plane == "sync"
@@ -1343,8 +1350,8 @@ def test_azure_mobile_read_never_takes_the_writer_scope_lease():
             raise RuntimeError("lease conflict")
         taken.append(partition)
         try:
-            with real_scope_lock(partition):
-                yield
+            with real_scope_lock(partition) as lease:
+                yield lease
         finally:
             held.release()
 

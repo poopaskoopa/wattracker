@@ -481,6 +481,7 @@ class AzureTableSecurityStateBackend:
         *,
         table_name: str = "CloudAuth",
         client_id: str | None = None,
+        client_options: Mapping[str, Any] | None = None,
     ) -> "AzureTableSecurityStateBackend":
         try:
             from azure.data.tables import TableServiceClient
@@ -503,6 +504,7 @@ class AzureTableSecurityStateBackend:
         service = TableServiceClient(
             endpoint=f"https://{storage_account_name}.table.core.windows.net",
             credential=credential,
+            **(client_options or {}),
         )
         return cls(service.get_table_client(table_name))
 
@@ -2664,6 +2666,10 @@ class DevicePairingRegistry:
         return hmac.compare_digest(expected, binding._proof)
 
 
+class _CredentialRowGone(RuntimeError):
+    """A stored credential was removed before its row could be rewritten."""
+
+
 class CredentialRegistry:
     """Writer and reader registry with optional shared durable persistence."""
 
@@ -2868,10 +2874,22 @@ class CredentialRegistry:
                 raise SecurityStateUnavailable("credential identifier collision")
         self._writers[digest] = credential
 
+    def _rewrite_row_locked(
+        self, kind: str, digest: bytes, value: Mapping[str, Any]
+    ) -> None:
+        """Replace a stored credential row, and never create one."""
+
+        def transform(current: Mapping[str, Any] | None) -> Mapping[str, Any]:
+            if current is None:
+                raise _CredentialRowGone("credential row is gone")
+            return value
+
+        if self._backend is not None:
+            self._backend.update(kind, digest.hex(), transform)
+
     def _write_writer_locked(self, credential: WriterCredential) -> None:
         digest = self._credential_digest(credential.credential_id)
-        if self._backend is not None:
-            self._backend.write("writer", digest.hex(), _writer_value(credential))
+        self._rewrite_row_locked("writer", digest, _writer_value(credential))
         self._writers[digest] = credential
 
     def enroll_writer(
@@ -2957,7 +2975,10 @@ class CredentialRegistry:
             credential = self._find_writer_locked(credential_id)
             if credential is None or credential.revoked:
                 return False
-            self._write_writer_locked(replace(credential, subject=subject_text))
+            try:
+                self._write_writer_locked(replace(credential, subject=subject_text))
+            except _CredentialRowGone:
+                return False
             return True
 
     def authenticate_writer(
@@ -3048,9 +3069,12 @@ class CredentialRegistry:
             if credential is not None:
                 if credential.revoked:
                     return False
-                self._write_writer_locked(
-                    replace(credential, active=False, revoked=True)
-                )
+                try:
+                    self._write_writer_locked(
+                        replace(credential, active=False, revoked=True)
+                    )
+                except _CredentialRowGone:
+                    return False
                 return True
             if self._backend is None:
                 return False
@@ -3226,8 +3250,7 @@ class CredentialRegistry:
 
     def _write_device_locked(self, credential: DeviceCredential) -> None:
         digest = self._credential_digest(credential.credential_id)
-        if self._backend is not None:
-            self._backend.write("device", digest.hex(), _device_value(credential))
+        self._rewrite_row_locked("device", digest, _device_value(credential))
         self._devices[digest] = credential
 
     def register_device_for_scope(
@@ -3438,6 +3461,14 @@ class CredentialRegistry:
             self._renew_pairing_scope_guard_locked(
                 binding.namespace, binding.local_user_scope, guard_owner
             )
+            # Checked again after the write, so that no change to the writer
+            # before it is missed.
+            if not self._device_owner_active_locked(device):
+                digest = self._credential_digest(device.credential_id)
+                if self._backend is not None:
+                    self._backend.delete("device", digest.hex())
+                self._devices.pop(digest, None)
+                raise ValueError("pairing owner is revoked")
             return device
         finally:
             self._pairing_guard_context = previous_guard
@@ -3452,6 +3483,15 @@ class CredentialRegistry:
             return None
         with self._lock:
             return self._find_device_locked(credential_id)
+
+    def device_removed(self, credential_id: str) -> bool:
+        """Whether a device has no row at all, rather than a revoked one."""
+
+        digest = self._credential_digest(credential_id)
+        with self._lock:
+            if self._backend is not None:
+                return self._backend.read("device", digest.hex()) is None
+            return digest not in self._devices
 
     def resolve_device(
         self, credential_id: str, namespace: str | None = None
@@ -3513,9 +3553,12 @@ class CredentialRegistry:
             credential = self._find_device_locked(credential_id)
             if credential is None or credential.revoked:
                 return False
-            self._write_device_locked(
-                replace(credential, active=False, revoked=True)
-            )
+            try:
+                self._write_device_locked(
+                    replace(credential, active=False, revoked=True)
+                )
+            except _CredentialRowGone:
+                return False
             return True
 
     def revoke_device_in_scope(
@@ -3561,9 +3604,12 @@ class CredentialRegistry:
                 return None
             if credential.revoked or not credential.active:
                 return False
-            self._write_device_locked(
-                replace(credential, active=False, revoked=True)
-            )
+            try:
+                self._write_device_locked(
+                    replace(credential, active=False, revoked=True)
+                )
+            except _CredentialRowGone:
+                return None
             return True
 
     def set_device_capabilities_in_scope(

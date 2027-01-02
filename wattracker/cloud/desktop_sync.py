@@ -816,12 +816,17 @@ class DesktopCloudSync:
             return result.detail[:2048]
         return f"cloud sync failed ({result.status_code})"
 
-    def _record_failure(self, user_id: int, error: str) -> None:
+    def _record_failure(
+        self, user_id: int, error: str, retry_after: Optional[int] = None,
+    ) -> None:
         state = db.get_cloud_sync_state(user_id, path=self.path)
         retry_count = int(state["retry_count"]) + 1
         delay = min(
             self.retry_max_seconds,
-            self.retry_base_seconds * (2 ** min(retry_count - 1, 30)),
+            max(
+                self.retry_base_seconds * (2 ** min(retry_count - 1, 30)),
+                retry_after or 0,
+            ),
         )
         db.save_cloud_sync_state(
             user_id,
@@ -1036,7 +1041,10 @@ class DesktopCloudSync:
             if results:
                 schedule.published(float(self.clock()))
         else:
-            self._record_failure(user_id, self._error_text(failed))
+            self._record_failure(
+                user_id, self._error_text(failed),
+                getattr(client, "last_retry_after_seconds", None),
+            )
             if failed.status_code == 429:
                 schedule.retry_pull(
                     float(self.clock()),

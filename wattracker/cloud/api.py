@@ -58,7 +58,15 @@ from .security import (
     validate_public_key,
     verify_signature,
 )
-from .storage import MAX_QUERY_LIMIT, MemoryTenantStore, StorageConflict, StaleRevision
+from .storage import (
+    MAX_QUERY_LIMIT,
+    SCOPE_LEASE_SECONDS,
+    MemoryTenantStore,
+    ScopeLeaseUnavailable,
+    StaleRevision,
+    StorageConflict,
+    TenantStoreUnavailable,
+)
 from .wipe import wipe_capability_proven, wipe_scope
 
 _NOT_FOUND_BODY = {"detail": "not found"}
@@ -251,6 +259,10 @@ class CloudState:
     # delete from the shared auth table -- which is every plane but the read
     # one, whose managed identity is the only one holding the delete action.
     sweeper: Any = None
+    # The same credentials as ``credentials``, over a client with the object
+    # store's short timeouts, for a lookup made while holding the scope lease.
+    # ``None`` means ``credentials`` itself.
+    recheck_credentials: Any = None
 
     @classmethod
     def create(
@@ -263,6 +275,7 @@ class CloudState:
         replay_backend: SecurityStateBackend | None = None,
         quota_backend: SecurityStateBackend | None = None,
         kill_backend: SecurityStateBackend | None = None,
+        recheck_backend: SecurityStateBackend | None = None,
         require_persistent_security: bool = False,
     ) -> "CloudState":
         # Every plane now consumes replay nonces: the read plane verifies
@@ -382,6 +395,13 @@ class CloudState:
                 backend=replay_backend,
             ),
             sweeper=sweeper,
+            recheck_credentials=(
+                None if recheck_backend is None
+                else CredentialRegistry(
+                    config.server_secret, backend=recheck_backend,
+                    clock=config.clock,
+                )
+            ),
         )
 
 
@@ -441,6 +461,15 @@ def _etag(namespace: str, scope: str, body: bytes) -> str:
     # The scope is included in the cache validator but is never returned.
     material = namespace.encode() + b"\0" + scope.encode() + b"\0" + body
     return '"' + hashlib.sha256(material).hexdigest() + '"'
+
+
+def _root_cause(exc: BaseException) -> tuple[str, object]:
+    """What to log about a failure: storage messages can carry row keys."""
+    while exc.__cause__ is not None and isinstance(
+        exc, (SecurityStateUnavailable, TenantStoreUnavailable)
+    ):
+        exc = exc.__cause__
+    return type(exc).__name__, getattr(exc, "status_code", None)
 
 
 async def _bounded_body(request: Request, maximum: int) -> bytes:
@@ -613,6 +642,33 @@ def _writer_auth(
     if credential is None or not _has_capability(credential, capability):
         raise HTTPException(status_code=401, detail="writer authorization required")
     return credential
+
+
+def _require_still_authorized(
+    registry: CredentialRegistry, credential: Any, capability: str
+) -> None:
+    """Look an authenticated credential up again, just before its write.
+
+    It may have been revoked or removed since the request began.  That gets the
+    refusal ``_writer_auth`` gives, and a lookup that fails is a 503.
+    """
+    credential_id = credential.credential_id
+    try:
+        current = (
+            registry.resolve_device(credential_id)
+            if isinstance(credential, DeviceCredential)
+            else registry.resolve_writer(credential_id)
+        )
+    except SecurityStateUnavailable:
+        raise
+    except Exception as exc:
+        raise SecurityStateUnavailable("credential lookup unavailable") from exc
+    if (
+        current is None
+        or not _has_capability(current, capability)
+        or _scope(current) != _scope(credential)
+    ):
+        raise HTTPException(status_code=401, detail="writer authorization required")
 
 
 def _require_public_api_for_device_or_reader(state: CloudState) -> None:
@@ -1005,25 +1061,26 @@ def create_cloud_app(
         return _error(exc.status_code, exc.reason, retry_after=exc.retry_after)
 
     @app.exception_handler(SecurityStateUnavailable)
-    async def _security_state_unavailable(
-        _request: Request, exc: SecurityStateUnavailable
+    @app.exception_handler(TenantStoreUnavailable)
+    async def _storage_unavailable(
+        _request: Request, exc: SecurityStateUnavailable | TenantStoreUnavailable
     ) -> Response:
-        """Keep unreadable authorization state neutral and retryable."""
+        """Keep unreadable cloud state neutral and retryable."""
 
         # The response says nothing, so this line is all an operator gets.
-        # Types and a status only: storage messages can carry row keys.
-        cause: BaseException = exc
-        while cause.__cause__ is not None:
-            cause = cause.__cause__
         _log.warning(
-            "security state unavailable: %s status=%s",
-            type(cause).__name__,
-            getattr(cause, "status_code", None),
+            "cloud storage unavailable: %s: %s status=%s",
+            type(exc).__name__, *_root_cause(exc),
         )
+        # Only a signed sync request can meet the lease, so the shorter wait
+        # tells an anonymous caller nothing.
         return _error(
             503,
             PUBLIC_UNAVAILABLE_DETAIL,
-            retry_after=PUBLIC_UNAVAILABLE_RETRY_AFTER,
+            retry_after=(
+                SCOPE_LEASE_SECONDS if isinstance(exc, ScopeLeaseUnavailable)
+                else PUBLIC_UNAVAILABLE_RETRY_AFTER
+            ),
         )
 
     if config.allowed_origins:
@@ -1136,19 +1193,35 @@ def create_cloud_app(
                 ) from exc
             if activity is None or getattr(activity, "deleted", False) or getattr(activity, "kind", None) != "activity":
                 return _not_found()
+
+            def submit() -> tuple[str, float | None]:
+                queue = edit_queue()
+                outcome = queue.submit(
+                    namespace,
+                    scope,
+                    edit_id=edit_id,
+                    activity_id=activity_id,
+                    rpe=rpe,
+                    base_rpe=base_rpe,
+                    submitted_by=credential.credential_id,
+                )
+                # After the write, so that no change to the device before it is
+                # missed.  A revoked device's edit may stay: the next pull
+                # rejects it.
+                try:
+                    _require_still_authorized(
+                        state.credentials, credential, "annotate"
+                    )
+                except HTTPException:
+                    if state.credentials.device_removed(credential.credential_id):
+                        queue.discard(namespace, scope)
+                    raise
+                return outcome
+
             try:
                 state.quotas.admit_edit(namespace, scope, credential.credential_id)
                 with state.quotas.backend_slot(namespace):
-                    status, expires_at = await run_in_threadpool(
-                        edit_queue().submit,
-                        namespace,
-                        scope,
-                        edit_id=edit_id,
-                        activity_id=activity_id,
-                        rpe=rpe,
-                        base_rpe=base_rpe,
-                        submitted_by=credential.credential_id,
-                    )
+                    status, expires_at = await run_in_threadpool(submit)
             except EditQueueFull:
                 return _error(429, "edit queue full", retry_after=60, code="edit_queue_full")
             except QuotaExceeded as exc:
@@ -2131,11 +2204,15 @@ def create_cloud_app(
                     store=state.store,
                     security_backend=security_backend,
                 )
-            except Exception:
+            except Exception as exc:
                 # A partial or unavailable destructive operation must not be
                 # reported as success and must not expose storage details.
                 # No Retry-After: the writer credential goes first, so a
-                # repeat may only find a 404.
+                # repeat may only find a 404.  Finishing is up to an operator.
+                _log.error(
+                    "cloud scope wipe stopped part-way: %s status=%s",
+                    *_root_cause(exc),
+                )
                 return _error(503, "cloud wipe unavailable")
             if not report.complete:
                 return _error(503, "cloud wipe incomplete")
@@ -2329,6 +2406,17 @@ def create_cloud_app(
                 return _error(400, "invalid sync batch")
             if batch.batch_id != idem or batch.revision != revision:
                 return _error(401, "writer authorization required")
+
+            def recheck() -> None:
+                registry = state.recheck_credentials
+                _require_still_authorized(
+                    state.credentials if registry is None else registry,
+                    writer, "write",
+                )
+
+            # Once here, because the body may have taken a while and nothing
+            # has been charged yet, and once more under the scope lease.
+            recheck()
             try:
                 # The body is bounded and the store's current scope is selected
                 # only from the verified writer.  No caller partition/path is
@@ -2342,7 +2430,9 @@ def create_cloud_app(
                     installation_stored_bytes=installation_usage + len(decoded),
                 )
                 with state.quotas.backend_slot():
-                    result = state.store.apply(namespace, scope, batch)
+                    result = state.store.apply(
+                        namespace, scope, batch, recheck=recheck
+                    )
             except QuotaExceeded as exc:
                 return _error(exc.status_code, "write quota exceeded", retry_after=exc.retry_after)
             except StaleRevision:

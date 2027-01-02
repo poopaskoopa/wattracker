@@ -38,6 +38,7 @@ from wattracker.cloud.storage import (
     WIPE_PROBE_ROW_PREFIX,
     AzureTenantStore,
     MemoryTenantStore,
+    ScopeLeaseUnavailable,
 )
 from wattracker.cloud.wipe import (
     WIPE_PROTECTED_RECORD_KINDS,
@@ -705,6 +706,9 @@ class _Lease:
         if self.busy(attempt, self.clock.now):
             raise _lease_held()
 
+    def break_lease(self):
+        """This holder lets go when ``busy`` says so, broken or not."""
+
     def release(self):
         self.releases += 1
 
@@ -750,10 +754,10 @@ def test_the_purge_gives_up_at_the_deadline_having_deleted_nothing():
     rows_before = {key: dict(value) for key, value in table.entities.items()}
     lease.busy = lambda _attempt, _now: True
 
-    with pytest.raises(_LeaseError) as raised:
+    with pytest.raises(ScopeLeaseUnavailable) as raised:
         store.purge_scope(NAMESPACE, SCOPE)
 
-    assert raised.value.status_code == 409
+    assert raised.value.__cause__.status_code == 409
     deadline = storage_module.PURGE_LEASE_DEADLINE_SECONDS
     assert deadline <= 65.0
     assert clock.now == pytest.approx(deadline)
@@ -804,7 +808,7 @@ def test_the_sync_writer_and_the_probe_still_fail_fast_on_a_held_lease():
     store, _container, _table, clock, lease = _leased_store()
     lease.busy = lambda _attempt, _now: True
 
-    with pytest.raises(_LeaseError):
+    with pytest.raises(ScopeLeaseUnavailable):
         store.apply(NAMESPACE, SCOPE, _batch("b2", 2, "ride-2"))
     assert len(lease.attempts) == 1
 
