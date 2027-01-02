@@ -73,7 +73,7 @@ The database's `-wal` and `-shm` files are covered in one of two ways:
 If Windows refuses, the app carries on and tries again on the next connection. After
 a second refusal in a row, or if `icacls` hangs once, it leaves that file alone for a
 minute at a time. If a hang left a file with its folder's permissions, the next
-connection still tries again. A replaced file is tried at once, except on a drive that
+connection still tries again, unless the attempt before had failed too. A replaced file is tried at once, except on a drive that
 gives no file IDs: the app cannot tell there, so such a file can wait for up to a minute
 too. Each file counts separately: a refusal on the database does not keep the app from
 restricting its `-wal` and `-shm`.
