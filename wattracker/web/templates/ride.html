@@ -109,18 +109,22 @@
 </section>
 
 <section class="ride-live" aria-labelledby="rideLiveTitle">
+    <!-- This wrapper is what goes full screen, so everything the rider needs
+         from the saddle lives inside it: the readouts, the chart, the footer
+         controls (ERG and End ride) and the button that leaves again. -->
+    <div id="rideFullscreenPanel" class="ride-fullscreen-panel">
     <div class="ride-live-head">
         <div class="section-kicker" id="rideLiveTitle">Live ride</div>
         <span class="ride-status-pill"><span class="ride-status-label">Status</span>
             <span id="rStatus">idle</span></span>
+        <button type="button" id="rideFullscreenBtn" class="button-secondary"
+                aria-controls="rideFullscreenPanel" aria-pressed="false">Full screen</button>
     </div>
     <div id="workoutDetails" class="ride-workout" aria-live="polite">
         Select Connect selected sensors to load the workout.
     </div>
     <!-- The at-a-glance readouts. Big numbers first: power against its
-         target, then the block clock, then the smaller tiles. The chart's
-         own overlay numbers repeat these only in full screen, which hides
-         everything outside the chart panel. -->
+         target, then the block clock, then the smaller tiles. -->
     <div id="rideReadouts" class="ride-readouts">
         <div class="ride-hero">
             <div class="ride-hero-card ride-hero-power">
@@ -151,35 +155,17 @@
             <div class="card ride-tile"><span class="label">Workout left</span><span class="value" id="rWorkoutLeft">0:00</span></div>
         </div>
     </div>
-    <p class="hint">Hold positive power for 3 seconds to start. The clock pauses after 3 seconds
+    <p class="hint ride-start-hint">Hold positive power for 3 seconds to start. The clock pauses after 3 seconds
        without power and resumes when you pedal.</p>
-    <!-- The panel is what goes full screen, so the footer controls (ERG and
-         End ride) live inside it: full screen hides the rest of the page and
-         the rider still has to be able to end the ride from there. -->
     <div id="rideChartPanel" class="ride-chart-block">
         <div class="ride-chart-card">
         <div class="ride-chart-heading">
             <h3 id="rideChartTitle">Workout metrics</h3>
-            <div class="ride-chart-actions">
-                <button type="button" id="chartFullscreenBtn" class="button-secondary"
-                        aria-controls="rideChartPanel" aria-pressed="false">
-                    View chart full screen
-                </button>
-            </div>
         </div>
         <!-- Series key and toggles. Built by the page script once the chart
              exists: one chip per series, each carrying its live value. -->
         <div id="rideLegend" class="chart-legend ride-chart-legend"></div>
         <div class="ride-chart-canvas">
-            <!-- Full screen only: the windowed page shows these numbers in
-                 the readouts above. -->
-            <div class="ride-chart-clocks" aria-hidden="true">
-                <span><strong id="clockElapsed">0:00</strong><small>Elapsed</small></span>
-                <span><strong id="clockBlock">0:00</strong><small>Block left</small></span>
-                <span><strong id="clockTotal">0:00</strong><small>Workout left</small></span>
-            </div>
-            <div id="rIntensityBiasChart"
-                 class="ride-chart-chip ride-chart-intensity" aria-hidden="true" hidden></div>
             <div id="ergIndicator" class="ride-chart-chip ride-chart-erg erg-dark"
                  aria-hidden="true">
                 <span class="erg-led"></span><span class="erg-label">ERG</span>
@@ -202,11 +188,6 @@
                     <span class="erg-led"></span><span class="device-glyph">&#8635;</span>
                 </div>
             </div>
-            <div class="ride-chart-metrics" aria-hidden="true">
-                <span class="metric-power"><strong id="chartPowerValue">&mdash;</strong><small>W</small></span>
-                <span class="metric-cadence"><strong id="chartCadenceValue">&mdash;</strong><small>rpm</small></span>
-                <span class="metric-heart-rate"><strong id="chartHrValue">&mdash;</strong><small>bpm</small></span>
-            </div>
             <canvas id="rideChart" role="img"
                     aria-label="Target and measured power, cadence, and heart rate over workout time"></canvas>
         </div>
@@ -225,6 +206,7 @@
             </button>
         </div>
     </div>
+    </div>
 </section>
 
 <!-- Ending a ride must never depend on window.confirm(): browsers suppress it
@@ -236,7 +218,7 @@
 <dialog id="endRideDialog" class="ride-confirm" aria-labelledby="endRideDialogTitle">
     <form method="dialog">
         <h3 id="endRideDialogTitle">End the ride now?</h3>
-        <p>The rest of the workout is discarded and the ride is saved.</p>
+        <p id="endRideDialogText">The rest of the workout is discarded and the ride is saved.</p>
         <div class="toolbar ride-confirm-actions">
             <button type="submit" value="cancel" id="endRideCancelBtn"
                     class="button-secondary">Keep riding</button>
@@ -309,12 +291,15 @@
 (function () {
     var ws = null;
     var queuedOpen = null;
+    var startCancelled = false;  // stop was pressed before the ride began
     var reconnectCloseNotice = null;
     var scanned = false;
     var deviceNames = {};
     var scannedDevices = {};
     var rideState = "idle";
     var endRideDialog = document.getElementById("endRideDialog");
+    // Whether the open socket is a simulation, which is never saved.
+    var rideSimulated = false;
     var rampTestDialog = document.getElementById("rampTestDialog");
     var rampTestActivityId = null;
     var rideDoneDialog = document.getElementById("rideDoneDialog");
@@ -733,42 +718,30 @@
         var number = finiteNumber(value);
         return number == null ? "—" : String(Math.round(number));
     }
-    function updateChartMetrics(st) {
-        document.getElementById("chartPowerValue").textContent = metricText(st.power);
-        document.getElementById("chartCadenceValue").textContent = metricText(st.cadence);
-        document.getElementById("chartHrValue").textContent = metricText(st.hr);
-    }
-    // The rider's intensity nudge. Shown twice because full screen hides the
-    // readouts: the badge sits by the hero target, the chip rides the chart.
+    // The rider's intensity nudge, badged beside the hero target.
     // Hidden at 0% - "riding it as written" is the absence of a badge.
     var intensityBias = 1;
     var intensityNoteTimer = null;
     function renderIntensityBias(bias) {
         intensityBias = finiteNumber(bias) == null ? 1 : Number(bias);
-        // A transient note owns the chip while it shows: 1 Hz state frames
+        // A transient note owns the badge while it shows: 1 Hz state frames
         // must not wipe it a fraction of a second after the key press.
         if (intensityNoteTimer) return;
         var pct = Math.round(intensityBias * 100 - 100);
         var text = (pct > 0 ? "+" : "") + pct + "%";
-        ["rIntensityBias", "rIntensityBiasChart"].forEach(function (id) {
-            var el = document.getElementById(id);
-            if (!el) return;
-            el.textContent = text;
-            el.classList.remove("intensity-note");
-            el.hidden = pct === 0;
-        });
+        var el = document.getElementById("rIntensityBias");
+        el.textContent = text;
+        el.classList.remove("intensity-note");
+        el.hidden = pct === 0;
     }
     // The server refuses a nudge during a ramp test - the protocol IS the
     // measurement. Explain the dead key briefly rather than flashing a +0%
-    // badge, then hand the chip back to the ordinary bias rendering.
+    // badge, then hand the badge back to the ordinary bias rendering.
     function showIntensityLocked() {
-        ["rIntensityBias", "rIntensityBiasChart"].forEach(function (id) {
-            var el = document.getElementById(id);
-            if (!el) return;
-            el.textContent = "Intensity locked during a ramp test";
-            el.classList.add("intensity-note");
-            el.hidden = false;
-        });
+        var el = document.getElementById("rIntensityBias");
+        el.textContent = "Intensity locked during a ramp test";
+        el.classList.add("intensity-note");
+        el.hidden = false;
         if (intensityNoteTimer) window.clearTimeout(intensityNoteTimer);
         intensityNoteTimer = window.setTimeout(function () {
             intensityNoteTimer = null;
@@ -783,7 +756,7 @@
         return h + ":" + (m < 10 ? "0" + m : m) + ":" + ss;
     }
     // Axis labels are zero-padded (mm:ss) so the ticks line up as a column;
-    // the watermark clocks stay unpadded because they read as a countdown.
+    // the readout clocks stay unpadded because they read as a countdown.
     function fmtAxisTime(value) {
         var sec = Math.max(0, Math.round(Number(value) || 0));
         var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
@@ -816,15 +789,9 @@
         }
         return "";
     }
-    // Two sets of clocks: the readout tiles on the page, and the overlay on
-    // the chart that only full screen shows (it hides the tiles).
-    function setChartClocks(elapsed, total) {
-        var block = fmtHms(blockRemaining(elapsed)), left = fmtHms(total - elapsed);
-        document.getElementById("clockElapsed").textContent = fmtHms(elapsed);
-        document.getElementById("clockBlock").textContent = block;
-        document.getElementById("clockTotal").textContent = left;
-        document.getElementById("rBlockLeft").textContent = block;
-        document.getElementById("rWorkoutLeft").textContent = left;
+    function setRideClocks(elapsed, total) {
+        document.getElementById("rBlockLeft").textContent = fmtHms(blockRemaining(elapsed));
+        document.getElementById("rWorkoutLeft").textContent = fmtHms(total - elapsed);
         document.getElementById("rNextBlock").textContent = nextBlockText(elapsed);
     }
     // The thin bar under the target: measured power as a share of the
@@ -873,7 +840,7 @@
         chartMaxX = workoutDuration;
         document.getElementById("rideChartTitle").textContent =
             workout.name || "Workout metrics";
-        setChartClocks(0, workoutDuration);
+        setRideClocks(0, workoutDuration);
         // workout.ftp is null for a rider with no FTP yet (the Just Ride
         // preview): no watts at all, as in the preview card.
         document.getElementById("workoutDetails").textContent = workout.name + " — " +
@@ -912,7 +879,6 @@
             rideChart.destroy();
             rideChart = null;
         }
-        updateChartMetrics({power: null, cadence: null, hr: null});
         // A bias belongs to one ride, so setting up the next one clears it.
         renderIntensityBias(1);
         document.getElementById("rideChartSummary").textContent = "";
@@ -978,7 +944,7 @@
         var elapsed = finiteNumber(st.elapsed);
         if (elapsed == null) return;
         var total = finiteNumber(st.total);
-        setChartClocks(elapsed, total == null ? workoutDuration : total);
+        setRideClocks(elapsed, total == null ? workoutDuration : total);
         updateAudioCues(elapsed);
         growChartAxis(elapsed);
         rideElapsed = elapsed;
@@ -1021,11 +987,11 @@
                 configReconnectTimer = null;
             }
         }
-        // The full-screen chart is a fixed overlay covering the whole page. If
-        // the ride ends while it is up, the rider is left staring at a chart
-        // that will never update again with no visible way back, so drop out of
-        // full screen whenever the ride goes idle (a no-op if it isn't up).
-        if (!active) exitChartFullscreen();
+        // The full-screen view covers the whole page. If the ride ends while
+        // it is up, the rider is left staring at numbers that will never
+        // update again, away from the setup controls, so drop out of full
+        // screen whenever the ride goes idle (a no-op if it isn't up).
+        if (!active) exitRideFullscreen();
         // Asking "end the ride?" about a ride that has already ended would
         // leave a modal the rider has to dismiss for no reason.
         if (!active && endRideDialog && endRideDialog.open) {
@@ -1559,7 +1525,6 @@
                 configReconnectTimer = null;
             }
         }
-        updateChartMetrics(st);
         document.getElementById("rStatus").textContent = statusText(st);
         // A maximal-effort block has no target - say so instead of showing the
         // resistance the trainer happens to be holding. The unit is a separate
@@ -1680,7 +1645,12 @@
         var socket = new WebSocket(proto + "//" + location.host + "/ride/ws" + (q.length ? "?" + q.join("&") : ""));
         resetRideFinish();
         var preserveDisconnectMessage = false;
+        startCancelled = false;
         ws = socket;
+        rideSimulated = sim;
+        // An "end the ride?" still open was asked about the previous socket.
+        // Its answer must not end this ride, nor its wording describe it.
+        if (endRideDialog && endRideDialog.open) endRideDialog.close("cancel");
         document.getElementById("rStatus").textContent = "connecting";
         setLive(document.getElementById("connectionStatus"),
             sim ? "Starting simulation..." : "Connecting sensors...", "working");
@@ -1708,6 +1678,18 @@
                 playCue("failure");
                 setRideState("idle");
                 if (!sim) setConnectBusy(false);
+                return;
+            }
+            if (st.status === "not_started") {
+                document.getElementById("rStatus").textContent = "idle";
+                setLive(document.getElementById("connectionStatus"), st.message, null);
+                preserveDisconnectMessage = true;
+                setRideState("idle");
+                if (!sim) setConnectBusy(false);
+                return;
+            }
+            if (st.status === "waiting") {
+                setLive(document.getElementById("connectionStatus"), st.message, "working");
                 return;
             }
             if (st.status === "inactivity_timeout") {
@@ -1777,6 +1759,7 @@
                 return;
             }
             if (st.status === "connected") {
+                startCancelled = false;
                 setupWorkout(st.workout);
                 var names = st.devices || {};
                 var parts = [];
@@ -1815,7 +1798,7 @@
             resetConnectedRows();
             ergPending = false;
             applyErgState(false, false);
-            setChartClocks(0, workoutDuration);
+            setRideClocks(0, workoutDuration);
             ws = null;
             var nextOpen = queuedOpen;
             queuedOpen = null;
@@ -1840,6 +1823,12 @@
                 setLive(document.getElementById("connectionStatus"),
                     reconnectCloseNotice, "failure");
                 reconnectCloseNotice = null;
+            } else if (startCancelled && !preserveDisconnectMessage) {
+                // Closed by stopRide, tired of waiting for the answer. The
+                // server still lets go by itself, and starts no ride.
+                document.getElementById("rStatus").textContent = "idle";
+                setLive(document.getElementById("connectionStatus"),
+                    "Stopped before the ride began. Nothing was saved.", null);
             } else if (!preserveDisconnectMessage) {
                 setLive(document.getElementById("connectionStatus"), "Disconnected.", null);
             }
@@ -2091,10 +2080,10 @@
     function fullscreenElement() {
         return document.fullscreenElement || document.webkitFullscreenElement || null;
     }
-    function chartIsFullscreen() {
-        var panel = document.getElementById("rideChartPanel");
+    function rideIsFullscreen() {
+        var panel = document.getElementById("rideFullscreenPanel");
         return fullscreenElement() === panel ||
-            panel.classList.contains("ride-chart-fullscreen-fallback");
+            panel.classList.contains("ride-fullscreen-fallback");
     }
     function resizeRideChart() {
         if (!rideChart) return;
@@ -2102,21 +2091,21 @@
             if (rideChart) rideChart.resize();
         });
     }
-    function updateChartFullscreenState() {
-        var active = chartIsFullscreen();
-        var button = document.getElementById("chartFullscreenBtn");
+    function updateRideFullscreenState() {
+        var active = rideIsFullscreen();
+        var button = document.getElementById("rideFullscreenBtn");
         button.setAttribute("aria-pressed", active ? "true" : "false");
-        button.textContent = active ? "Exit full screen" : "View chart full screen";
-        document.body.classList.toggle("ride-chart-fullscreen-open", active);
+        button.textContent = active ? "Exit full screen" : "Full screen";
+        document.body.classList.toggle("ride-fullscreen-open", active);
         resizeRideChart();
     }
     function useFullscreenFallback() {
-        document.getElementById("rideChartPanel").classList.add(
-            "ride-chart-fullscreen-fallback");
-        updateChartFullscreenState();
+        document.getElementById("rideFullscreenPanel").classList.add(
+            "ride-fullscreen-fallback");
+        updateRideFullscreenState();
     }
-    function enterChartFullscreen() {
-        var panel = document.getElementById("rideChartPanel");
+    function enterRideFullscreen() {
+        var panel = document.getElementById("rideFullscreenPanel");
         var request = panel.requestFullscreen || panel.webkitRequestFullscreen;
         if (!request) {
             useFullscreenFallback();
@@ -2131,11 +2120,11 @@
             useFullscreenFallback();
         }
     }
-    function exitChartFullscreen() {
-        var panel = document.getElementById("rideChartPanel");
-        if (panel.classList.contains("ride-chart-fullscreen-fallback")) {
-            panel.classList.remove("ride-chart-fullscreen-fallback");
-            updateChartFullscreenState();
+    function exitRideFullscreen() {
+        var panel = document.getElementById("rideFullscreenPanel");
+        if (panel.classList.contains("ride-fullscreen-fallback")) {
+            panel.classList.remove("ride-fullscreen-fallback");
+            updateRideFullscreenState();
             return;
         }
         var exit = document.exitFullscreen || document.webkitExitFullscreen;
@@ -2143,10 +2132,10 @@
             try {
                 var result = exit.call(document);
                 if (result && typeof result.catch === "function") {
-                    result.catch(updateChartFullscreenState);
+                    result.catch(updateRideFullscreenState);
                 }
             } catch (e) {
-                updateChartFullscreenState();
+                updateRideFullscreenState();
             }
         }
     }
@@ -2389,12 +2378,12 @@
             playCue("failure");
         }
     });
-    document.getElementById("chartFullscreenBtn").addEventListener("click", function () {
-        if (chartIsFullscreen()) exitChartFullscreen();
-        else enterChartFullscreen();
+    document.getElementById("rideFullscreenBtn").addEventListener("click", function () {
+        if (rideIsFullscreen()) exitRideFullscreen();
+        else enterRideFullscreen();
     });
-    document.addEventListener("fullscreenchange", updateChartFullscreenState);
-    document.addEventListener("webkitfullscreenchange", updateChartFullscreenState);
+    document.addEventListener("fullscreenchange", updateRideFullscreenState);
+    document.addEventListener("webkitfullscreenchange", updateRideFullscreenState);
     function isTypingTarget(node) {
         if (!node || node.nodeType !== 1) return false;
         if (node.isContentEditable) return true;
@@ -2411,11 +2400,13 @@
         return 0;
     }
     document.addEventListener("keydown", function (event) {
-        if (event.key === "Escape" && chartIsFullscreen()) {
-            exitChartFullscreen();
+        if (event.key === "Escape" && rideIsFullscreen()) {
+            // An open dialog owns this Escape; the next one leaves full screen.
+            if (document.querySelector("dialog[open]")) return;
+            exitRideFullscreen();
             return;
         }
-        if (!chartIsFullscreen()) return;
+        if (!rideIsFullscreen()) return;
         if (isTypingTarget(event.target)) return;
         var delta = intensityDeltaFor(event.key);
         if (!delta) return;
@@ -2435,7 +2426,13 @@
     // its error path; an explicit stop finalizes deterministically and reports
     // back. Fall back to closing if the socket is already gone, or if the
     // server does not come back within a few seconds.
+    // Whether a real ride has been asked for and has not begun. While a
+    // reconnect is queued, the socket is still the previous ride's.
+    function rideNotBegun() {
+        return rideState === "connecting" && !rideSimulated && !queuedOpen;
+    }
     function stopRide() {
+        startCancelled = rideNotBegun();
         var cancelledReconnect = cancelPendingReconnect();
         if (!ws) {
             setRideState("idle");
@@ -2462,9 +2459,10 @@
             return;
         }
         setLive(document.getElementById("connectionStatus"),
-            cancelledReconnect
-                ? "Pending reconnect cancelled. Finishing the ride and saving..."
-                : "Finishing the ride and saving...",
+            (cancelledReconnect ? "Pending reconnect cancelled. " : "")
+                + (rideSimulated ? "Ending the simulation..."
+                    : startCancelled ? "Stopping before the ride begins..."
+                    : "Finishing the ride and saving..."),
             "working");
         window.setTimeout(function () {
             if (ws === socket && socket.readyState === WebSocket.OPEN) {
@@ -2474,21 +2472,27 @@
     }
     function requestEndRide() {
         if (rideState === "idle") return;
-        // The full-screen chart is a fixed overlay that would sit over the
+        // The full-screen view is a fixed overlay that would sit over the
         // dialog, so come back to the page before asking.
-        exitChartFullscreen();
+        exitRideFullscreen();
+        var title = rideSimulated ? "End the simulation now?" : "End the ride now?";
+        var text = rideSimulated
+            ? "The simulation ends here. Nothing is saved."
+            : rideNotBegun() ? "The ride has not begun, so there is nothing to save."
+            : "The rest of the workout is discarded and the ride is saved.";
         if (!endRideDialog || typeof endRideDialog.showModal !== "function") {
             // No <dialog> support. A browser dialog can be suppressed, which is
             // the bug this replaced - but a dead Stop button strands a rider on
             // a trainer, so it is still the better of the two failures.
             if (typeof window.confirm !== "function"
-                    || window.confirm("End the ride now? The rest of the "
-                        + "workout is discarded and the ride is saved.")) {
+                    || window.confirm(title + " " + text)) {
                 stopRide();
             }
             return;
         }
         if (endRideDialog.open) return;
+        document.getElementById("endRideDialogTitle").textContent = title;
+        document.getElementById("endRideDialogText").textContent = text;
         // Esc leaves returnValue untouched in some browsers, so clear the
         // previous answer rather than letting it stand in for this one.
         endRideDialog.returnValue = "";
@@ -2503,8 +2507,8 @@
         });
     }
     function showRampTestResult(result) {
-        // The chart overlay is fixed and would sit over the dialog.
-        exitChartFullscreen();
+        // The full-screen view is fixed and would sit over the dialog.
+        exitRideFullscreen();
         rampTestActivityId = result.activity_id;
         document.getElementById("rampTestFtp").textContent =
             result.offer ? Math.round(result.ftp) : "\u2014";
@@ -2735,10 +2739,10 @@
         var st = pendingRideDone;
         if (!st || !rideDoneDialog) return;
         pendingRideDone = null;
-        exitChartFullscreen();
+        exitRideFullscreen();
         var parts = [];
         if (st.name) parts.push(st.name);
-        parts.push(fmt(st.elapsed) + " ridden");
+        parts.push(fmt(st.elapsed) + (st.simulated ? " simulated" : " ridden"));
         document.getElementById("rideDoneSummary").textContent =
             parts.join(" \u00b7 ") + (st.activity_id != null ? " \u00b7 saved" : "");
         var rate = document.getElementById("rideDoneRate");
@@ -2756,7 +2760,7 @@
         }
         if (st.simulated) {
             rate.hidden = true;
-            setLive(status, "Simulated rides are not rated.", null);
+            setLive(status, "Simulated ride: nothing was saved.", null);
             document.getElementById("rideDoneSkipBtn").textContent = "Done";
         } else if (st.activity_id == null) {
             rate.hidden = true;

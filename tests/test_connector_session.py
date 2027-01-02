@@ -559,18 +559,18 @@ def test_a_connector_session_cannot_wipe_cloud_data(client, monkeypatch):
         )
         response = window.post(
             "/settings/cloud/wipe",
-            data={"confirmation": "DELETE ALL CLOUD DATA"},
+            data={"confirmation": "DELETE ALL CLOUD DATA", "installation": "shown"},
         )
 
         assert response.status_code == 403
         assert calls == []
     control = client.post(
         "/settings/cloud/wipe",
-        data={"confirmation": "DELETE ALL CLOUD DATA"},
+        data={"confirmation": "DELETE ALL CLOUD DATA", "installation": "shown"},
         follow_redirects=False,
     )
     assert control.status_code == 303
-    assert calls == [(uid,)]
+    assert calls == [(uid, "shown")]
 
 
 def test_a_connector_session_still_saves_folders_with_the_llm_form_echoed(client):
@@ -826,6 +826,10 @@ def test_revoking_closes_a_sim_ride_socket_that_is_already_open(client):
             # Riding for real before the revoke, so this cannot pass against a
             # build that simply refuses everyone.
             assert ws.receive_json()["status"] != "error"
+            # The first tick only completes the start gate, and a ride that has
+            # not started is never saved; the no-activity check below needs one
+            # that has.
+            assert ws.receive_json()["started"] is True
 
             revoke = client.post(f"/settings/connector/{device_id}/revoke")
             assert revoke.status_code == 200
@@ -835,6 +839,9 @@ def test_revoking_closes_a_sim_ride_socket_that_is_already_open(client):
 
             refusal, _frames = _drain_until_refused(ws, what="simulated")
             assert refusal["error"] == "not authenticated"
+            # Winding up a revoked ride stops the controller, which is what
+            # saves a real one. A simulation must still leave nothing (#602).
+            assert db.list_activities(uid) == []
 
 
 def test_revoking_closes_a_hardware_ride_socket_that_is_already_open(
@@ -857,7 +864,7 @@ def test_revoking_closes_a_hardware_ride_socket_that_is_already_open(
     uid, token = _paired(client)
     device_id = connectorauth.list_devices(uid)[0]["id"]
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": SimulatedTrainer(),
             "power_source": SimulatedPowerSource([180]),

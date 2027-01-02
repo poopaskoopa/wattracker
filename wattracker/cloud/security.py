@@ -7,6 +7,7 @@ credential, context, and invitation.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import base64
@@ -174,7 +175,11 @@ MAX_WRITER_LISTING: Final = 64
 
 
 class SecurityStateUnavailable(RuntimeError):
-    """The durable authorization backend is unavailable."""
+    """The durable authorization backend is unavailable.
+
+    Also raised when a row with a fresh random id already exists: a new
+    request draws a new id, so it is worth repeating.
+    """
 
 
 def _validate_counter_charge(day: object, amount: object, ceiling: object) -> None:
@@ -423,12 +428,45 @@ class MemorySecurityStateBackend:
         return found
 
 
+def _storage_faults_are_unavailable(method):
+    """Raise :class:`SecurityStateUnavailable` for any azure-core error.
+
+    Wrapped around a whole method, so it sees only what the method did not
+    already read as an answer: its own 404, 409 and 412 handling runs first.
+    Nothing is retried here, because a failed write may still have committed.
+    azure-core is optional, so its base error is looked up when needed.
+    """
+
+    @functools.wraps(method)
+    def call(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except Exception as exc:
+            try:
+                from azure.core.exceptions import AzureError
+            except ImportError:
+                AzureError = ()
+            if isinstance(exc, AzureError):
+                raise SecurityStateUnavailable(
+                    "security state storage is unavailable"
+                ) from exc
+            raise
+
+    return call
+
+
 class AzureTableSecurityStateBackend:
     """Azure Table implementation shared by the read and sync Container Apps.
 
     Tokens and credentials are addressed only by SHA-256 digests. Values are
     serialized into one authenticated service-side table entity; Azure RBAC
     and the storage firewall remain the storage trust boundary.
+
+    The SDK resends a POST or PATCH after a 5xx, so a write that committed can
+    come back as a 409 or 412 against itself.  Every write therefore stores a
+    random ``Attempt`` of its own, and a conflict is read back before it means
+    "somebody else got there first".  Only this call's own value counts as its
+    own write; a row without one, from before the column existed, never does.
     """
 
     durable = True
@@ -495,12 +533,22 @@ class AzureTableSecurityStateBackend:
             metadata = getattr(entity, "metadata", None)
             etag = metadata.get("etag") if isinstance(metadata, Mapping) else None
         if not etag:
-            raise RuntimeError("Azure security record is missing concurrency metadata")
+            raise SecurityStateUnavailable(
+                "Azure security record is missing concurrency metadata"
+            )
         return str(etag)
 
     @staticmethod
     def _not_found(exc: Exception) -> bool:
-        return getattr(exc, "status_code", None) == 404
+        """Whether Azure says this *row* is absent.
+
+        A missing table is also a 404, but it says nothing about the row.
+        """
+
+        return (
+            getattr(exc, "status_code", None) == 404
+            and getattr(exc, "error_code", None) != "TableNotFound"
+        )
 
     @staticmethod
     def _conflict(exc: Exception) -> bool:
@@ -517,20 +565,30 @@ class AzureTableSecurityStateBackend:
             raise ValueError("invalid persisted security record")
         return value
 
+    @_storage_faults_are_unavailable
     def create(self, kind: str, key: str, value: Mapping[str, Any]) -> bool:
         entity = {
             "PartitionKey": _AUTH_PARTITION,
             "RowKey": self._row_key(kind, key),
             "Payload": self._payload(value),
             "Consumed": False,
+            "Attempt": self._new_attempt(),
         }
         try:
             self._table.create_entity(entity)
             return True
         except Exception as exc:
-            if self._conflict(exc):
-                return False
-            raise
+            if not self._conflict(exc):
+                raise
+        return self._is_own_write(self._entity(kind, key), entity["Attempt"])
+
+    @staticmethod
+    def _new_attempt() -> str:
+        return secrets.token_hex(16)
+
+    @staticmethod
+    def _is_own_write(entity: object | None, attempt: str) -> bool:
+        return entity is not None and entity.get("Attempt") == attempt
 
     def _entity(self, kind: str, key: str) -> object | None:
         try:
@@ -542,20 +600,24 @@ class AzureTableSecurityStateBackend:
                 return None
             raise
 
+    @_storage_faults_are_unavailable
     def read(self, kind: str, key: str) -> dict[str, Any] | None:
         entity = self._entity(kind, key)
         if entity is None or bool(entity.get("Consumed", False)):
             return None
         return self._decode(entity)
 
+    @_storage_faults_are_unavailable
     def write(self, kind: str, key: str, value: Mapping[str, Any]) -> None:
         self._table.upsert_entity({
             "PartitionKey": _AUTH_PARTITION,
             "RowKey": self._row_key(kind, key),
             "Payload": self._payload(value),
             "Consumed": False,
+            "Attempt": self._new_attempt(),
         })
 
+    @_storage_faults_are_unavailable
     def update(
         self,
         kind: str,
@@ -564,8 +626,12 @@ class AzureTableSecurityStateBackend:
     ) -> dict[str, Any]:
         """Apply a read/modify/write transform under an Azure Table etag."""
         row_key = self._row_key(kind, key)
-        for _attempt in range(_COUNTER_CAS_ATTEMPTS):
+        attempt = self._new_attempt()
+        value: Mapping[str, Any] = {}
+        for _ in range(_COUNTER_CAS_ATTEMPTS):
             entity = self._entity(kind, key)
+            if self._is_own_write(entity, attempt):
+                return dict(value)
             current = None if entity is None else self._decode(entity)
             value = transform(current)
             if not isinstance(value, Mapping):
@@ -575,6 +641,7 @@ class AzureTableSecurityStateBackend:
                 "RowKey": row_key,
                 "Payload": self._payload(value),
                 "Consumed": False,
+                "Attempt": attempt,
             }
             try:
                 if entity is None:
@@ -583,6 +650,7 @@ class AzureTableSecurityStateBackend:
                     etag = self._require_etag(entity)
                     entity["Payload"] = updated["Payload"]
                     entity["Consumed"] = False
+                    entity["Attempt"] = attempt
                     from azure.core import MatchConditions
                     from azure.data.tables import UpdateMode
 
@@ -598,6 +666,7 @@ class AzureTableSecurityStateBackend:
                     raise
         raise SecurityStateUnavailable("security record is too contended to update")
 
+    @_storage_faults_are_unavailable
     def consume(self, kind: str, key: str, *, now: float) -> dict[str, Any] | None:
         entity = self._entity(kind, key)
         if entity is None or bool(entity.get("Consumed", False)):
@@ -606,11 +675,13 @@ class AzureTableSecurityStateBackend:
         if float(value.get("expires_at", 0)) <= now:
             return None
         etag = self._require_etag(entity)
+        attempt = self._new_attempt()
         try:
             from azure.core import MatchConditions
             from azure.data.tables import UpdateMode
 
             entity["Consumed"] = True
+            entity["Attempt"] = attempt
             self._table.update_entity(
                 entity,
                 mode=UpdateMode.MERGE,
@@ -618,16 +689,19 @@ class AzureTableSecurityStateBackend:
                 match_condition=MatchConditions.IfNotModified,
             )
         except Exception as exc:
-            if self._conflict(exc):
+            if not self._conflict(exc):
+                raise
+            if not self._is_own_write(self._entity(kind, key), attempt):
                 return None
-            raise
         return value
 
+    @_storage_faults_are_unavailable
     def claim_replay(
         self, kind: str, key: str, *, expires_at: float, now: float
     ) -> bool:
         """Atomically claim a replay key, replacing only an expired record."""
         payload = {"expires_at": float(expires_at)}
+        attempt = self._new_attempt()
         row_key = self._row_key(kind, key)
         try:
             self._table.create_entity({
@@ -635,6 +709,7 @@ class AzureTableSecurityStateBackend:
                 "RowKey": row_key,
                 "Payload": self._payload(payload),
                 "Consumed": False,
+                "Attempt": attempt,
             })
             return True
         except Exception as exc:
@@ -644,6 +719,8 @@ class AzureTableSecurityStateBackend:
         entity = self._entity(kind, key)
         if entity is None:
             return False
+        if self._is_own_write(entity, attempt):
+            return True
         try:
             current = self._decode(entity)
             if float(current.get("expires_at", 0)) > now:
@@ -653,6 +730,7 @@ class AzureTableSecurityStateBackend:
         etag = self._require_etag(entity)
         entity["Payload"] = self._payload(payload)
         entity["Consumed"] = False
+        entity["Attempt"] = attempt
         try:
             from azure.core import MatchConditions
             from azure.data.tables import UpdateMode
@@ -665,10 +743,11 @@ class AzureTableSecurityStateBackend:
             )
             return True
         except Exception as exc:
-            if self._conflict(exc):
-                return False
-            raise
+            if not self._conflict(exc):
+                raise
+        return self._is_own_write(self._entity(kind, key), attempt)
 
+    @_storage_faults_are_unavailable
     def charge_counter(
         self,
         kind: str,
@@ -698,6 +777,8 @@ class AzureTableSecurityStateBackend:
             # the ceiling, and the next charge would inherit it.
             return None
         row_key = self._row_key(kind, key)
+        attempt = self._new_attempt()
+        total = amount
 
         def _entity_for(total: int, counter_day: str, expiry: float) -> dict:
             return {
@@ -709,6 +790,7 @@ class AzureTableSecurityStateBackend:
                     "expires_at": float(expiry),
                 }),
                 "Consumed": False,
+                "Attempt": attempt,
             }
 
         try:
@@ -718,9 +800,14 @@ class AzureTableSecurityStateBackend:
             if not self._conflict(exc):
                 raise
 
-        for _attempt in range(_COUNTER_CAS_ATTEMPTS):
+        for _ in range(_COUNTER_CAS_ATTEMPTS):
             entity = self._entity(kind, key)
+            if self._is_own_write(entity, attempt):
+                # This charge is already in the row; adding it again would
+                # bill the rider twice, or refuse a charge that fitted.
+                return int(total)
             if entity is None:
+                total = amount
                 try:
                     self._table.create_entity(_entity_for(amount, day, expires_at))
                     return int(amount)
@@ -741,6 +828,7 @@ class AzureTableSecurityStateBackend:
             updated = _entity_for(total, stored_day, stored_expiry)
             entity["Payload"] = updated["Payload"]
             entity["Consumed"] = False
+            entity["Attempt"] = attempt
             try:
                 from azure.core import MatchConditions
                 from azure.data.tables import UpdateMode
@@ -760,6 +848,7 @@ class AzureTableSecurityStateBackend:
         # the resource it was meant to pay for.
         raise SecurityStateUnavailable("quota counter is too contended to charge")
 
+    @_storage_faults_are_unavailable
     def delete(self, kind: str, key: str) -> bool:
         """Remove one row, addressed exactly as every other method addresses it.
 
@@ -815,6 +904,7 @@ class AzureTableSecurityStateBackend:
             return self._not_found(exc)
         return True
 
+    @_storage_faults_are_unavailable
     def iter_records(
         self, kind: str, *, limit: int
     ) -> list[tuple[str, dict[str, Any] | None]]:
@@ -857,6 +947,7 @@ class AzureTableSecurityStateBackend:
                 break
         return found
 
+    @_storage_faults_are_unavailable
     def verify_access(self, *, writable: bool) -> None:
         """Fail startup if the managed identity lacks required table access."""
         probe_key = hashlib.sha256(b"wattracker-cloud-auth-access-probe").hexdigest()
@@ -879,7 +970,7 @@ class AzureTableSecurityStateBackend:
             )
             next(iter(entities), None)
         except Exception as exc:
-            if self._not_found(exc):
+            if getattr(exc, "status_code", None) == 404:
                 raise RuntimeError("durable cloud security state table is missing") from exc
             raise
 
@@ -1965,7 +2056,7 @@ class EnrollmentRegistry:
     def _store_record(self, digest: bytes, record: _InvitationRecord) -> None:
         if self._backend is not None:
             if not self._backend.create("invitation", digest.hex(), _invitation_value(record)):
-                raise RuntimeError("invitation identifier collision")
+                raise SecurityStateUnavailable("invitation identifier collision")
             return
         if len(self._records) >= self._capacity:
             raise RuntimeError("invitation capacity is full")
@@ -2774,7 +2865,7 @@ class CredentialRegistry:
             raise RuntimeError("credential capacity is full")
         if self._backend is not None:
             if not self._backend.create("writer", digest.hex(), _writer_value(credential)):
-                raise RuntimeError("credential identifier collision")
+                raise SecurityStateUnavailable("credential identifier collision")
         self._writers[digest] = credential
 
     def _write_writer_locked(self, credential: WriterCredential) -> None:
@@ -3130,7 +3221,7 @@ class CredentialRegistry:
             if not self._backend.create(
                 "device", digest.hex(), _device_value(credential)
             ):
-                raise RuntimeError("credential identifier collision")
+                raise SecurityStateUnavailable("credential identifier collision")
         self._devices[digest] = credential
 
     def _write_device_locked(self, credential: DeviceCredential) -> None:
@@ -3803,12 +3894,14 @@ class CredentialRegistry:
     ) -> None:
         context_id_digest = self._context_digest(record.context.context_id)
         if len(self._contexts) >= self._context_capacity:
-            raise RuntimeError("context capacity is full")
+            # Retryable: contexts expire within minutes, and a 404 would count
+            # against a phone that did nothing wrong.
+            raise SecurityStateUnavailable("context capacity is full")
         if self._backend is not None:
             if not self._backend.create(
                 "context", token_digest.hex(), _context_value(record)
             ):
-                raise RuntimeError("context token collision")
+                raise SecurityStateUnavailable("context token collision")
             if not self._backend.create(
                 "context-index",
                 context_id_digest.hex(),
@@ -3822,7 +3915,7 @@ class CredentialRegistry:
                     "expires_at": float(record.expires_at),
                 },
             ):
-                raise RuntimeError("context identifier collision")
+                raise SecurityStateUnavailable("context identifier collision")
         self._contexts[token_digest] = record
         self._contexts_by_id[context_id_digest] = token_digest
 

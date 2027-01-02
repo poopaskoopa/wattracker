@@ -193,27 +193,164 @@ from the child environment first. The port is kernel-assigned, never the default
 backstop the real `~/.wattracker/wattracker.db` size and mtime are captured
 before the run and compared after; a mismatch fails the smoke test.
 
+## Automatic local updates
+
+`scripts/macos_auto_update.py` keeps a locally built, certificate-signed
+`Wattracker.app` up to date with `main`, so that a merged desktop change needs
+no manual rebuild. It is opt-in, per user, and for Apple silicon. It builds
+locally rather than installing the rolling preview because the preview is
+ad-hoc signed, which breaks the app's Keychain grants on every update.
+
+```sh
+# Once, from an up-to-date checkout of main. <sha> is the commit of main that
+# the app in /Applications was built from.
+/usr/bin/python3 scripts/macos_auto_update.py install --installed-commit <sha>
+
+/usr/bin/python3 scripts/macos_auto_update.py status
+/usr/bin/python3 scripts/macos_auto_update.py run-now     # check now; also retries a commit it gave up on
+/usr/bin/python3 scripts/macos_auto_update.py uninstall   # keeps the app and the database backups
+```
+
+`install` takes `--app` (default: the bundle in `/Applications`, under either
+capitalisation) and `--build-python` (default: uv's
+`cpython-3.12-macos-aarch64-none`; anything that is not native arm64 Python
+3.12+ is refused). Run it again to change either, or after replacing the app by
+hand, with the new `--installed-commit`.
+
+### What a run does
+
+A LaunchAgent (`com.wattracker.auto-update`) runs at login and every 30
+minutes. Each run:
+
+1. Fetches `main`, and nothing else, into its own clone. `main` must still
+   contain the installed commit.
+2. Stops if nothing under `wattracker/`, `packaging/` or `pyproject.toml`
+   changed since the installed commit. The cloud modules that the desktop app
+   cannot import are left out; a test recomputes the import graph.
+3. Asks GitHub's public API, without credentials, for the checks of that exact
+   commit. `tests` and `package-unsigned` must have succeeded, every other build
+   or test job must have finished without failing, and cancelled jobs are
+   fine. Deploy and monitoring jobs (`IGNORED_CHECKS`) are not considered.
+4. Waits if Wattracker is open, under whatever bundle name, or a server is
+   running from a checkout. It never quits either. Opening Wattracker during a
+   build stops the build within a few seconds. A build that finished but had to
+   wait is kept, checked again and used once Wattracker is closed.
+5. Runs `packaging/build-macos.sh` with a fixed environment and without the
+   test suite and the DMG. Signing and the smoke test stay; the smoke test
+   shows a second Wattracker icon in the Dock for a moment.
+6. Requires a valid signature, the same bundle ID and Team ID as the installed
+   app, arm64, and that the new app meets the installed app's designated
+   requirement, which is what the Keychain grant is bound to.
+7. If `SCHEMA_VERSION` differs, copies the live database to
+   `~/.wattracker/backups/auto-update-*.db` and checks the copy. It keeps its
+   own latest two and touches no other backup. A database newer than the commit,
+   or a commit whose `SCHEMA_VERSION` is not a plain number, stops the update.
+8. Takes the app's own `desktop.lock`, checks again that nothing is running and
+   that the database has not changed, and exchanges the two bundles in one
+   atomic step. If the installed result does not verify, it exchanges them back.
+   The new bundle is flushed to disk and the exchange recorded in `swap.json`
+   first, so after a power loss the next run finishes or undoes it, and the old
+   app always ends up in `previous/`.
+
+A failed build is tried three times per commit, at least one and then two hours
+apart. An update and a commit that cannot be installed each give one
+notification, and so does a standstill of three days, whatever its cause. If
+`state.json` or `config.json` is damaged, updates stop, a notification says so
+at most every three days, and `status` shows it. `install --installed-commit
+<sha>` repairs both.
+
+The updater does not update itself, because a broken copy could not repair
+itself. When `main` has a different version it says so once and `status` shows
+it; run `install` again from an up-to-date checkout. App updates go on meanwhile.
+
+Everything it owns is in `~/Library/Application Support/wattracker-updater/`:
+the clone, `state.json`, `updater.log`, `build.log` and `previous/`, which holds
+the one previous app. To go back to it, `uninstall` would delete it, so first
+quit Wattracker and copy it out:
+
+```sh
+ditto ~/Library/Application\ Support/wattracker-updater/previous/Wattracker.app.previous ~/Desktop/Wattracker.app
+```
+
+Then uninstall the updater, or it will install the newer commit again on the
+next desktop change, and replace the app in `/Applications` with the copy. If the
+newer version migrated the database, restore the matching backup as well: an
+older app refuses a newer database.
+
+### Trust
+
+Whatever reaches `main` with green checks runs on this Mac as this user, and so
+does whatever pip resolves for it: the dependencies are not hash-locked. That is
+what a manual build trusts too, but nobody looks first. `scripts/`, `packaging/`
+and `pyproject.toml` need owner review through `.github/CODEOWNERS`;
+`wattracker/` does not.
+
+- The agent runs a copy in the folder above (mode 0700), never a file in a
+  checkout, under `/usr/bin/python3 -I`, so a branch being worked on cannot
+  change it. Only `install` replaces that copy.
+- The repository URL and numeric ID are constants in the file. The user's git and
+  pip configuration, credential helpers and hooks are not used, redirects are
+  refused, and no request carries a credential or anything about the user.
+
+### If macOS refuses the exchange
+
+macOS can stop a background program from changing another app. The updater then
+says so, leaves the installed app alone and does not rebuild that commit. Allow
+`python3` under System Settings > Privacy & Security > App Management, then use
+`run-now`. That permission covers every script the system Python runs in the
+background, so give it only if it is needed.
+
 ## CI
 
-`.github/workflows/macos-release.yml` mirrors `windows-release.yml`: tag-push
-only, protected `macos-code-signing` environment, full test suite, wheel smoke,
-frozen build, sign, smoke the *signed* artifact, DMG + checksum, upload. It is
-hard-disabled with `if: ${{ false }}` for the same reason as every other
-GitHub-hosted job here: hosted minutes are exhausted, and macOS runners are
-billable on a private repo at a 10x multiplier. Actions itself is enabled - the
-constraint is billing, not access - so the real gate is a local
-`packaging/build-macos.sh`.
+`.github/workflows/macos-release.yml` runs on a `v*` tag push only, and is
+enabled. No desktop signing secret exists yet, so a tag pushed today would stop
+at the certificate import. It is three jobs, so that the code that builds the
+app is never on the same machine as the signing key (#575):
 
-A self-hosted runner is not billed, which is how the `Cloud` workflow's test
-job runs today. This one has not followed it because signing is the point of
-this workflow: it imports a Developer ID key into a keychain it creates and
-deletes, and a self-hosted runner would be doing that on the developer's own
-machine, next to the login keychain the script is written never to touch.
+| Job | Environment | Does |
+|---|---|---|
+| `build` | none, no secrets | tag, ancestry and version checks, dependency install, full test suite, wheel smoke, frozen build, smoke of the unsigned bundle |
+| `sign` | `macos-code-signing` | ancestry check, certificate import, sign and notarize the bundle, DMG, sign and notarize the DMG, checksum |
+| `verify` | none, no secrets | smoke the app taken out of the signed DMG, then publish the DMG as `wattracker-macos-signed` |
+
+`sign` installs nothing and never launches the app. The bundle reaches it as a
+tar archive, because `upload-artifact` drops executable bits and the symlinks a
+framework needs; the `build` smoke test runs a copy unpacked from that same
+archive. Artifacts named `internal-*` are hand-offs between jobs, not releases:
+the unsigned bundle, and the signed DMG before it has been smoke-tested. They
+expire after 7 days, so an approval that takes longer needs a fresh run.
+
+`build` and `sign` both refuse a tag whose commit is not an ancestor of
+`refs/remotes/origin/main` (in full: a tag named `origin/main` would shadow the
+short name), in `sign` before any step that names a secret. That check lives
+in the tagged commit's own copy of the workflow, so it stops a mistake rather
+than somebody tagging an altered workflow. The controls for that are repository
+settings, created 2026-12-25:
+
+- Environment `macos-code-signing` (and `windows-code-signing`, for the
+  disabled Windows workflow): the owner is the required reviewer, self-review is
+  allowed, administrators cannot bypass the protection rules, and the only
+  deployment policy is the tag pattern `v*`. No branch can deploy to either.
+- Tag ruleset "Desktop release tag policy" (id 30497980), active on
+  `refs/tags/v*`: only the repository Admin role can create, move or delete
+  such a tag.
+
+`packaging/` and `pyproject.toml` need owner review through
+`.github/CODEOWNERS`. The preview publisher is unaffected: its tags are
+`preview-*`.
+
+Do not move the `sign` job to a self-hosted runner: it imports a Developer ID
+key into a keychain it creates and deletes, and on a developer's own machine
+that would happen next to the login keychain the script is written never to
+touch.
 
 The Developer ID key is imported in the workflow rather than in
 `sign-macos.sh`, into a dedicated keychain created and deleted on the runner.
 Locally the identity already lives in the developer's login keychain and the
-script must not touch it. Configure:
+script must not touch it. The `.p12` is written with a 077 umask and removed by
+a trap however the import ends, and the keychain's path is exported before the
+keychain is created, so the cleanup step deletes it after a failed import too.
+Configure, on the `macos-code-signing` environment and not on the repository:
 
 - secrets `WATTRACKER_MACOS_SIGNING_P12_B64` and
   `WATTRACKER_MACOS_SIGNING_P12_PASSWORD`;
@@ -237,9 +374,9 @@ notarized, and still uploaded as `wattracker-macos-signed`; the end-of-step
 check fails the signing step on any such regression, so the checksum and
 upload steps never run.
 
-Secrets are scoped to the steps that need them: checkout, dependency
-installation, tests, the frozen build, the smoke test, DMG staging, the
-checksum and upload never see them.
+Within the `sign` job, secrets are scoped to the steps that need them: checkout,
+the hand-off, DMG staging, the checksum and upload never see them. Dependency
+installation, tests, the frozen build and the smoke tests are in other jobs.
 
 **Residual, and it is not fixable in shell:** `security import` accepts the p12
 passphrase only through `-P` - its only alternative is an interactive GUI
@@ -275,6 +412,12 @@ and *was* fixable, has been moved off argv entirely.
   macOS; on an older release without that flag the LaunchServices half of the
   smoke test would run against the real `HOME`, which is why it must never be
   weakened into a non-isolated fallback.
-- Like the Windows workflow, GitHub-authored actions are referenced by moving
-  major tags rather than pinned commit SHAs. That residual supply-chain risk
-  should be closed before any production release.
+- **The three-job release has never run on a real tag.** The hand-off, the
+  ancestry check and the certificate import's cleanup are exercised by
+  `tests/test_desktop_signing_boundary.py` with fake tools; the environment
+  approval, the artifact transfer and everything Apple's side does are not.
+- Python dependencies in the `build` job are not hash-locked.
+- **The automatic updater has not replaced an app in `/Applications` yet.** Its
+  tests use temporary folders and fakes for codesign and launchd. Whether macOS
+  asks for App Management on the first exchange, and whether signing works from
+  the LaunchAgent without a Keychain prompt, will show on its first real run.

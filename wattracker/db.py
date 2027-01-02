@@ -1130,8 +1130,13 @@ def read_only_uri(path: str) -> str:
 
 
 def connect(
-    path: Optional[str] = None, *, read_only: bool = False
+    path: Optional[str] = None, *, read_only: bool = False, durable: bool = False,
 ) -> sqlite3.Connection:
+    """Open the database.
+
+    ``durable`` commits survive a power loss once ``commit()`` returns. Use it
+    when something outside the database is changed on the strength of the write.
+    """
     target = path or db_path()
     if read_only:
         conn = sqlite3.connect(read_only_uri(target), uri=True, timeout=10)
@@ -1150,6 +1155,13 @@ def connect(
     if not read_only:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # A checkpoint by any connection may retire the log that made a durable
+        # commit safe, so it has to reach the disk too. macOS only: elsewhere
+        # an ordinary sync already does, and both PRAGMAs change nothing.
+        conn.execute("PRAGMA checkpoint_fullfsync=ON")
+        if durable:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA fullfsync=ON")
     return conn
 
 
@@ -1407,7 +1419,8 @@ def get_cloud_sync_state(
 
 
 def save_cloud_sync_state(
-    user_id: int, updates: dict, path: Optional[str] = None,
+    user_id: int, updates: dict, path: Optional[str] = None, *,
+    durable: bool = False,
 ) -> dict:
     """Atomically update non-secret cloud control state for one local user."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
@@ -1421,8 +1434,12 @@ def save_cloud_sync_state(
     }
     if not set(updates) <= allowed:
         raise ValueError("unknown cloud sync state field")
-    conn = connect(path)
+    conn = connect(path, durable=durable)
     try:
+        # Every column is written back below, so take the write lock before
+        # reading: otherwise a concurrent update to another field is undone.
+        # An error leaves by closing the connection, which rolls back.
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT 1 FROM users WHERE id = ?", (user_id,)
         ).fetchone()
@@ -1490,6 +1507,30 @@ def save_cloud_sync_state(
     finally:
         conn.close()
     return current
+
+
+def restore_cloud_endpoints(
+    user_id: int, read_endpoint: Optional[str], sync_endpoint: Optional[str],
+    path: Optional[str] = None,
+) -> bool:
+    """Put back the endpoints an unfinished enrollment cleared, if still absent.
+
+    One conditional statement, so endpoints that a completed enrollment stored
+    in the meantime are never replaced by older ones.
+    """
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
+        raise ValueError("user_id must be positive")
+    conn = connect(path, durable=True)
+    try:
+        updated = conn.execute(
+            "UPDATE cloud_sync_state SET read_endpoint = ?, sync_endpoint = ? "
+            "WHERE user_id = ? AND read_endpoint IS NULL AND sync_endpoint IS NULL",
+            (read_endpoint, sync_endpoint, user_id),
+        ).rowcount
+        conn.commit()
+        return updated == 1
+    finally:
+        conn.close()
 
 
 def enabled_cloud_sync_users(path: Optional[str] = None) -> list[dict]:
@@ -2235,16 +2276,30 @@ POWER_CORRECTION_MAX_SAMPLES = 3600
 POWER_CORRECTION_REASON_MAX_LENGTH = 500
 
 
-def list_activities(user_id: int, path: Optional[str] = None) -> List[dict]:
+def list_activities(
+    user_id: int,
+    path: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[dict]:
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be >= 1")
     conn = connect(path)
     try:
         rows = conn.execute(
             f"SELECT {_ACTIVITY_SUMMARY_COLUMNS} FROM activities "
             f"WHERE user_id = ? AND {_NOT_DUPLICATE} "
-            "ORDER BY start_time DESC",
+            "ORDER BY start_time DESC, id DESC",
             (user_id,),
         ).fetchall()
-        return [_row_summary(r) for r in _visible_rows(conn, user_id, rows)]
+        visible = _visible_rows(conn, user_id, rows)
+        if offset:
+            visible = visible[offset:]
+        if limit is not None:
+            visible = visible[:limit]
+        return [_row_summary(r) for r in visible]
     finally:
         conn.close()
 
@@ -2365,7 +2420,7 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
     conn = connect(path)
     try:
         rows = conn.execute(
-            "SELECT id, streams FROM activities "
+            "SELECT id, start_time, streams FROM activities "
             f"WHERE user_id = ? AND start_time >= ? AND {_NOT_DUPLICATE} "
             "ORDER BY start_time",
             (user_id, cutoff),
@@ -2373,7 +2428,6 @@ def recent_power_streams(user_id: int, days: int = 90, path: Optional[str] = Non
         out: List[List[float]] = []
         rows = _visible_rows(conn, user_id, rows)
         ranges = _correction_ranges(conn, user_id, [int(r["id"]) for r in rows])
-        rows = _visible_rows(conn, user_id, rows)
         for r in rows:
             streams = _effective_streams(
                 r["streams"], ranges.get(int(r["id"]), [])

@@ -317,9 +317,10 @@ class _AnsweringSession:
         self.devices = devices
         self.errors = errors or []
         self.ble_sink = None
+        self.prepares = False
         self.calls = []
 
-    async def call(self, method, params=None, *, timeout=None):
+    async def call(self, method, params=None, *, timeout=None, on_late=None):
         self.calls.append((method, params or {}))
         return {"devices": self.devices, "errors": self.errors}
 
@@ -432,7 +433,9 @@ class _SplitRolesRadio:
     async def scan(self, timeout=5.0, attempts=2):
         return []
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, cancelled=None, abandoned=None
+    ):
         return {
             "trainer": None,
             "power_source": self.pedals,

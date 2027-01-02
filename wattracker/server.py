@@ -16,7 +16,7 @@ import time as _time
 import urllib.parse as _url
 import zipfile
 from contextlib import asynccontextmanager, closing
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi import WebSocketDisconnect
@@ -52,6 +52,7 @@ from . import (
     power_corrections,
     races,
     ramp_test as ramp_test_mod,
+    transfergate,
 )
 from .analysis import activity_cache, pipeline, power_profile, zones
 from .backend import (
@@ -159,6 +160,8 @@ _log = logging.getLogger(__name__)
 # verbatim as JSON by GET /api/scan/status.
 _scan_lock = threading.Lock()
 _scan_status: dict = {}
+# Users whose running scan is to be followed by another. Under _scan_lock.
+_scan_again: "set[int]" = set()
 # Every rescan thread currently running, so shutdown can wait them out (see
 # wait_for_scans). Guarded by _scan_lock, like the status dict beside it.
 _scan_threads: "set[threading.Thread]" = set()
@@ -190,6 +193,13 @@ class _DesktopCloudSyncUnavailable:
     def request_sync(self, user_id):
         del user_id
 
+    def sync_unfinished(self):
+        return frozenset()
+
+    def sync_failed(self, user_ids):
+        del user_ids
+        return False
+
     def start(self):
         return None
 
@@ -206,7 +216,11 @@ class _DesktopCloudSyncUnavailable:
 
 try:
     from .cloud.credentials import CloudCredentialUnavailable
-    from .cloud.desktop_sync import CloudDependencyUnavailable, DesktopCloudSync
+    from .cloud.desktop_sync import (
+        CloudDependencyUnavailable,
+        CloudInstallationUnavailable,
+        DesktopCloudSync,
+    )
 except ImportError:
     # The adapter is supplied by the cloud integration branch when available;
     # keeping this fallback makes the local app byte-compatible and offline.
@@ -214,6 +228,9 @@ except ImportError:
         pass
 
     class CloudDependencyUnavailable(RuntimeError):
+        pass
+
+    class CloudInstallationUnavailable(RuntimeError):
         pass
 
     DesktopCloudSync = _DesktopCloudSyncUnavailable
@@ -269,6 +286,7 @@ def reset_scan_status() -> None:
     """
     with _scan_lock:
         _scan_status.clear()
+        _scan_again.clear()
 
 
 def _scan_status_snapshot(user_id: Optional[int]) -> Optional[dict]:
@@ -277,16 +295,49 @@ def _scan_status_snapshot(user_id: Optional[int]) -> Optional[dict]:
         return dict(st) if st else None
 
 
-def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
+def _finished_scan_statuses() -> "dict[int, dict]":
+    """The status rows of scans that are over, by user, as live objects."""
+    with _scan_lock:
+        return {uid: st for uid, st in _scan_status.items()
+                if not st.get("running")}
+
+
+def _settle_scan_statuses(before: "dict[int, dict]", scans: "dict[int, dict]") -> None:
+    """Replace an earlier scan's failure once the sweep has got through.
+
+    ``before`` was taken as the sweep began. Every interactive scan installs a
+    new status row, so a row that is still the same object belongs to a scan
+    older than the sweep, and anything newer is left alone.
+    """
+    with _scan_lock:
+        for uid, result in scans.items():
+            st = _scan_status.get(uid)
+            if (st is None or st is not before.get(uid)
+                    or result.get("incomplete") or result.get("deferred")
+                    or not result.get("exists")):
+                continue
+            if st.get("error") or st.get("unread"):
+                st.update(error=None, incomplete=False, **{
+                    key: result.get(key, 0) for key in
+                    ("found", "imported", "skipped", "not_offered", "unread")
+                })
+
+
+def _start_user_scan(
+    user_id: int, directory: Optional[str], again: bool = False
+) -> Optional[dict]:
     """Begin an interactive rescan in a daemon thread.
 
     Returns None if a scan is already running for this user (caller should
     respond 409 with the current status); otherwise seeds and returns the fresh
-    running status.
+    running status. With ``again``, a scan already running is followed by one
+    more, however many times that is asked for.
     """
     with _scan_lock:
         cur = _scan_status.get(user_id)
         if cur and cur.get("running"):
+            if again:
+                _scan_again.add(user_id)
             return None
         status = {
             "running": True,
@@ -296,6 +347,12 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
             "imported": 0,
             "skipped": 0,
             "not_offered": 0,
+            "unread": 0,
+            "incomplete": False,
+            # The files are waiting for a ride in progress to end; ``notice``
+            # says so in words. Not an error: the rest is scanned by itself.
+            "deferred": False,
+            "notice": None,
             "error": None,
             "finished_at": None,
             "ftp_estimate": None,
@@ -320,6 +377,11 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                     imported=result.get("imported", 0),
                     skipped=result.get("skipped", 0),
                     not_offered=result.get("not_offered", 0),
+                    incomplete=bool(result.get("incomplete")),
+                    deferred=bool(result.get("deferred")),
+                    notice=(
+                        _SCAN_DEFERRED if result.get("deferred") else None
+                    ),
                     directory=d,
                     exists=bool(result.get("exists")),
                     ftp_estimate=(
@@ -327,6 +389,13 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                         if result.get("imported", 0) else None
                     ),
                 )
+                if result.get("incomplete"):
+                    st = _scan_status[user_id]
+                    st["error"] = _SCAN_INCOMPLETE.format(
+                        stopped_at=result.get("stopped_at"),
+                        found=st["found"], total=st["total"],
+                        imported=st["imported"],
+                    )
         except Exception as exc:  # surface, don't crash the daemon thread
             with _scan_lock:
                 _scan_status[user_id]["error"] = str(exc)
@@ -342,6 +411,10 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
                 st["finished_at"] = utc_now().isoformat(
                     timespec="seconds"
                 )
+                again = user_id in _scan_again
+                _scan_again.discard(user_id)
+            if again:
+                _start_user_scan(user_id, directory=None)
 
     thread = threading.Thread(
         target=_run, daemon=True, name=f"wattracker-scan-{user_id}"
@@ -352,6 +425,20 @@ def _start_user_scan(user_id: int, directory: Optional[str]) -> Optional[dict]:
         _scan_threads.add(thread)
     thread.start()
     return snapshot
+
+
+def _resume_deferred_scan(user_id: int) -> None:
+    """Run the scan a ride held up, now that the ride is over.
+
+    Whatever asked for it, and however often: one scan of the rider's saved
+    folder finds everything. The scan that was refused may still be finishing
+    its work on what it did import, and then this one follows it.
+    """
+    _log.info("the ride is over; running user %s's deferred scan", user_id)
+    _start_user_scan(user_id, directory=None, again=True)
+
+
+transfergate.set_resume_hook(_resume_deferred_scan)
 
 
 # The shortest gap between two pieces of work nobody asked for. The connector
@@ -482,8 +569,12 @@ def _start_auto_scan(user_id: int, reason: str) -> bool:
     """Start a scan the rider did not ask for. True if one actually started.
 
     False is not a refusal to do the work, only a refusal to do it NOW: both
-    ways of saying no hand it to _defer_auto_scan instead.
+    ways of saying no hand it to _defer_auto_scan instead. During a ride it is
+    transfergate that remembers the request and answers it when the ride ends.
     """
+    if transfergate.defer_if_recording(user_id):
+        _log.debug("%s for user %s: waiting for the ride to end", reason, user_id)
+        return False
     if not _claim_auto_slot("scan", user_id, AUTO_SCAN_MIN_INTERVAL_S):
         _defer_auto_scan(user_id, reason)
         return False
@@ -553,7 +644,9 @@ def run_daily_maintenance() -> dict:
     export sync. Each stage is fault-isolated per user. Nothing here changes
     anyone's FTP.
     """
+    statuses = _finished_scan_statuses()
     totals = importer.run_auto_scan()
+    _settle_scan_statuses(statuses, totals.pop("scans", {}))
     totals["adapted"] = 0
     totals["races"] = 0
     totals["race_skipped"] = 0
@@ -1001,6 +1094,16 @@ MAX_ONBOARDING_UPLOAD_FILES = 200
 # template and the wizard keep a stable pair of names to import.
 ONBOARDING_WEIGHT_MIN_KG = WEIGHT_INPUT_MIN_KG
 ONBOARDING_WEIGHT_MAX_KG = WEIGHT_INPUT_MAX_KG
+_SCAN_INCOMPLETE = (
+    "the connector stopped responding while reading {stopped_at}, after "
+    "{found} of {total} files ({imported} imported). Check that the wattracker "
+    "connector is running on the machine where Zwift is installed, then scan "
+    "again: the other files are tried before this one."
+)
+_SCAN_DEFERRED = (
+    "a ride is being recorded, and reading activity files now could cost it "
+    "samples. The scan will run by itself when the ride ends."
+)
 # Said when the connector goes away mid-wizard. Matches the wording
 # RemoteBackend.validate_dir uses for the same condition, so a rider who
 # retries does not get two different accounts of one problem.
@@ -1652,6 +1755,105 @@ def _feed_base_url(request: Request) -> str:
     return str(request.base_url)
 
 
+class _PageClosed(Exception):
+    """The ride page went away before its ride had started."""
+
+
+class _RideStopped(Exception):
+    """The rider pressed stop before the ride had started."""
+
+
+# How much of what a ride page sends is kept until the ride reads it. A page
+# sends one message a key press; only a broken one gets near this.
+_MAX_RIDE_ACTIONS = 100
+
+# How long a connector's trainer may take to accept its last target and a stop.
+_TRAINER_STOP_WAIT_S = 10.0
+
+
+class _RidePage:
+    """What the ride page sends, listened to from before the ride starts.
+
+    A ride can wait a long time for its connector, and a page that was closed
+    or stopped meanwhile is only noticed by someone reading its socket. What it
+    sends is kept in ``actions`` for the ride loop, in order. Past
+    ``_MAX_RIDE_ACTIONS`` it is dropped, except a stop or the socket's end.
+    """
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self._websocket = websocket
+        # Closed or stopped, or the ride was cancelled. Never cleared.
+        self._over = asyncio.Event()
+        self._closed = False
+        self._stopped = False
+        self._reader: Optional[asyncio.Task] = None
+        self.actions: asyncio.Queue = asyncio.Queue()
+
+    def listen(self) -> None:
+        if callable(getattr(self._websocket, "receive_json", None)):
+            self._reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                self._keep(await self._websocket.receive_json())
+        except BaseException as exc:
+            self.actions.put_nowait(exc)
+            self._closed = True
+            self._over.set()
+
+    def _keep(self, message) -> None:
+        if isinstance(message, dict) and message.get("action") == "stop":
+            if not self._stopped:
+                self._stopped = True
+                self._over.set()
+                self.actions.put_nowait(message)
+        elif self.actions.qsize() < _MAX_RIDE_ACTIONS:
+            self.actions.put_nowait(message)
+
+    def check(self) -> None:
+        """Raise if the ride is not to start after all."""
+        if self._closed:
+            raise _PageClosed
+        if self._stopped:
+            raise _RideStopped
+
+    def is_over(self) -> bool:
+        """Whether ``unless_over`` has dropped its work, or is about to.
+
+        For work that can outlive being cancelled to ask before it does
+        anything that must not happen any more.
+        """
+        return self._over.is_set()
+
+    async def unless_over(self, work):
+        """``await work``, or drop it and raise once ``check`` would."""
+        task = asyncio.ensure_future(work)
+        over = asyncio.ensure_future(self._over.wait())
+        try:
+            await asyncio.wait(
+                {task, over}, return_when=asyncio.FIRST_COMPLETED
+            )
+            self.check()
+            return task.result()
+        except asyncio.CancelledError:
+            self._over.set()
+            raise
+        finally:
+            for pending in (task, over):
+                pending.cancel()
+            await asyncio.gather(task, over, return_exceptions=True)
+
+    async def stop_listening(self) -> None:
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.cancel()
+            try:
+                await reader
+            except BaseException:
+                pass
+
+
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1714,6 +1916,9 @@ def create_app() -> FastAPI:
     # Pairing codes are bearer secrets. Keep them server-side, scoped to the
     # authenticated user, instead of placing them in the signed session cookie.
     app.state.cloud_pairings = {}
+    # Guards every access to the codes above.  Innermost, and held only for
+    # that: never while calling the cloud, the keyring or the database.
+    app.state.cloud_pairings_lock = threading.Lock()
     # In-process brute-force throttle for /login (per lowercased username).
     app.state.login_throttle = auth.LoginThrottle()
     # Hard ceiling on concurrent scrypt hashes (~128 MiB each). Shared by
@@ -1757,8 +1962,13 @@ def create_app() -> FastAPI:
         secret_key=config.session_secret(),
         session_cookie="wattracker_session",
         same_site="lax",
-        # same_site="lax" is the CSRF control and holds regardless: a
-        # cross-site POST carries no cookie at all. Secure is separate - it
+        # same_site="lax" is the CSRF control against other SITES and holds
+        # regardless: a cross-site POST carries no cookie at all. It does NOT
+        # cover a same-site, cross-ORIGIN page (http://localhost:3000 is the
+        # same site as http://localhost:8000, so its form post carries this
+        # cookie); _same_origin_or_absent on each state-changing route is what
+        # refuses that, and a route without it is open to such a page.
+        # Secure is separate - it
         # keeps the cookie off a plain-http hop - and defaults off because
         # this app speaks http. Turn it on the moment TLS is terminated in
         # front, or the cookie is readable by anyone on the same network.
@@ -2329,6 +2539,13 @@ def create_app() -> FastAPI:
                                  "exists": False, "fit_count": 0}, status_code=400)
         try:
             listing = get_backend(uid).list_activities(clean)
+        except transfergate.TransferDeferred:
+            # Saved first: the scan that follows the ride reads this folder.
+            db.save_user_settings(uid, {"activities_dir": clean})
+            return JSONResponse(
+                {"error": f"Scan deferred: {_SCAN_DEFERRED}", "deferred": True},
+                status_code=409,
+            )
         except BackendUnavailable:
             # The connector answered validate_dir and dropped before this one.
             return JSONResponse(
@@ -2817,6 +3034,8 @@ def create_app() -> FastAPI:
         action: str = Form("save"),
         confirm_low_ftp: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if action == "reset":
             # Owner decision (#540 revision 8): there is no FTP reset. A rider
@@ -2880,6 +3099,8 @@ def create_app() -> FastAPI:
         does not immediately come back. A suggestion the input policy refuses
         is recorded as rejected rather than falsely accepted.
         """
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         target = (
             next_path if next_path in ("/", "/settings", "/profile") else "/settings"
@@ -3005,6 +3226,8 @@ def create_app() -> FastAPI:
         hr_max: str = Form(""),
         hr_action: str = Form("save"),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         # ``hr_action``, not ``action``: see /ftp-suggestion.
         if hr_action == "reset":
@@ -3194,6 +3417,11 @@ def create_app() -> FastAPI:
             "connector '%s' uploaded a buffered ride -> activity %s",
             device["label"], activity_id,
         )
+        # It uploads a ride only once it has stopped recording it. Asked of the
+        # attached machine only: another one's old ride says nothing about it.
+        attached = connectorhub.get(device["user_id"])
+        if attached is None or attached.device_id == device["device_id"]:
+            transfergate.connector_finished(device["user_id"])
         # activity_id is None when the ride is already stored - the connector
         # retries until it gets an answer, so a duplicate upload must read as
         # success rather than driving another retry.
@@ -3397,6 +3625,8 @@ def create_app() -> FastAPI:
         rider agreed to replace the FTP they were shown, not whatever is
         there by the time the answer arrives.
         """
+        if not _same_origin_or_absent(request):
+            return JSONResponse({"error": "Cross-origin request rejected."}, status_code=403)
         uid = _uid(request)
         # Read before anything the decision below rests on: the write is a
         # compare-and-set against it.
@@ -4693,6 +4923,10 @@ def create_app() -> FastAPI:
         rpe: int = Form(...),
         next_path: str = Form("/"),
     ):
+        # A rating is evidence for the weekly FTP check, so a cross-origin form
+        # post here could sway the FTP that check suggests.
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         if rpe < 1 or rpe > 10:
             return JSONResponse({"error": "rpe must be between 1 and 10"}, status_code=400)
@@ -5038,8 +5272,59 @@ def create_app() -> FastAPI:
         status.setdefault("devices", [])
         return status
 
+    def _is_current_installation(installation, cloud_sync: dict) -> bool:
+        """Whether a pairing code would join the installation enrolled now.
+
+        A phone that joins a replaced installation could be neither listed nor
+        revoked from this desktop, so an unknown installation counts as no.
+        """
+        return (
+            isinstance(installation, str)
+            and bool(installation)
+            and installation == cloud_sync.get("installation")
+        )
+
+    # A request can finish after another one has replaced the installation and
+    # cached a code for the new one.  So nothing below changes a rider's code
+    # without comparing it, under the lock, with what the caller meant.
+    def _cached_pairing(uid: int) -> Optional[dict]:
+        with app.state.cloud_pairings_lock:
+            return app.state.cloud_pairings.get(uid)
+
+    def _replace_pairing(
+        uid: int, expected: Optional[dict], pairing: Optional[dict],
+    ) -> bool:
+        """Store ``pairing``, or drop on None, if ``expected`` is still cached.
+
+        False means to look again.  A code that the same installation minted
+        after ``pairing`` is kept, and there is then nothing left to store.
+        """
+        with app.state.cloud_pairings_lock:
+            cached = app.state.cloud_pairings.get(uid)
+            if (
+                cached is not None
+                and pairing is not None
+                and cached["installation"] == pairing["installation"]
+                and cached["sequence"] > pairing["sequence"]
+            ):
+                return True
+            if cached is not expected:
+                return False
+            app.state.cloud_pairings.pop(uid, None)
+            if pairing is not None:
+                app.state.cloud_pairings[uid] = pairing
+            return True
+
+    def _forget_pairing(uid: int, field: str, value: Optional[str]) -> None:
+        """Drop the rider's code if its ``field`` names this installation."""
+        with app.state.cloud_pairings_lock:
+            pairing = app.state.cloud_pairings.get(uid)
+            if pairing is not None and value and pairing.get(field) == value:
+                app.state.cloud_pairings.pop(uid)
+
     def _settings_ctx(request: Request, uid: int, saved: bool,
                       cred_message: Optional[str] = None,
+                      cred_note: Optional[str] = None,
                       backup_message: Optional[str] = None,
                       dir_message: Optional[str] = None,
                       calendar_message: Optional[str] = None,
@@ -5078,7 +5363,8 @@ def create_app() -> FastAPI:
             llm_endpoint_display, llm_custom_url_display = (
                 "custom", llm_endpoint_raw,
             )
-        pairing = app.state.cloud_pairings.get(uid)
+        # Read before the status, so a code found stale below stays stale.
+        pairing = cached_pairing = _cached_pairing(uid)
         now = _time.time()
         cloud_sync = _cloud_status(uid)
         cloud_sync["last_success_display"] = _format_cloud_last_success(
@@ -5086,6 +5372,7 @@ def create_app() -> FastAPI:
         )
         if not (
             isinstance(pairing, dict)
+            and _is_current_installation(pairing.get("installation"), cloud_sync)
             and isinstance(pairing.get("code"), str)
             and pairing["code"]
             and isinstance(pairing.get("expires_at"), (int, float))
@@ -5093,7 +5380,7 @@ def create_app() -> FastAPI:
             and _math.isfinite(pairing["expires_at"])
             and pairing["expires_at"] > now
         ):
-            app.state.cloud_pairings.pop(uid, None)
+            _replace_pairing(uid, cached_pairing, None)
             pairing = None
         elif pairing is not None:
             pairing = {
@@ -5137,6 +5424,10 @@ def create_app() -> FastAPI:
             cloud_message=cloud_message,
             cloud_sync=cloud_sync,
             cloud_wipe_enabled=config.desktop_cloud_wipe_enabled(),
+            cloud_wipe_host=(
+                _url.urlparse(cloud_sync["read_endpoint"]).netloc
+                if cloud_sync.get("installation_reference") else None
+            ),
             cloud_pairing=pairing,
             cloud_pairing_qr=(
                 pairing_qr_svg(pairing_code)
@@ -5195,6 +5486,7 @@ def create_app() -> FastAPI:
             zwift_creds_saved=credstore.credentials_saved(uid),
             zwift_cred_backend=credstore.storage_backend(),
             cred_message=cred_message,
+            cred_note=cred_note,
             backups=backup.list_backups(),
             backup_message=backup_message,
             dir_message=dir_message,
@@ -5283,6 +5575,14 @@ def create_app() -> FastAPI:
             request.session["cloud_message"] = message
         return RedirectResponse("/settings", status_code=303)
 
+    def _refresh_cloud_devices(sync, uid: int) -> None:
+        # Its failure must not change what the page says about the operation
+        # that has already completed.
+        try:
+            sync.list_devices(uid)
+        except Exception:
+            _log.debug("cloud device list refresh failed")
+
     @app.post("/settings/cloud")
     def settings_cloud(request: Request, enabled: str = Form(""),
                        read_endpoint: str = Form(""),
@@ -5311,6 +5611,9 @@ def create_app() -> FastAPI:
                 if not read_endpoint:
                     raise ValueError("Enter the cloud read endpoint with the invitation.")
                 sync.enroll(uid, read_endpoint, invitation.strip())
+                # The replaced installation's code only: this may run late, and
+                # Settings never shows a code of any other old installation.
+                _forget_pairing(uid, "installation", stored.get("installation"))
             # Enrollment must succeed before enabling sync.
             if requested_enabled:
                 sync.set_enabled(uid, True)
@@ -5321,6 +5624,8 @@ def create_app() -> FastAPI:
             )
         except CloudCredentialUnavailable:
             message = "OS secure credential storage is unavailable."
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except ValueError:
             message = "Enter a valid HTTPS cloud endpoint and invitation."
         except Exception:
@@ -5352,6 +5657,7 @@ def create_app() -> FastAPI:
             result = sync.mint_pairing_code(uid)
             code = result.get("pairing_code") or result.get("code")
             expires_at = result.get("expires_at")
+            installation = result.get("installation")
             if not (
                 isinstance(code, str)
                 and code
@@ -5361,10 +5667,24 @@ def create_app() -> FastAPI:
                 and expires_at > _time.time()
             ):
                 raise ValueError("invalid pairing response")
-            app.state.cloud_pairings[uid] = {
-                "code": code,
-                "expires_at": float(expires_at),
-            }
+            while True:
+                # In this order, a code cached for a newer installation after
+                # the check makes the store fail, and is then checked against.
+                cached = _cached_pairing(uid)
+                cloud_sync = _cloud_status(uid)
+                if not _is_current_installation(installation, cloud_sync):
+                    raise ValueError("pairing code for a replaced installation")
+                if _replace_pairing(uid, cached, {
+                    "code": code,
+                    "expires_at": float(expires_at),
+                    "installation": installation,
+                    "sequence": result["sequence"],
+                    # How a wipe names the same installation.
+                    "installation_reference": cloud_sync.get("installation_reference"),
+                }):
+                    break
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except Exception:
             message = "A pairing code could not be generated right now."
         return _cloud_settings_redirect(request, message)
@@ -5379,6 +5699,8 @@ def create_app() -> FastAPI:
         message = None
         try:
             getattr(app.state, "cloud_sync").list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            message = str(exc)
         except Exception:
             message = "Paired devices could not be loaded right now."
         return _cloud_settings_redirect(request, message)
@@ -5393,9 +5715,11 @@ def create_app() -> FastAPI:
         sync = getattr(app.state, "cloud_sync")
         try:
             revoked = sync.revoke_device(uid, credential_id)
-            sync.list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             revoked = False
+        _refresh_cloud_devices(sync, uid)
         message = (
             "Paired device revoked."
             if revoked else "Paired device could not be revoked. Try again."
@@ -5416,9 +5740,11 @@ def create_app() -> FastAPI:
         sync = getattr(app.state, "cloud_sync")
         try:
             changed = sync.set_device_capabilities(uid, credential_id, annotate == "true")
-            sync.list_devices(uid)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             changed = False
+        _refresh_cloud_devices(sync, uid)
         message = (
             "Paired device permissions updated." if changed
             else "Paired device permissions could not be updated. Try again."
@@ -5427,7 +5753,8 @@ def create_app() -> FastAPI:
 
     @app.post("/settings/cloud/wipe")
     def settings_cloud_wipe(
-        request: Request, confirmation: str = Form("")
+        request: Request, confirmation: str = Form(""),
+        installation: str = Form(""),
     ):
         if not _same_origin_or_absent(request):
             return PlainTextResponse("Origin not allowed", status_code=403)
@@ -5445,9 +5772,16 @@ def create_app() -> FastAPI:
             )
         sync = getattr(app.state, "cloud_sync", None)
         try:
-            result = sync.wipe_cloud_data(uid)
+            # What the rider's page showed.  Never filled in here: without it
+            # there is no telling which installation the rider meant.
+            result = sync.wipe_cloud_data(uid, installation)
+        except CloudInstallationUnavailable as exc:
+            return _cloud_settings_redirect(request, str(exc))
         except Exception:
             result = None
+        # Even an unconfirmed wipe may have reached the cloud.  A code of an
+        # installation enrolled since then is not affected by it.
+        _forget_pairing(uid, "installation_reference", installation)
         if result is True:
             message = "Cloud data permanently deleted."
         elif result is False:
@@ -5481,6 +5815,8 @@ def create_app() -> FastAPI:
         api_key: str = Form(""),
         anthropic_api_key: str = Form(""),
     ):
+        if not _same_origin_or_absent(request):
+            return PlainTextResponse("Origin not allowed", status_code=403)
         uid = _uid(request)
         # The FTP state this form was rendered from. A form without one (a tab
         # opened before the field existed, a script) cannot say whether its FTP
@@ -5497,9 +5833,16 @@ def create_app() -> FastAPI:
         ftp_rejected = False
         # An untouched field is not an FTP entry at all, whatever the FTP has
         # become since the page was opened.
-        if (ftp or "").strip() and not (
-            form_version is not None and _ftp_field_untouched(ftp_original, ftp)
-        ):
+        if form_version is not None and _ftp_field_untouched(ftp_original, ftp):
+            # It writes nothing, but a stored value no FTP can take (an older
+            # install could hold one) is still named, so the rider learns why
+            # it is not used (#601).
+            stored = _ftp_field_value(db.get_user_settings(uid).get("ftp"))
+            if _ftp_field_untouched(stored, ftp):
+                parsed = parse_ftp_input(stored, confirmed=True)
+                if parsed.error:
+                    ftp_message = "FTP not saved. " + parsed.error
+        elif (ftp or "").strip():
             parsed = parse_ftp_input(ftp, confirmed=_checked(confirm_low_ftp))
             ftp_value = parsed.watts
             if parsed.error:
@@ -5709,11 +6052,26 @@ def create_app() -> FastAPI:
                 api_key=key_val or None,
                 clear_model=clear_model,
             )
-        # Zwift account credentials: only saved when both fields are supplied;
-        # the password is never redisplayed. Saving re-arms authenticated
-        # race fetching after a previous login failure.
+        # Zwift account credentials: optional, and only saved when both fields
+        # are supplied; the password is never redisplayed. Saving re-arms
+        # authenticated race fetching after a previous login failure.
+        #
+        # The page prefills the stored email but never the password, so a save
+        # that has nothing to do with Zwift posts the stored email and a blank
+        # password. That is "keep", not a half-typed login: reporting it as a
+        # rejection told the rider on every save that something was refused
+        # until they retyped their Zwift password (#601). A half-typed login
+        # that IS new is mentioned, but as a note rather than an alert, because
+        # an optional login left incomplete is not a failed save.
         cred_message = None
-        if zwift_email.strip() and zwift_password:
+        cred_note = None
+        new_email = zwift_email.strip()
+        if new_email and zwift_password and "@" not in new_email:
+            # The field is type=text so that it cannot block the whole form in
+            # the browser; the shape check lives here instead.
+            cred_message = ("Zwift credentials NOT saved - the Zwift email "
+                            "must be an email address.")
+        elif new_email and zwift_password:
             try:
                 backend = credstore.save_zwift_credentials(
                     uid, zwift_email, zwift_password
@@ -5726,12 +6084,17 @@ def create_app() -> FastAPI:
             else:
                 db.clear_race_auth_failure(uid)
                 cred_message = f"Zwift credentials saved ({backend})."
-        elif zwift_email.strip() or zwift_password:
-            cred_message = ("Zwift credentials NOT saved - both email and "
-                            "password are needed.")
+        elif zwift_password or (
+            new_email
+            and new_email != (db.get_user_settings(uid).get("zwift_email") or "")
+        ):
+            cred_note = ("Zwift credentials NOT saved - both email and "
+                         "password are needed. A Zwift account is optional; "
+                         "the other settings do not depend on it.")
         return templates.TemplateResponse(
             request, "settings.html",
             _settings_ctx(request, uid, not refusal, cred_message=cred_message,
+                          cred_note=cred_note,
                           dir_message="; ".join(dir_msgs) or None,
                           ftp_message=ftp_message,
                           ftp_confirm_required=ftp_confirm_required,
@@ -6205,6 +6568,11 @@ def create_app() -> FastAPI:
             peer=peer,
             loop=asyncio.get_running_loop(),
             closer=_hang_up,
+            prepares=websocket.headers.get(rpc.PREPARES_HEADER) == "1",
+        )
+        recording = websocket.headers.get(rpc.RECORDING_HEADER)
+        transfergate.connector_said(
+            session.user_id, None if recording is None else recording == "1"
         )
         displaced = connectorhub.register(session)
         _log.info(
@@ -6222,6 +6590,7 @@ def create_app() -> FastAPI:
             # a request racing ahead of it would refuse every connector this
             # server accepted.
             _start_attach_exports(session)
+            transfergate.connector_ready(session.user_id)
             while True:
                 message = rpc.decode(await websocket.receive_text())
                 if peer.resolve(message):
@@ -6273,6 +6642,8 @@ def create_app() -> FastAPI:
                     # reconnect ask for exactly the seconds it missed.
                     index=message.get("n"),
                 )
+            else:
+                transfergate.connector_sampled(session.user_id)
             return
         _log.debug("ignoring unknown connector event %s", event)
 
@@ -6446,14 +6817,23 @@ def create_app() -> FastAPI:
                     selected[role].append(address)
         return selected
 
-    async def _stop_ble_trainer(conn: Optional[dict]) -> None:
-        """Best-effort stop for a prepared trainer without a RideController."""
+    async def _stop_ble_trainer(
+        conn: Optional[dict], driven: bool = True
+    ) -> None:
+        """Best-effort stop for a prepared trainer without a RideController.
+
+        One that was not ``driven`` has had no target, and gets none now.
+        """
         trainer = (conn or {}).get("trainer")
         if trainer is None:
             return
         try:
             async_set_target = getattr(trainer, "async_set_target_power", None)
-            if callable(async_set_target):
+            if not driven:
+                pass
+            elif isinstance(trainer, remote_ble.RemoteTrainer):
+                await trainer.async_unload()
+            elif callable(async_set_target):
                 await async_set_target(0)
             else:
                 trainer.set_target_power(0)
@@ -6489,7 +6869,9 @@ def create_app() -> FastAPI:
         enabled: bool,
         target_watts: int,
         force_rearm: bool = False,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> tuple:
+        """Once ``cancelled()`` is true this starts no trainer and sets no target."""
         trainer = conn.get("trainer")
         available, current = _connection_erg_state(conn)
         if not available:
@@ -6501,11 +6883,11 @@ def create_app() -> FastAPI:
                 )
                 async_enable = getattr(trainer, "async_enable_erg", None)
                 if current and not force_rearm and callable(async_set_target):
-                    await async_set_target(target_watts)
+                    await async_set_target(target_watts, cancelled=cancelled)
                 elif current and not force_rearm:
                     trainer.set_target_power(target_watts)
                 elif callable(async_enable):
-                    await async_enable(target_watts)
+                    await async_enable(target_watts, cancelled=cancelled)
                 else:
                     trainer.start_erg()
                     trainer.set_target_power(target_watts)
@@ -6597,6 +6979,29 @@ def create_app() -> FastAPI:
             and conn.sink.index is not None
         )
 
+    async def _release_connector(
+        conn: "remote_ble.RemoteConnection", hold: transfergate.RideHold,
+        deferred: bool, driven: bool,
+    ) -> None:
+        """Have the connector let go of the trainer and stop recording."""
+        if driven:
+            # The release stops the trainer too, so this may not hold it up.
+            try:
+                await asyncio.wait_for(
+                    _stop_ble_trainer(conn), _TRAINER_STOP_WAIT_S
+                )
+            except asyncio.TimeoutError:
+                _log.warning("the trainer did not answer a stop")
+        live = conn.live_session
+        hold.still_recording, hold.deferred = True, deferred
+        if live is not None:
+            live.ble_sink = None
+            await live.call(
+                "ble.release", {"discard_buffer": not deferred},
+                timeout=transfergate.RELEASE_WAIT_S,
+            )
+            hold.still_recording = False
+
     async def _defer_ride_to_connector(
         websocket: WebSocket, controller: RideController,
         conn: Optional[dict], offline_s: float,
@@ -6655,8 +7060,34 @@ def create_app() -> FastAPI:
         })
         return True
 
+    async def _say_ride_not_started(websocket: WebSocket) -> None:
+        try:
+            await websocket.send_json({
+                "status": "not_started",
+                "message": "Stopped before the ride began. Nothing was saved.",
+            })
+            await websocket.close()
+        except Exception:
+            pass  # the page did not wait for the answer
+
     @app.websocket("/ride/ws")
     async def ride_ws(websocket: WebSocket):
+        hold = transfergate.RideHold()
+        page = _RidePage(websocket)
+        try:
+            await _serve_ride(websocket, hold, page)
+        except _PageClosed:
+            _log.info("the ride page closed before its ride started")
+        except _RideStopped:
+            await _say_ride_not_started(websocket)
+        finally:
+            await page.stop_listening()
+            # Every way a ride can end comes through here, after it is saved.
+            hold.release()
+
+    async def _serve_ride(
+        websocket: WebSocket, hold: transfergate.RideHold, page: _RidePage
+    ):
         if not _ws_origin_ok(websocket):
             # Reject cross-origin handshakes before accepting (1008 = policy
             # violation).
@@ -6720,7 +7151,32 @@ def create_app() -> FastAPI:
         workout_payload = _ride_workout_payload(session, ftp, ride_name)
         workout_payload["ftp_is_training"] = importer.training_ftp(uid) is not None
         await websocket.send_json({"status": "workout", "workout": workout_payload})
-        available, reason = (False, "") if sim else await _ble_available(uid)
+        if not sim:
+            page.listen()
+        # Before the radio is asked anything: a file transfer holding the
+        # connector's socket would delay the answer as well as cost samples.
+        if (
+            not sim and backend_mode() == "server"
+            and not await page.unless_over(hold.acquire(
+                uid,
+                on_wait=lambda: websocket.send_json({
+                    "status": "waiting",
+                    "message": "Waiting for an activity upload to make way "
+                               "for the ride…",
+                }),
+            ))
+        ):
+            await websocket.send_json({
+                "status": "error",
+                "error": "The connector was busy with an activity upload and "
+                         "has not come back yet. Try again in a moment.",
+            })
+            await websocket.close()
+            return
+        available, reason = (
+            (False, "") if sim
+            else await page.unless_over(_ble_available(uid))
+        )
 
         # Without a simulation request and without hardware, report the
         # unavailable state (page still works) and close cleanly.
@@ -6745,45 +7201,77 @@ def create_app() -> FastAPI:
 
         if not sim:
             # Real hardware: connect sensors, put the trainer in ERG (Request
-            # Control + Start inside prepare), then poll in real time. A ride
-            # without an FTMS trainer still works read-only (power/HR display).
+            # Control + Start inside prepare_trainer), then poll in real time.
+            # A ride without an FTMS trainer still works read-only (power/HR
+            # display).
             conn = None
             controller = None
-            receive_task = None
-            action_queue = None
             abnormal_cleanup = False
             # True once the ride's record has been handed to the connector's
             # buffer. Keeps the cleanup below from telling it to discard the
             # only copy.
             deferred = False
+            # True once the trainer may have been given a target.
+            driven = False
+            stopped_early = False
             try:
                 try:
-                    ble_session = _ble_session(uid)
-                    if ble_session is not None:
-                        conn = await remote_ble.connect_sensors(
-                            ble_session,
-                            selected=selected,
-                            # So a ride survives losing us mid-way: the
-                            # connector keeps recording against this identity
-                            # and uploads it once it can reach us again.
-                            ride={
-                                "started_at": utc_now().isoformat(),
-                                "name": session.name,
-                                "ftp": float(ftp),
-                                "workout_id": selected_workout_id,
-                            },
-                            # By user, not the session object we connected
-                            # through: a connector that drops and comes back
-                            # is a *new* session, and a ride that outlives the
-                            # socket has to find the new one.
-                            resolve_session=lambda: connectorhub.get(uid),
+                    # One ride at a time, and seen through once begun: the
+                    # connector cannot be told to stop connecting. If the page
+                    # is closed or stopped meanwhile, the cleanup below lets
+                    # go again.
+                    async with hold.radio(page.unless_over):
+                        page.check()
+                        ble_session = _ble_session(uid)
+                        with hold.connecting() as connect_ended:
+                            if ble_session is not None:
+                                conn = await remote_ble.connect_sensors(
+                                    ble_session,
+                                    selected=selected,
+                                    # So a ride survives losing us mid-way:
+                                    # the connector keeps recording against
+                                    # this identity and uploads it once it can
+                                    # reach us again.
+                                    ride={
+                                        "started_at": utc_now().isoformat(),
+                                        "name": session.name,
+                                        "ftp": float(ftp),
+                                        "workout_id": selected_workout_id,
+                                    },
+                                    # By user, not the session object we
+                                    # connected through: a connector that drops
+                                    # and comes back is a *new* session, and a
+                                    # ride that outlives the socket has to find
+                                    # the new one.
+                                    resolve_session=lambda: connectorhub.get(uid),
+                                    on_late=connect_ended,
+                                )
+                            elif selected is None:
+                                conn = await bledevices.connect_sensors(
+                                    prepare=False
+                                )
+                            else:
+                                conn = await bledevices.connect_sensors(
+                                    selected=selected, prepare=False
+                                )
+                        # Connecting commands nothing. Whoever stopped or left
+                        # by now has a trainer that was never touched, and one
+                        # who does so from here on has it stopped again.
+                        page.check()
+                        await page.unless_over(
+                            remote_ble.prepare_trainer(ble_session, conn)
+                            if ble_session is not None
+                            else bledevices.prepare_trainer(conn, page.is_over)
                         )
-                    elif selected is None:
-                        conn = await bledevices.connect_sensors()
-                    else:
-                        conn = await bledevices.connect_sensors(selected=selected)
+                    page.check()
+                except (_PageClosed, _RideStopped):
+                    raise
                 except Exception as e:  # no adapter, scan failure, ...
-                    await websocket.send_json({"status": "error", "error": str(e)})
+                    error = (
+                        transfergate.RADIO_SILENT
+                        if isinstance(e, rpc.ConnectorTimeout) else str(e)
+                    )
+                    await websocket.send_json({"status": "error", "error": error})
                     return
                 if not _connection_has_power(conn) and not conn["trainer"]:
                     details = " ".join(
@@ -6816,12 +7304,17 @@ def create_app() -> FastAPI:
                      "workout": workout_payload}
                 )
 
-                async def _receive_actions() -> None:
-                    try:
-                        while True:
-                            await action_queue.put(await websocket.receive_json())
-                    except BaseException as exc:
-                        await action_queue.put(exc)
+                page.check()  # nothing has begun, and no await follows
+
+                async def _command_erg(*args, **kwargs) -> tuple:
+                    """``_set_connection_erg``, unless the page is over.
+
+                    Then it raises as ``page.check`` does, and the trainer gets
+                    nothing more but what the cleanup below sends.
+                    """
+                    return await page.unless_over(_set_connection_erg(
+                        conn, *args, cancelled=page.is_over, **kwargs
+                    ))
 
                 async def _handle_action(message) -> Optional[str]:
                     nonlocal controller, erg_failures
@@ -6915,9 +7408,12 @@ def create_app() -> FastAPI:
                             if workout_payload.get("profile")
                             else 0
                         )
-                        available_now, enabled_now, error = (
-                            await _set_connection_erg(conn, enabled, target)
-                        )
+                        try:
+                            available_now, enabled_now, error = (
+                                await _command_erg(enabled, target)
+                            )
+                        except (_PageClosed, _RideStopped):
+                            return None  # queued too, and ends the ride
                         # An explicit toggle is the rider asking for a fresh
                         # start, so it clears the consecutive-failure count that
                         # may have switched ERG off in the first place.
@@ -6964,10 +7460,6 @@ def create_app() -> FastAPI:
                     )
                     return None
 
-                if callable(getattr(websocket, "receive_json", None)):
-                    action_queue = asyncio.Queue()
-                    receive_task = asyncio.create_task(_receive_actions())
-
                 initial_erg_available, initial_erg_enabled = (
                     _connection_erg_state(conn)
                 )
@@ -6985,6 +7477,7 @@ def create_app() -> FastAPI:
                     manage_trainer_commands=False,
                 )
                 controller.current_target = controller.target_watts(0)
+                driven = True
                 initial_erg_error = None
                 erg_failures = 0
                 if initial_erg_enabled:
@@ -6992,9 +7485,7 @@ def create_app() -> FastAPI:
                         initial_erg_available,
                         initial_erg_enabled,
                         initial_erg_error,
-                    ) = await _set_connection_erg(
-                        conn, True, controller.current_target
-                    )
+                    ) = await _command_erg(True, controller.current_target)
                     controller.erg_available = initial_erg_available
                     if initial_erg_error:
                         # Same reasoning as the per-tick block below: one failed
@@ -7037,16 +7528,15 @@ def create_app() -> FastAPI:
                         break
                     tick_started = _ride_loop_time()
                     poll_now = tick_started
-                    if action_queue is not None:
-                        while not action_queue.empty():
-                            outcome = await _handle_action(action_queue.get_nowait())
-                            if outcome == "stop":
-                                if not _connector_live(conn):
-                                    deferred = await _defer_ride_to_connector(
-                                        websocket, controller, conn, offline_s
-                                    )
-                                controller.stop()
-                                break
+                    while not page.actions.empty():
+                        outcome = await _handle_action(page.actions.get_nowait())
+                        if outcome == "stop":
+                            if not _connector_live(conn):
+                                deferred = await _defer_ride_to_connector(
+                                    websocket, controller, conn, offline_s
+                                )
+                            controller.stop()
+                            break
                     if controller.status == "finished":
                         break
 
@@ -7133,8 +7623,7 @@ def create_app() -> FastAPI:
                                 command_available,
                                 command_enabled,
                                 command_error,
-                            ) = await _set_connection_erg(
-                                conn,
+                            ) = await _command_erg(
                                 True,
                                 controller.current_target,
                                 force_rearm=(
@@ -7144,6 +7633,8 @@ def create_app() -> FastAPI:
                                         and controller.status == "running")
                                 ),
                             )
+                        except (_PageClosed, _RideStopped):
+                            continue  # queued too, and ends the ride
                         except ConnectorUnavailable:
                             # Transport failure — skip this tick's ERG command
                             # so the next iteration's _connector_live check
@@ -7242,6 +7733,7 @@ def create_app() -> FastAPI:
                     await websocket.send_json(final_state)
             except BaseException as exc:
                 abnormal_cleanup = True
+                stopped_early = isinstance(exc, _RideStopped)
                 # Client closed the socket or BLE failed mid-ride: stop cleanly
                 # once a ride actually started. An idle controller must not
                 # create a zero-duration activity.
@@ -7266,16 +7758,12 @@ def create_app() -> FastAPI:
                 if not isinstance(exc, Exception):
                     raise
             finally:
-                if receive_task is not None:
-                    receive_task.cancel()
+                await page.stop_listening()
+                if not isinstance(conn, remote_ble.RemoteConnection):
                     try:
-                        await receive_task
+                        await _stop_ble_trainer(conn, driven)
                     except BaseException:
                         pass
-                try:
-                    await _stop_ble_trainer(conn)
-                except BaseException:
-                    pass
                 for client in (conn or {}).get("clients", []):
                     try:
                         await client.disconnect()
@@ -7293,15 +7781,20 @@ def create_app() -> FastAPI:
                     # unreachable this call simply fails, the buffer survives,
                     # and the ride arrives as an upload instead - which is
                     # exactly the outcome that case wants.
-                    live = conn.live_session
-                    if live is not None:
-                        try:
-                            live.ble_sink = None
-                            await live.call(
-                                "ble.release", {"discard_buffer": not deferred}
-                            )
-                        except BaseException:
-                            pass
+                    #
+                    # Only while the radio is still this ride's, though. A page
+                    # that was reloaded leaves its ride to end after the new
+                    # one has connected, and that recording is not ours to end.
+                    try:
+                        async with hold.radio():
+                            if hold.has_radio:
+                                await _release_connector(
+                                    conn, hold, deferred, driven
+                                )
+                    except BaseException:
+                        pass
+                if stopped_early:
+                    await _say_ride_not_started(websocket)
                 try:
                     await websocket.close()
                 except BaseException:
@@ -7311,10 +7804,13 @@ def create_app() -> FastAPI:
         # Simulated ride: pedal at a steady wattage, compressing time so the
         # whole session streams quickly. (Real hardware uses monotonic loop
         # intervals; connector replay uses one-second recorded samples.)
+        # autosave stays off: nobody pedalled this, so it must not become an
+        # activity, complete the selected workout or feed FTP and the profile
+        # (#602).
         trainer = bledevices.SimulatedTrainer()
         controller = RideController(
             session, ftp, trainer=trainer, user_id=uid,
-            workout_id=selected_workout_id, autosave=True
+            workout_id=selected_workout_id, autosave=False
         )
         step_dt = 30
         pedal = max(60, int(0.55 * ftp))
@@ -7608,8 +8104,23 @@ def create_app() -> FastAPI:
         return JSONResponse(pipeline.curve_points(_uid(request)))
 
     @app.get("/api/activities")
-    def api_activities(request: Request):
-        return JSONResponse(db.list_activities(_uid(request)))
+    def api_activities(
+        request: Request,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ):
+        if limit is None and offset is None:
+            return JSONResponse(db.list_activities(_uid(request)))
+        if limit is not None and (limit < 1 or limit > 1000):
+            return JSONResponse({"error": "limit must be between 1 and 1000"}, status_code=400)
+        if offset is not None and offset < 0:
+            return JSONResponse({"error": "offset must be >= 0"}, status_code=400)
+        page_offset = offset or 0
+        page_limit = limit if limit is not None else 1000
+        return JSONResponse(
+            db.list_activities(_uid(request), limit=page_limit, offset=page_offset),
+            headers={"X-Activities-Paged": "1"},
+        )
 
     @app.get("/api/ftp")
     def api_ftp(request: Request, months: Optional[float] = None):

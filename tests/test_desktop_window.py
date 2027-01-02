@@ -37,6 +37,47 @@ class Backend:
     shutdown = False
     def stop(self):
         self.shutdown = True
+    def sync_unfinished(self):
+        return frozenset()
+    def sync_failed(self, user_ids):
+        return False
+"""
+
+_SYNCING = """
+steps = []
+
+class Syncing(Backend):
+    unfinished = frozenset({1})
+    failed = frozenset()
+    trigger = staticmethod(QApplication.closeAllWindows)
+    def start(self):
+        QTimer.singleShot(20, self.trigger)
+        # Timers need the QApplication, which exists only from here on.
+        for ms, step in steps:
+            QTimer.singleShot(ms, step)
+    def sync_unfinished(self):
+        return self.unfinished
+    def sync_failed(self, user_ids):
+        return not self.failed.isdisjoint(user_ids)
+
+def window():
+    return next(w for w in QApplication.topLevelWidgets()
+                if isinstance(w, desktop._Window))
+
+def prompt():
+    wait = window().sync_wait
+    assert wait is not None and wait.isVisible()
+    return wait
+
+def later(ms, action):
+    # An exception inside a Qt slot is only printed, so record it here.
+    def run():
+        try:
+            action()
+        except Exception as exc:
+            errors.append(repr(exc))
+            QApplication.exit(3)
+    steps.append((ms, run))
 """
 
 
@@ -77,6 +118,124 @@ def test_close_while_starting():
     """)
 
 
+@pytest.mark.parametrize("trigger", ["closeAllWindows", "quit"])
+def test_close_waits_for_an_unfinished_sync_then_quits(trigger):
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        backend.trigger = QApplication.__TRIGGER__
+        seen = []
+        def still_open():
+            assert window().isVisible() and not backend.shutdown
+            seen.append(prompt().text())
+            backend.unfinished = frozenset()
+        later(1200, still_open)
+        assert desktop.run(backend) == 0, errors
+        assert not errors, errors
+        assert seen == ["Cloud sync is still finishing."] and backend.shutdown
+    """.replace("__TRIGGER__", trigger)))
+
+
+def test_close_can_quit_without_waiting_for_the_sync():
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        clicked = []
+        def quit_anyway():
+            clicked.append(True)
+            prompt().quit_button.click()
+        later(300, quit_anyway)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and clicked and backend.unfinished and backend.shutdown
+    """))
+
+
+@pytest.mark.parametrize("dismiss", ["cancel_button.click", "close"])
+def test_close_prompt_can_be_dismissed_to_keep_the_window_open(dismiss):
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        kept = []
+        def dismiss():
+            prompt().__DISMISS__()
+            backend.unfinished = frozenset()
+        def still_open():
+            assert window().isVisible() and not window().sync_wait.isVisible()
+            kept.append(True)
+            window().close()
+        later(300, dismiss)
+        later(1500, still_open)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and kept and backend.shutdown
+    """.replace("__DISMISS__", dismiss)))
+
+
+def test_close_reports_a_sync_that_fails_while_waiting_then_quits():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_NOTICE_S = 1
+        backend = Syncing()
+        seen = []
+        def fail():
+            prompt()
+            backend.failed, backend.unfinished = {1}, frozenset()
+        later(300, fail)
+        later(1300, lambda: seen.append(prompt().text()))
+        assert desktop.run(backend) == 0, errors
+        assert not errors and seen == ["Cloud sync could not finish."]
+        assert backend.shutdown
+    """))
+
+
+def test_another_riders_failure_is_not_reported_as_this_syncs():
+    _run(_SYNCING + textwrap.dedent("""
+        backend = Syncing()
+        backend.failed = {2}
+        waits = []
+        def finish():
+            waits.append(prompt())
+            backend.unfinished = frozenset()
+        later(300, finish)
+        assert desktop.run(backend) == 0, errors
+        assert not errors and backend.shutdown
+        assert waits[0].text() == "Cloud sync is still finishing."
+    """))
+
+
+def test_a_rider_who_starts_syncing_during_the_wait_is_reported():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_NOTICE_S = 1
+        backend = Syncing()
+        seen = []
+        def second_rider():
+            prompt()
+            backend.unfinished = frozenset({2})
+        def second_fails():
+            backend.failed, backend.unfinished = {2}, frozenset()
+        later(300, second_rider)
+        later(1500, second_fails)
+        later(2400, lambda: seen.append(prompt().text()))
+        assert desktop.run(backend) == 0, errors
+        assert not errors and seen == ["Cloud sync could not finish."]
+    """))
+
+
+def test_waiting_for_a_sync_that_never_ends_is_bounded():
+    _run(_SYNCING + textwrap.dedent("""
+        desktop.SYNC_WAIT_LIMIT_S = 1
+        backend = Syncing()
+        assert desktop.run(backend) == 0, errors
+        assert backend.unfinished and backend.shutdown
+        assert window().sync_wait is not None
+    """))
+
+
+def test_sigterm_does_not_ask_about_an_unfinished_sync():
+    _run(_SYNCING + textwrap.dedent("""
+        import os, signal
+        backend = Syncing()
+        backend.trigger = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        assert desktop.run(backend) == 0, errors
+        assert backend.shutdown and window().sync_wait is None
+    """))
+
+
 def test_backend_failure_exits_with_error():
     _run("""
         class Failure(Backend):
@@ -102,6 +261,21 @@ def _run_active_ride_shutdown(trigger):
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         os.environ["WATTRACKER_PORT"] = str(port)
+
+        # A simulation is never saved, so the ride being shut down has to be a
+        # real one: fake the radio under the ordinary Connect path.
+        from wattracker.ble import devices as bledevices
+
+        async def fake_connect(*args, **kwargs):
+            return {
+                "trainer": bledevices.SimulatedTrainer(),
+                "power_source": bledevices.SimulatedPowerSource([180]),
+                "cadence_source": None, "hr_source": None,
+                "clients": [], "names": {"power": "FakePM"},
+            }
+
+        bledevices.bluetooth_available = lambda: (True, "ok")
+        bledevices.connect_sensors = fake_connect
 
         class RideWindow(desktop._Window):
             def _open(self, origin):
@@ -133,7 +307,7 @@ def _run_active_ride_shutdown(trigger):
                 if self.ride_page_open and path == "/ride":
                     self.view.loadFinished.disconnect(self._drive_ride)
                     self.view.page().runJavaScript(
-                        "document.getElementById('simBtn').click()"
+                        "document.getElementById('connectBtn').click()"
                     )
                     self.ride_timer = QTimer(self)
                     self.ride_timer.timeout.connect(self._wait_for_running_ride)
@@ -142,8 +316,10 @@ def _run_active_ride_shutdown(trigger):
             def _wait_for_running_ride(self):
                 self.view.page().runJavaScript('''
                     (() => {
-                        const status = document.getElementById('rStatus').textContent;
-                        return status === 'running' || status.startsWith('cooldown');
+                        // Past the start gate: only then is there a ride to save.
+                        const text = (id) => document.getElementById(id).textContent;
+                        return text('rStatus') === 'running'
+                            && text('rElapsed') !== '0:00';
                     })()
                 ''', self._ride_started)
 
@@ -183,8 +359,9 @@ def _run_active_ride_shutdown(trigger):
         from wattracker import db
         from PySide6.QtCore import QSettings
         activities = db.list_activities(1)
-        assert activities, "the in-progress simulated ride was not saved"
-        assert activities[0]["duration_s"] > 0
+        assert activities, "the in-progress ride was not saved"
+        # Longer than nothing, shorter than the 45-minute workout it cut off.
+        assert 0 < activities[0]["duration_s"] < 45 * 60
         settings = QSettings(
             os.path.join(os.path.realpath(os.environ["WATTRACKER_DATA_DIR"]), "desktop.ini"),
             QSettings.Format.IniFormat,

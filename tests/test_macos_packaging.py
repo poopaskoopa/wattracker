@@ -97,14 +97,14 @@ def test_release_workflow_is_tag_only_and_environment_gated():
     assert 'tags:\n      - "v*"' in workflow
     assert "workflow_dispatch" not in workflow
     assert "inputs.ref" not in workflow
-    header = workflow.split("  build-test-sign:\n", 1)[1].split("\n    steps:", 1)[0]
+    header = workflow.split("\n  sign:\n", 1)[1].split("\n    steps:", 1)[0]
     # This job used to be hard-disabled with `if: ${{ false }}` because Actions
     # was blocked at the account level and macOS minutes billed at 10x on a
     # private repo. The repository is public and neither holds, so the job runs
     # (see the comment in the workflow). What still has to hold is that the
     # signing secrets stay behind an environment: `macos-code-signing` is what
-    # applies GitHub's protection rules to them, and it is the only remaining
-    # gate now that the `if` is gone.
+    # applies GitHub's protection rules to them. The rest of that boundary is
+    # in test_desktop_signing_boundary.py.
     assert "    environment: macos-code-signing\n" in header
     assert "    runs-on: macos-latest\n" in header
 
@@ -570,7 +570,7 @@ def _workflow_steps() -> list[dict]:
     import yaml
 
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    return workflow["jobs"]["build-test-sign"]["steps"]
+    return workflow["jobs"]["sign"]["steps"]
 
 
 def _workflow_step(name: str) -> dict:

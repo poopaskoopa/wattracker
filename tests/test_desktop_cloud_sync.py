@@ -94,6 +94,11 @@ def _credentials():
     )
 
 
+def _wipe(sync, user_id):
+    """Wipe what Settings would show now."""
+    return sync.wipe_cloud_data(user_id, sync.status(user_id).installation_reference)
+
+
 def _configured_edit_sync(path, user_id, transport, *, clock):
     store = CloudCredentialStore(MemorySecrets())
     store.save_writer(_credentials(), user_id=user_id)
@@ -749,7 +754,7 @@ def test_cloud_wipe_uses_signed_empty_request_and_clears_local_credential(tmp_pa
         path=str(path),
     )
 
-    assert sync.wipe_cloud_data(user_id) is True
+    assert _wipe(sync, user_id) is True
     assert store.load_writer(user_id=user_id) is None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is False
     assert [(method, url) for method, url, _headers, _body in captured] == [
@@ -787,7 +792,7 @@ def test_cloud_wipe_404_clears_local_credential_disables_sync_and_forces_republi
         path=str(path),
     )
     sync = DesktopCloudSync(str(path), store, transport=transport, include_derived=False)
-    assert sync.wipe_cloud_data(user_id) is False
+    assert _wipe(sync, user_id) is False
     assert store.load_writer(user_id=user_id) is None
     assert not db.get_cloud_sync_state(user_id, path=str(path))["enabled"]
 
@@ -829,7 +834,7 @@ def test_cloud_wipe_503_keeps_local_writer_and_sync_enabled(tmp_path):
         transport=lambda *_args: (503, b'{"detail":"unavailable"}'),
     )
 
-    assert sync.wipe_cloud_data(user_id) is None
+    assert _wipe(sync, user_id) is None
     assert store.load_writer(user_id=user_id) is not None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is True
 
@@ -854,7 +859,7 @@ def test_cloud_wipe_transport_exception_keeps_local_writer_and_sync_enabled(tmp_
     )
     sync = DesktopCloudSync(str(path), store, transport=transport)
 
-    assert sync.wipe_cloud_data(user_id) is None
+    assert _wipe(sync, user_id) is None
     assert store.load_writer(user_id=user_id) is not None
     assert db.get_cloud_sync_state(user_id, path=str(path))["enabled"] is True
 
@@ -1014,6 +1019,45 @@ def test_edit_ack_429_retry_after_defers_the_next_pull(tmp_path):
         schedule = sync._edit_schedule(user_id)
         assert schedule.retry_until == now + 120
         assert schedule.next_due(now) == now + 120
+    finally:
+        sync.stop()
+
+
+def test_cloud_sync_state_read_error_counts_one_pull_and_sets_retry_backoff(
+    tmp_path, monkeypatch,
+):
+    path, user_id = _fixture_db(tmp_path, count=1)
+    now = 100_000.0
+    calls = []
+
+    def transport(url, _headers, _body):
+        calls.append(url)
+        if url.endswith("/api/v1/edits/pull"):
+            pytest.fail("a state-read error must not attempt an edit pull")
+        if url.endswith("/api/v1/sync/batches"):
+            return 200, b'{"revision":1}'
+        pytest.fail(f"unexpected cloud request: {url}")
+
+    sync = _configured_edit_sync(path, user_id, transport, clock=lambda: now)
+    original_get_state = db.get_cloud_sync_state
+    read_count = 0
+
+    def fail_edit_schedule_read(uid, *, path=None):
+        nonlocal read_count
+        read_count += 1
+        if read_count == 2:
+            raise sqlite3.OperationalError("temporary state read failure")
+        return original_get_state(uid, path=path)
+
+    monkeypatch.setattr(db, "get_cloud_sync_state", fail_edit_schedule_read)
+    try:
+        results = sync.sync_once(user_id)
+        schedule = sync._edit_schedule(user_id)
+        assert results and all(result.ok for result in results)
+        assert schedule.pulls_today == 1
+        assert schedule.retry_until == now + 60
+        assert schedule.next_due(now) == now + 60
+        assert calls and all(url.endswith("/api/v1/sync/batches") for url in calls)
     finally:
         sync.stop()
 
@@ -1256,10 +1300,26 @@ def test_scheduler_requeue_bounds_sync_once_calls_under_frozen_clock(
     worker = threading.Thread(target=sync._run_scheduler, daemon=True)
     sync._worker = worker
     worker.start()
+    expected_calls = 1 if failure_mode == "daily-cap" else 2
     try:
-        assert first_call.wait(1)
+        assert first_call.wait(5)
+        with sync._scheduler_lock:
+            settled = sync._scheduler_lock.wait_for(
+                lambda: (
+                    len(calls) > expected_calls
+                    or sync._scheduled.get(user_id, now) > now
+                ),
+                timeout=5.0,
+            )
+            scheduled_due = sync._scheduled.get(user_id)
+        assert settled, (
+            f"scheduler did not settle (calls={len(calls)}, "
+            f"scheduled={scheduled_due})"
+        )
+        # Keep a short settle window after requeue to confirm the worker stays
+        # parked and does not spin extra sync_once calls under the frozen clock.
         time.sleep(0.05)
-        assert len(calls) == (1 if failure_mode == "daily-cap" else 2)
+        assert len(calls) == expected_calls
         if failure_mode == "expired-404":
             assert requeue_observations[0] == (now, None, now, True)
         with sync._scheduler_lock:
@@ -1783,3 +1843,244 @@ def test_device_capability_failure_does_not_change_cached_grant(tmp_path):
     sync._devices_cache[user_id] = [{"credential_id": "b" * 64, "capabilities": ["read", "annotate"]}]
     assert not sync.set_device_capabilities(user_id, "b" * 64, False)
     assert sync.status(user_id).devices[0]["capabilities"] == ["read", "annotate"]
+
+
+def _wait_until(condition, timeout=20):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def _quit_state_sync(tmp_path, transport, *, enabled=True):
+    path, user_id = _fixture_db(tmp_path, count=1)
+    sync = _configured_edit_sync(path, user_id, transport, clock=time.time)
+    if not enabled:
+        db.save_cloud_sync_state(user_id, {"enabled": False}, path=str(path))
+    return path, user_id, sync
+
+
+def _accept(url, _headers, _body):
+    return 200, b'{"edits": []}' if url.endswith("/edits/pull") else b"{}"
+
+
+def test_quit_state_covers_pending_running_and_idle(tmp_path, caplog):
+    entered, release = threading.Event(), threading.Event()
+
+    def transport(url, headers, body):
+        if url.endswith("/sync/batches"):
+            entered.set()
+            assert release.wait(20)
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    assert not sync.sync_unfinished()
+    sync.start()
+    try:
+        assert entered.wait(20)
+        assert sync.sync_unfinished()
+
+        # A ride saved while a cycle is already uploading is queued behind it,
+        # and the end of that cycle must not be mistaken for the ride's sync.
+        sync.request_sync(user_id)
+        with sync._scheduler_lock:
+            assert sync._requested == {user_id} and sync._running == user_id
+        sync._finish_cycle(user_id, failed=False)
+        assert sync.sync_unfinished()
+
+        release.set()
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert not sync.sync_failed({user_id})
+        # Only the ordinary periodic timer is left, and it does not count.
+        with sync._scheduler_lock:
+            assert sync._scheduled[user_id] > time.time()
+    finally:
+        release.set()
+        with caplog.at_level(logging.WARNING):
+            sync.stop()
+    assert "unfinished" not in caplog.text
+
+
+def test_import_hook_sync_counts_as_unfinished_until_published(tmp_path):
+    from wattracker.ingest import importer
+
+    published = []
+
+    def transport(url, headers, body):
+        if url.endswith("/sync/batches"):
+            published.extend(item["id"] for item in json.loads(body)["objects"])
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    sync.start()
+    try:
+        _wait_until(lambda: published and not sync.sync_unfinished())
+        activity_id = _add_stream_activity(path, user_id)
+        importer.set_activity_import_hook(sync.request_sync)
+        importer._notify_activity_import(user_id)
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert f"activity-{activity_id}" in published
+    finally:
+        importer.set_activity_import_hook(None)
+        sync.stop()
+
+
+def test_quit_state_ignores_requests_while_sync_is_disabled(tmp_path):
+    path, user_id, sync = _quit_state_sync(tmp_path, _accept, enabled=False)
+    calls = []
+    # Hold the worker inside the cycle: disabled must win even then.
+    release = threading.Event()
+    sync.sync_once = lambda uid: (calls.append(uid), release.wait(20))
+    sync.start()
+    try:
+        sync.request_sync(user_id)
+        assert not sync.sync_unfinished()
+        _wait_until(lambda: calls)
+        assert not sync.sync_unfinished()
+        release.set()
+        _wait_until(lambda: sync._running is None)
+        assert not sync.sync_failed({user_id})
+    finally:
+        release.set()
+        sync.stop()
+
+
+def test_offline_quit_state_stops_counting_after_the_first_failure(tmp_path):
+    def offline(_url, _headers, _body):
+        raise OSError("offline")
+
+    path, user_id, sync = _quit_state_sync(tmp_path, offline)
+    sync.start()
+    try:
+        _wait_until(lambda: sync.sync_failed({user_id}))
+        assert not sync.sync_unfinished()
+        # An automatic retry in progress is not worth holding the window for.
+        with sync._scheduler_lock:
+            sync._running = user_id
+        assert not sync.sync_unfinished()
+        with sync._scheduler_lock:
+            sync._running = None
+
+        # A new ride is, for one attempt.
+        blocked = threading.Event()
+        original = sync.sync_once
+        sync.sync_once = lambda uid: (blocked.wait(20), original(uid))
+        sync.request_sync(user_id)
+        assert sync.sync_unfinished() and not sync.sync_failed({user_id})
+        blocked.set()
+        _wait_until(lambda: sync.sync_failed({user_id}))
+        assert not sync.sync_unfinished()
+        sync.set_enabled(user_id, False)
+        assert not sync.sync_failed({user_id})
+    finally:
+        sync.stop()
+
+
+def test_quit_state_keeps_riders_failures_apart(tmp_path):
+    path, first, sync = _quit_state_sync(tmp_path, _accept)
+    second = db.create_user("second-rider", "not-a-password", path=str(path))
+    sync.credential_store.save_writer(_credentials(), user_id=second)
+    db.save_cloud_sync_state(
+        second,
+        {
+            "read_endpoint": "https://cloud.example",
+            "sync_endpoint": "https://sync.example",
+            "enabled": True,
+        },
+        path=str(path),
+    )
+    _add_stream_activity(path, second, number=2)
+    offline, current = {second}, []
+    original = sync.sync_once
+    sync.sync_once = lambda uid: (current.append(uid), original(uid))
+
+    def transport(url, headers, body):
+        if current[-1] in offline:
+            raise OSError("offline")
+        return _accept(url, headers, body)
+
+    sync.transport = transport
+    sync.start()
+    try:
+        _wait_until(lambda: sync.sync_failed({second}))
+        sync.request_sync(first)
+        assert sync.sync_unfinished() == {first}
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert not sync.sync_failed({first})
+        assert sync.sync_failed({first, second})
+
+        # An earlier success must not hide this rider's own later failure.
+        offline.add(first)
+        _add_stream_activity(path, first)
+        sync.request_sync(first)
+        _wait_until(lambda: not sync.sync_unfinished())
+        assert sync.sync_failed({first})
+    finally:
+        sync.stop()
+
+
+def test_failed_edit_pull_after_publishing_is_not_reported_as_unsent(tmp_path):
+    def transport(url, headers, body):
+        if url.endswith("/edits/pull"):
+            raise OSError("offline")
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    sync.start()
+    try:
+        _wait_until(lambda: user_id in sync._failed)
+        assert db.get_cloud_sync_state(user_id, path=str(path))["next_retry_at"]
+        assert not sync.sync_unfinished()
+        assert not sync.sync_failed({user_id})
+    finally:
+        sync.stop()
+
+
+def test_stop_with_an_unfinished_sync_is_bounded_and_logged(tmp_path, caplog):
+    entered, release = threading.Event(), threading.Event()
+
+    def transport(url, headers, body):
+        entered.set()
+        release.wait(20)
+        return _accept(url, headers, body)
+
+    path, user_id, sync = _quit_state_sync(tmp_path, transport)
+    sync.start()
+    worker = sync._worker
+    try:
+        assert entered.wait(20)
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            sync.stop()
+        assert time.monotonic() - started < 10
+        assert "cloud sync unfinished" in caplog.text
+    finally:
+        release.set()
+        worker.join(20)
+
+
+def test_desktop_backend_reports_the_running_servers_sync(monkeypatch):
+    import sys
+    import types
+
+    from wattracker.desktop_backend import DesktopBackend
+
+    sync = types.SimpleNamespace(
+        sync_unfinished=lambda: frozenset({3}), sync_failed=lambda users: 3 in users,
+    )
+    server = types.SimpleNamespace(app=types.SimpleNamespace(
+        state=types.SimpleNamespace(cloud_sync=sync)
+    ))
+    # The suite inspects the real server module at teardown, so scope this.
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "wattracker.server", server)
+        backend = DesktopBackend()
+        assert not backend.sync_unfinished()  # still starting
+        backend.ready.set()
+        assert backend.sync_unfinished() == {3}
+        assert backend.sync_failed({3}) and not backend.sync_failed({4})
+        del server.app.state.cloud_sync
+        assert not backend.sync_unfinished()
+        server.app.state.cloud_sync = sync
+        backend.stopped.set()
+        assert not backend.sync_unfinished()

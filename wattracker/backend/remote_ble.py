@@ -26,9 +26,10 @@ reproduced here rather than left to chance:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..ble.devices import BLE_VALUE_STALE_S
 from ..rpc import ConnectorUnavailable
@@ -172,30 +173,62 @@ class RemoteTrainer:
     async def _command(
         self, enabled: bool, watts: Optional[int] = None,
         force_rearm: bool = False,
-    ) -> None:
-        result = await self._session.call(
-            "ble.set_erg",
-            {"enabled": bool(enabled),
-             "watts": None if watts is None else int(watts),
-             "force_rearm": bool(force_rearm)},
-        ) or {}
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> dict:
+        if cancelled is not None and cancelled():
+            raise asyncio.CancelledError
+        try:
+            result = await self._session.call(
+                "ble.set_erg",
+                {"enabled": bool(enabled),
+                 "watts": None if watts is None else int(watts),
+                 "force_rearm": bool(force_rearm)},
+            ) or {}
+        except asyncio.CancelledError:
+            self._enabled = False  # as far as anybody here knows
+            raise
         self._available = bool(result.get("available", True))
         self._enabled = bool(result.get("enabled", enabled))
         self.last_error = result.get("error")
+        return result
 
-    async def async_enable_erg(self, target_watts: Optional[int] = None) -> None:
+    async def async_enable_erg(
+        self, target_watts: Optional[int] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
         # Arming, not adjusting: FTMS Request Control + Start + target.
-        await self._command(True, target_watts, force_rearm=True)
+        await self._command(
+            True, target_watts, force_rearm=True, cancelled=cancelled
+        )
 
     async def prepare(self) -> None:
         await self.async_enable_erg()
 
-    async def async_set_target_power(self, watts: int) -> None:
+    async def async_set_target_power(
+        self, watts: int, cancelled: Optional[Callable[[], bool]] = None
+    ) -> None:
         # The cheap path - one 0x05 write. ``_set_connection_erg`` already
         # decides when a bare target is enough and when a re-arm is genuinely
         # needed; collapsing both onto the same RPC (as this used to) erased
         # that distinction and cost three FTMS writes on every 1 Hz tick.
-        await self._command(True, watts, force_rearm=False)
+        result = await self._command(
+            True, watts, force_rearm=False, cancelled=cancelled
+        )
+        if result.get("unarmed"):
+            # 0 W is a step of the workout here, not the end of the ride, and
+            # ERG went off without our hearing of it.
+            await self.async_enable_erg(watts, cancelled=cancelled)
+
+    async def async_unload(self) -> None:
+        """Set 0 W before a stop, without ever starting the trainer.
+
+        Whether ERG is on is for the connector to judge: ``erg_enabled`` here
+        is only what its last answer said, and answers get lost. An older
+        connector would start a trainer whose ERG is off, so it is not asked:
+        its trainer gets the stop alone.
+        """
+        if self._session.prepares:
+            await self._command(True, 0)
 
     async def async_stop(self) -> None:
         await self._command(False)
@@ -219,6 +252,9 @@ class RemoteConnection(dict):
         super().__init__(**fields)
         self.resolve_session = resolve_session
         self.sink = sink
+        # Set while the trainer is connected but not under control: the
+        # monotonic time by which ``prepare_trainer`` has to be done.
+        self.prepare_by: Optional[float] = None
 
     @property
     def live_session(self):
@@ -334,12 +370,23 @@ def _sources_from_devices(devices: List[dict], sink: RemoteSampleSink, resolve):
     return trainer, power_source, cadence_source, hr_source
 
 
+def _devices_from(result: dict) -> List[dict]:
+    """The connector's device rows, with every field there and a string."""
+    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
+    for d in devices:
+        d["address"] = str(d.get("address") or "")
+        d["name"] = str(d.get("name") or d["address"] or "(unknown)")
+        d["roles"] = [str(r) for r in (d.get("roles") or [])]
+    return devices
+
+
 async def connect_sensors(
     session,
     timeout: float = 6.0,
     selected: Optional[dict] = None,
     ride: Optional[dict] = None,
     resolve_session=None,
+    on_late=None,
 ) -> RemoteConnection:
     """Connect the connector's sensors and start it recording.
 
@@ -352,19 +399,22 @@ async def connect_sensors(
     later. The default keeps the one we connected through, which is right for
     a single call; a caller that has to survive a reconnect (the ride handler)
     passes a lookup by user instead.
+
+    Giving up on this call does not stop the connector: it may still connect,
+    and record. ``on_late`` hears how that ended, as in ``RpcPeer.call``.
+
+    The trainer is sent no command yet: call ``prepare_trainer`` for that. Only
+    a connector too old to wait commands it at once (``rpc.PREPARES_HEADER``).
     """
     resolve = resolve_session or (lambda: session)
+    prepare_by = time.monotonic() + _CONNECT_TIMEOUT_S
+    params = {"timeout": timeout, "selected": selected, **(ride or {})}
+    if session.prepares:
+        params["prepare"] = False
     result = await session.call(
-        "ble.connect",
-        {"timeout": timeout, "selected": selected, **(ride or {})},
-        timeout=_CONNECT_TIMEOUT_S,
+        "ble.connect", params, timeout=_CONNECT_TIMEOUT_S, on_late=on_late,
     ) or {}
-    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
-    for d in devices:
-        d["address"] = str(d.get("address") or "")
-        d["name"] = str(d.get("name") or d["address"] or "(unknown)")
-        d["roles"] = [str(r) for r in (d.get("roles") or [])]
-
+    devices = _devices_from(result)
     sink = RemoteSampleSink()
     trainer, power_source, cadence_source, hr_source = _sources_from_devices(
         devices, sink, resolve
@@ -387,9 +437,29 @@ async def connect_sensors(
         errors=[str(e) for e in (result.get("errors") or [])],
         devices=devices,
     )
+    if session.prepares and trainer is not None:
+        conn.prepare_by = prepare_by
     # So the connector's ble.sample events know where to land.
     session.ble_sink = sink
     return conn
+
+
+async def prepare_trainer(session, conn: RemoteConnection) -> None:
+    """Take control of the trainer; mirrors devices.prepare_trainer.
+
+    ``session`` is the one ``conn`` was made through: a connector that dropped
+    since has let go of the radio, or may be another machine. Does nothing if
+    there is no trainer, or an older connector has prepared it already. Has
+    only the time the connect left of ``_CONNECT_TIMEOUT_S``.
+    """
+    prepare_by, conn.prepare_by = conn.prepare_by, None
+    if prepare_by is None:
+        return
+    result = await session.call(
+        "ble.prepare", timeout=max(0.0, prepare_by - time.monotonic())
+    ) or {}
+    _rebind(conn, _devices_from(result))
+    conn["errors"] = [str(e) for e in (result.get("errors") or [])]
 
 
 async def resume_ride(conn: RemoteConnection) -> "tuple[List[tuple], bool]":
@@ -440,12 +510,12 @@ async def disconnect_sensor(conn: RemoteConnection, address: str) -> RemoteConne
     result = await conn.session.call(
         "ble.disconnect", {"address": address}
     ) or {}
-    devices = [d for d in (result.get("devices") or []) if isinstance(d, dict)]
-    for d in devices:
-        d["address"] = str(d.get("address") or "")
-        d["name"] = str(d.get("name") or d["address"])
-        d["roles"] = [str(r) for r in (d.get("roles") or [])]
+    _rebind(conn, _devices_from(result))
+    return conn
 
+
+def _rebind(conn: RemoteConnection, devices: List[dict]) -> None:
+    """Have ``conn`` consist of just these devices."""
     trainer, power_source, cadence_source, hr_source = _sources_from_devices(
         devices, conn.sink, conn.resolve_session
     )
@@ -459,4 +529,3 @@ async def disconnect_sensor(conn: RemoteConnection, address: str) -> RemoteConne
     }
     conn["names"] = _names_from_devices(devices)
     conn["devices"] = devices
-    return conn

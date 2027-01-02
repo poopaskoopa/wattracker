@@ -2,6 +2,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import yaml
+
 
 ROOT = Path(__file__).parents[1]
 ISS = (ROOT / "packaging" / "wattracker.iss").read_text(encoding="utf-8")
@@ -104,6 +106,36 @@ def test_workflow_runs_the_installer_job_on_a_hosted_runner():
     job_gates = re.findall(r"(?m)^    if: (.+)$", package_job)
     assert job_gates == []
     assert "runs-on: windows-latest" in package_job
+
+
+def test_a_failing_command_stops_every_multi_line_windows_step():
+    # Otherwise only the last command's exit code counts: smoke_frozen.ps1
+    # threw and the step carried on to a green result (#577).
+    guard = "$PSNativeCommandUseErrorActionPreference = $true"
+    guarded = []
+    for job in yaml.safe_load(WORKFLOW)["jobs"].values():
+        if job["runs-on"] != "windows-latest":
+            continue
+        for step in job["steps"]:
+            lines = step.get("run", "").strip().splitlines()
+            if len(lines) < 2:
+                continue
+            # pwsh is the default shell on a Windows runner.
+            if step.get("shell", "pwsh") == "pwsh":
+                assert lines[0] == guard, step["name"]
+                assert not any(
+                    re.search(r"ActionPreference\s*=", line) for line in lines[1:]
+                ), step["name"]
+                guarded.append(step["name"])
+            else:
+                # Windows PowerShell 5.1 ignores the setting, so a step there
+                # may not rely on it. This one runs a script in process, whose
+                # `throw` stops the step.
+                assert step["name"] == "PowerShell lifecycle safety"
+                assert step["shell"] == "powershell"
+                assert lines[1:] == [r"tests\windows\lifecycle.ps1"]
+    assert "Build onedir and smoke" in guarded
+    assert not re.search(r"(?m)^\s+continue-on-error:", WORKFLOW)
 
 
 def test_installer_job_uses_setup_python_312():

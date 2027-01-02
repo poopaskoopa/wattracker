@@ -40,30 +40,35 @@ struct DashboardScreen: View {
         }
         switch model.state {
         case .starting:
-            if !model.wake.isShowing { LoadingDashboard() }
+            if !model.wake.isShowing {
+                StatusPanel(
+                    symbol: "gauge", title: "Syncing dashboard…", showsProgress: true
+                )
+            }
         case .unpaired:
-            EmptyDashboard(
+            StatusPanel(
                 symbol: "link.badge.plus",
                 title: "Pair your desktop",
                 message: "Pair this device to see your training data."
             )
         case .removed:
-            EmptyDashboard(
+            StatusPanel(
                 symbol: "lock.slash",
                 title: "Device removed",
                 message: "Pair this device again from the desktop to continue."
             )
         case .noData:
-            EmptyDashboard(
+            StatusPanel(
                 symbol: "chart.xyaxis.line",
                 title: "No dashboard data yet",
                 message: "Your paired desktop has not published training data yet."
             )
         case let .error(message):
-            EmptyDashboard(
+            StatusPanel(
                 symbol: "exclamationmark.triangle",
                 title: "Dashboard unavailable",
-                message: message
+                message: message,
+                level: .alert
             )
         case let .ready(dashboard):
             DashboardContent(model: model, dashboard: dashboard)
@@ -256,6 +261,14 @@ enum LoadWindow: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// A load point with its date already parsed. The charts read `date` from
+/// here, so drawing them never parses one.
+struct DatedLoadPoint: Sendable, Equatable {
+    let point: LoadPoint
+    /// Nil when the published date is missing or unreadable.
+    let date: Date?
+}
+
 /// The subset of a dashboard snapshot the screen needs to render.
 ///
 /// This stays independent of SwiftUI so extraction and windowing can be
@@ -265,21 +278,24 @@ struct DashboardData: Sendable, Equatable {
     let profile: RiderProfile?
     let training: TrainingState?
     let curve: PowerCurve?
-    let loadPoints: [LoadPoint]
+    /// Oldest first, then the ones with no readable date.
+    let loadPoints: [DatedLoadPoint]
     let source: CloudSnapshot.Source
     let asOf: Date
 
-    init(snapshot: CloudSnapshot) {
+    /// `parseDate` is called once per load point, here and nowhere else. It is
+    /// a parameter so a test can count the calls.
+    init(snapshot: CloudSnapshot, parseDate: (String?) -> Date? = Self.date) {
         var profile: RiderProfile?
         var training: TrainingState?
         var curve: PowerCurve?
-        var points: [LoadPoint] = []
+        var points: [DatedLoadPoint] = []
 
         for item in snapshot.items where !item.deleted {
             switch item.payload {
             case let .profile(value): profile = value
             case let .trainingState(value): training = value
-            case let .loadPoint(value): points.append(value)
+            case let .loadPoint(value): points.append(DatedLoadPoint(point: value, date: parseDate(value.date)))
             case let .curve(value): curve = value
             default: break
             }
@@ -289,11 +305,11 @@ struct DashboardData: Sendable, Equatable {
         self.training = training
         self.curve = curve
         self.loadPoints = points.sorted { lhs, rhs in
-            switch (Self.date(lhs.date), Self.date(rhs.date)) {
+            switch (lhs.date, rhs.date) {
             case let (left?, right?): return left < right
             case (_?, nil): return true
             case (nil, _?): return false
-            case (nil, nil): return (lhs.date ?? "") < (rhs.date ?? "")
+            case (nil, nil): return (lhs.point.date ?? "") < (rhs.point.date ?? "")
             }
         }
         source = snapshot.source
@@ -304,8 +320,9 @@ struct DashboardData: Sendable, Equatable {
     /// value is null or the load series is empty. That envelope is not yet
     /// usable dashboard data and should produce the honest empty state.
     var hasAnyData: Bool {
-        if loadPoints.contains(where: { point in
-            point.tss != nil || point.ctl != nil || point.atl != nil || point.tsb != nil
+        if loadPoints.contains(where: { dated in
+            let point = dated.point
+            return point.tss != nil || point.ctl != nil || point.atl != nil || point.tsb != nil
         }) {
             return true
         }
@@ -334,23 +351,24 @@ struct DashboardData: Sendable, Equatable {
     /// training-state object is absent.
     var latestLoadPoint: LoadPoint? {
         loadPoints
-            .filter { point in
-                Self.date(point.date) != nil
+            .filter { dated in
+                let point = dated.point
+                return dated.date != nil
                     && (point.ctl != nil || point.atl != nil || point.tsb != nil)
             }
             .max { lhs, rhs in
-                guard let left = Self.date(lhs.date),
-                      let right = Self.date(rhs.date) else { return false }
+                guard let left = lhs.date, let right = rhs.date else { return false }
                 return left < right
-            }
+            }?
+            .point
     }
 
     /// Keep a window relative to the newest point in the snapshot rather than
     /// the phone's current clock. This matters when an old cache is opened
     /// offline: its useful history must not disappear simply because the
     /// calendar moved on while the phone was disconnected.
-    func points(for window: LoadWindow) -> [LoadPoint] {
-        guard let latest = loadPoints.compactMap({ Self.date($0.date) }).max()
+    func points(for window: LoadWindow) -> [DatedLoadPoint] {
+        guard let latest = loadPoints.compactMap(\.date).max()
         else { return [] }
 
         var calendar = Calendar(identifier: .gregorian)
@@ -361,43 +379,79 @@ struct DashboardData: Sendable, Equatable {
             to: latest
         ) ?? latest
         return loadPoints.filter { point in
-            guard let date = Self.date(point.date) else { return false }
+            guard let date = point.date else { return false }
             return date >= cutoff && date <= latest
         }
     }
 
     /// One positive, finite TSS day per load point, ready to draw as a bar.
     /// Zero, negative, missing and non-finite days draw nothing, as on Android.
-    static func tssBars(_ points: [LoadPoint]) -> [(date: Date, tss: Double)] {
-        points.compactMap { point in
-            guard let date = date(point.date), let tss = point.tss,
+    static func tssBars(_ points: [DatedLoadPoint]) -> [(date: Date, tss: Double)] {
+        points.compactMap { dated in
+            guard let date = dated.date, let tss = dated.point.tss,
                   tss.isFinite, tss > 0 else { return nil }
             return (date, tss)
         }
     }
 
+    /// What VoiceOver reads for a load chart: at most `limit` spans of days,
+    /// each with its training stress and where the three lines go.
+    static func spoken(
+        _ points: [DatedLoadPoint], limit: Int = 8, locale: Locale = .current
+    ) -> [SpokenSpan] {
+        let dated = points.filter { $0.date != nil }
+        return SpokenSpan.runs(dated, limit: limit).compactMap { span in
+            guard let first = span.first?.date, let last = span.last?.date,
+                  let days = DateTicks.domain(of: [first, last]) else { return nil }
+            func line(_ name: String, _ key: KeyPath<LoadPoint, Double?>) -> String? {
+                let values = span.compactMap { $0.point[keyPath: key] }.filter(\.isFinite)
+                guard let from = values.first, let to = values.last else { return nil }
+                let ends = [number(from), number(to)]
+                return name + " " + (ends[0] == ends[1] ? ends[0] : ends.joined(separator: " to "))
+            }
+            let stress = tssBars(Array(span)).reduce(0) { $0 + $1.tss }
+            return SpokenSpan(
+                days: days,
+                label: first == last
+                    ? DateTicks.spoken(first, locale: locale)
+                    : DateTicks.spoken(first, locale: locale) + " to "
+                        + DateTicks.spoken(last, locale: locale),
+                value: [
+                    "TSS " + number(stress) + (span.count > 1 ? " in total" : ""),
+                    line("CTL", \.ctl), line("ATL", \.atl), line("TSB", \.tsb),
+                ].compactMap { $0 }.joined(separator: ", ")
+            )
+        }
+    }
+
     /// Parse both the date-only load-point wire value and the timestamp shape
-    /// used by the other cloud collections. The formatter is local to the
-    /// call because DateFormatter is mutable and the screen may map data from
-    /// more than one task over its lifetime.
+    /// used by the other cloud collections.
     static func date(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let formats = [
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS",
-            "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd",
-        ]
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = format
+        for formatter in dateFormatters {
             if let date = formatter.date(from: value) { return date }
         }
         return nil
+    }
+
+    /// Date-only first, because that is what every load point carries.
+    ///
+    /// Shared, and never mutated after construction: `DateFormatter` is
+    /// documented thread-safe for parsing on iOS 7 and later, and building one
+    /// per date is what made this screen stall (#582).
+    private static let dateFormatters: [DateFormatter] = [
+        "yyyy-MM-dd",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
     }
 
     static func number(_ value: Double?, suffix: String = "") -> String {
@@ -415,96 +469,62 @@ private struct DashboardContent: View {
     let dashboard: DashboardData
 
     private var currentLoad: LoadPoint? { dashboard.latestLoadPoint }
+    private var ftp: Double? { dashboard.training?.ftp ?? dashboard.profile?.resolvedFTP }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.sp4) {
             if dashboard.source == .cache {
-                CacheBanner(asOf: dashboard.asOf)
+                CacheBanner(asOf: dashboard.asOf, subject: "dashboard")
             }
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 116), spacing: 8)],
-                spacing: 8
-            ) {
-                MetricTile(
-                    title: "FTP",
-                    value: DashboardData.number(
-                        dashboard.training?.ftp ?? dashboard.profile?.resolvedFTP,
-                        suffix: " W"
-                    )
+            // The desktop's tiles in the desktop's order. Its hero row, the
+            // training status and the readiness ring, is absent because
+            // neither is in the published snapshot.
+            TileGrid {
+                StatTile(
+                    title: "Training FTP",
+                    value: DashboardData.number(ftp, suffix: " W"),
+                    valueColor: Palette.accent
                 )
-                MetricTile(
+                StatTile(
                     title: "CP",
                     value: DashboardData.number(
-                        dashboard.training?.cp ?? dashboard.curve?.cp,
-                        suffix: " W"
+                        dashboard.training?.cp ?? dashboard.curve?.cp, suffix: " W"
                     )
                 )
-                MetricTile(
+                StatTile(
                     title: "W′",
                     value: DashboardData.number(
-                        dashboard.training?.wprime ?? dashboard.curve?.wprime,
-                        suffix: " J"
+                        dashboard.training?.wprime ?? dashboard.curve?.wprime, suffix: " J"
                     )
                 )
-                MetricTile(
-                    title: "Weight",
-                    value: DashboardData.number(
-                        dashboard.profile?.weightKg,
-                        suffix: " kg"
-                    )
+                StatTile(
+                    title: "CTL (Fitness)",
+                    value: DashboardData.number(dashboard.training?.ctl ?? currentLoad?.ctl)
                 )
-                MetricTile(
-                    title: "CTL",
-                    value: DashboardData.number(
-                        dashboard.training?.ctl ?? currentLoad?.ctl
-                    )
+                StatTile(
+                    title: "ATL (Fatigue)",
+                    value: DashboardData.number(dashboard.training?.atl ?? currentLoad?.atl)
                 )
-                MetricTile(
-                    title: "ATL",
-                    value: DashboardData.number(
-                        dashboard.training?.atl ?? currentLoad?.atl
-                    )
+                StatTile(
+                    title: "TSB (Form)",
+                    value: DashboardData.number(dashboard.training?.tsb ?? currentLoad?.tsb)
                 )
-                MetricTile(
-                    title: "TSB",
-                    value: DashboardData.number(
-                        dashboard.training?.tsb ?? currentLoad?.tsb
-                    )
+                StatTile(
+                    title: "Decoupling",
+                    value: DashboardData.number(dashboard.training?.decoupling, suffix: "%")
+                )
+                StatTile(
+                    title: "Body Weight",
+                    value: DashboardData.number(dashboard.profile?.weightKg, suffix: " kg")
                 )
             }
 
-            // The first layout is the landscape-first presentation. The
-            // second is what ViewThatFits selects for a narrow window, where
-            // two compact charts would be cramped. The minimums leave enough
-            // room for the iPhone landscape content area after the leading
-            // rail has taken its share of the viewport.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    LoadChart(
-                        points: dashboard.points(for: model.selectedWindow),
-                        window: $model.selectedWindow
-                    )
-                    .frame(minWidth: 360)
-
-                    CurveChart(
-                        curve: dashboard.curve,
-                        ftp: dashboard.training?.ftp ?? dashboard.profile?.resolvedFTP
-                    )
-                    .frame(minWidth: 340)
-                }
-
-                VStack(spacing: 12) {
-                    LoadChart(
-                        points: dashboard.points(for: model.selectedWindow),
-                        window: $model.selectedWindow
-                    )
-                    CurveChart(
-                        curve: dashboard.curve,
-                        ftp: dashboard.training?.ftp ?? dashboard.profile?.resolvedFTP
-                    )
-                }
-            }
+            LoadChart(
+                points: dashboard.points(for: model.selectedWindow),
+                window: $model.selectedWindow
+            )
+            CurveChart(curve: dashboard.curve, ftp: ftp)
 
             if !model.recentRides.isEmpty {
                 RecentRidesStrip(rides: model.recentRides)
@@ -521,8 +541,8 @@ struct RecentRideLine: Equatable {
     let detail: String
     let load: String
 
-    init(_ summary: ActivitySummary) {
-        date = RideFormatting.date(summary.startTime)
+    init(_ summary: ActivitySummary, timeZone: TimeZone = .autoupdatingCurrent) {
+        date = RideFormatting.date(summary.startTime, timeZone: timeZone)
         detail = RideFormatting.duration(summary.durationS)
             + " · " + RideFormatting.distance(summary.distanceM)
         var parts: [String] = []
@@ -537,30 +557,27 @@ private struct RecentRidesStrip: View {
 
     var body: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Recent rides")
-                    .font(.headline)
-                    .foregroundStyle(Palette.textBright)
+            VStack(alignment: .leading, spacing: Spacing.sp2) {
+                Text("Recent rides").heading(.lg)
                 ForEach(rides) { ride in
                     let line = RecentRideLine(ride.summary)
-                    HStack(alignment: .center, spacing: 8) {
+                    HStack(alignment: .center, spacing: Spacing.sp2) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(line.date)
-                                .font(.subheadline.weight(.medium))
+                                .font(.manrope(.base, .semibold))
                                 .foregroundStyle(Palette.textBright)
                             Text(line.detail)
-                                .font(.caption)
+                                .font(.manrope(.sm))
                                 .foregroundStyle(Palette.muted)
                         }
-                        Spacer(minLength: 8)
+                        Spacer(minLength: Spacing.sp2)
                         Text(line.load)
-                            .font(.footnote.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.accent)
+                            .font(.manrope(.sm, .bold))
+                            .foregroundStyle(Palette.text)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Palette.surfaceInset, in: RoundedRectangle(cornerRadius: 6))
+                    .padding(.horizontal, Spacing.sp3)
+                    .padding(.vertical, Spacing.sp2)
+                    .background(Palette.surfaceInset, in: .rect(cornerRadius: Radius.md))
                     .accessibilityElement(children: .combine)
                 }
             }
@@ -569,66 +586,7 @@ private struct RecentRidesStrip: View {
     }
 }
 
-private struct MetricTile: View {
-    let title: String
-    let value: String
-
-    var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(Palette.muted)
-                Text(value)
-                    .font(.title3.bold())
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.textBright)
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(1)
-            }
-            .frame(minHeight: 46, alignment: .leading)
-        }
-    }
-}
-
-private struct CacheBanner: View {
-    let asOf: Date
-
-    var body: some View {
-        Label {
-            Text(
-                "Cached data · last synced "
-                    + asOf.formatted(date: .abbreviated, time: .shortened)
-            )
-        } icon: {
-            Image(systemName: "arrow.clockwise.circle")
-        }
-        .font(.caption)
-        .foregroundStyle(Palette.accent)
-        .padding(.horizontal, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "Showing cached dashboard data. Last synced "
-                + asOf.formatted(date: .abbreviated, time: .shortened)
-        )
-    }
-}
-
-private struct LoadingDashboard: View {
-    var body: some View {
-        Panel {
-            HStack(spacing: 10) {
-                ProgressView()
-                    .tint(Palette.accent)
-                Text("Syncing dashboard…")
-                    .font(.callout)
-                    .foregroundStyle(Palette.muted)
-            }
-        }
-    }
-}
-
-private struct LoadSeriesPoint: Identifiable {
+struct LoadSeriesPoint: Identifiable {
     enum Metric: String, CaseIterable {
         case ctl = "CTL"
         case atl = "ATL"
@@ -638,10 +596,10 @@ private struct LoadSeriesPoint: Identifiable {
 
         var color: Color {
             switch self {
-            case .tss: return Palette.muted.opacity(0.25)
-            case .ctl: return Color(hex: 0x1baf7a)
-            case .atl: return Color(hex: 0xc98500)
-            case .tsb: return Color(hex: 0x3987e5)
+            case .tss: return Palette.chartBlockPast
+            case .ctl: return Palette.s1
+            case .atl: return Palette.s2
+            case .tsb: return Palette.s3
             }
         }
     }
@@ -650,96 +608,121 @@ private struct LoadSeriesPoint: Identifiable {
     let date: Date
     let metric: Metric
     let value: Double
-}
 
-private struct LoadChart: View {
-    let points: [LoadPoint]
-    @Binding var window: LoadWindow
-
-    private var bars: [(date: Date, tss: Double)] { DashboardData.tssBars(points) }
-
-    private var series: [LoadSeriesPoint] {
-        points.flatMap { point -> [LoadSeriesPoint] in
-            guard let date = DashboardData.date(point.date) else { return [] }
-            return [
-                point.ctl.map {
+    /// The CTL, ATL and TSB values of every dated point.
+    static func series(_ points: [DatedLoadPoint]) -> [LoadSeriesPoint] {
+        points.flatMap { dated -> [LoadSeriesPoint] in
+            guard let date = dated.date else { return [] }
+            let point = dated.point
+            let values: [(LoadSeriesPoint.Metric, Double?)] = [
+                (.ctl, point.ctl), (.atl, point.atl), (.tsb, point.tsb),
+            ]
+            return values.compactMap { metric, value in
+                value.map {
                     LoadSeriesPoint(
-                        id: "\(date.timeIntervalSince1970)-ctl",
-                        date: date,
-                        metric: .ctl,
-                        value: $0
+                        id: "\(date.timeIntervalSince1970)-\(metric.rawValue)",
+                        date: date, metric: metric, value: $0
                     )
-                },
-                point.atl.map {
-                    LoadSeriesPoint(
-                        id: "\(date.timeIntervalSince1970)-atl",
-                        date: date,
-                        metric: .atl,
-                        value: $0
-                    )
-                },
-                point.tsb.map {
-                    LoadSeriesPoint(
-                        id: "\(date.timeIntervalSince1970)-tsb",
-                        date: date,
-                        metric: .tsb,
-                        value: $0
-                    )
-                },
-            ].compactMap { $0 }
-        }
-    }
-
-    var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text("Training load")
-                        .font(.headline)
-                        .foregroundStyle(Palette.textBright)
-                    Spacer(minLength: 4)
-                    Picker("Window", selection: $window) {
-                        ForEach(LoadWindow.allCases) { value in
-                            Text(value.rawValue).tag(value)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 360)
-                }
-
-                if series.isEmpty && bars.isEmpty {
-                    EmptyChart(message: "No load history yet")
-                } else {
-                    Chart {
-                        // Bars first so the lines draw over them. One chart,
-                        // one y axis: a 250-TSS day sets the top of the axis.
-                        ForEach(bars, id: \.date) { bar in
-                            BarMark(
-                                x: .value("Date", bar.date, unit: .day),
-                                y: .value("Load", bar.tss)
-                            )
-                            .foregroundStyle(by: .value("Series", LoadSeriesPoint.Metric.tss.rawValue))
-                        }
-                        ForEach(series) { point in
-                            LineMark(
-                                x: .value("Date", point.date),
-                                y: .value("Load", point.value)
-                            )
-                            .foregroundStyle(by: .value("Series", point.metric.rawValue))
-                            .interpolationMethod(.linear)
-                        }
-                    }
-                    .chartForegroundStyleScale(
-                        domain: LoadSeriesPoint.Metric.allCases.map(\.rawValue),
-                        range: LoadSeriesPoint.Metric.allCases.map(\.color)
-                    )
-                    .chartLegend(position: .bottom, alignment: .leading)
-                    .chartYAxisLabel("Load")
-                    .frame(minHeight: 210)
-                    .accessibilityIdentifier("dashboard-load-chart")
                 }
             }
         }
+    }
+}
+
+struct LoadChart: View {
+    let points: [DatedLoadPoint]
+    @Binding var window: LoadWindow
+
+    var body: some View {
+        let series = LoadSeriesPoint.series(points)
+        let bars = DashboardData.tssBars(points)
+        ChartCard(title: "Fitness / Fatigue / Form") {
+            SegmentedPills(
+                label: "Window",
+                options: LoadWindow.allCases,
+                title: \.rawValue,
+                selection: $window
+            )
+        } content: {
+            if series.isEmpty && bars.isEmpty {
+                EmptyChart(message: "No load history yet")
+            } else {
+                LegendRow {
+                    ForEach(LoadSeriesPoint.Metric.allCases, id: \.self) { metric in
+                        LegendChip(
+                            title: metric.rawValue,
+                            color: metric.color,
+                            value: series.last { $0.metric == metric }
+                                .map { DashboardData.number($0.value) }
+                        )
+                    }
+                }
+                chart(series, bars)
+            }
+        }
+    }
+
+    private func chart(
+        _ series: [LoadSeriesPoint], _ bars: [(date: Date, tss: Double)]
+    ) -> some View {
+        let dates = bars.map(\.date) + series.map(\.date)
+        let domain = DateTicks.domain(of: dates) ?? .distantPast ... .distantFuture
+        return Chart {
+            // Bars first so the lines draw over them. One chart, one y axis: a
+            // 250-TSS day sets the top of the axis.
+            ForEach(bars, id: \.date) { bar in
+                BarMark(
+                    x: .value("Date", bar.date, unit: .day, calendar: DateTicks.calendar),
+                    y: .value("Load", bar.tss)
+                )
+                .foregroundStyle(LoadSeriesPoint.Metric.tss.color)
+                .clipShape(barShape)
+            }
+            RuleMark(y: .value("Zero", 0))
+                .foregroundStyle(Palette.axis)
+                .lineStyle(ChartLine.grid)
+                .accessibilityHidden(true)
+            ForEach(series.filter { $0.metric == .ctl }) { point in
+                AreaMark(
+                    x: .value("Date", point.date),
+                    y: .value("Load", point.value)
+                )
+                .foregroundStyle(point.metric.color.chartFill())
+                .interpolationMethod(.linear)
+                .accessibilityHidden(true)
+            }
+            ForEach(series) { point in
+                LineMark(
+                    x: .value("Date", point.date),
+                    y: .value("Load", point.value),
+                    series: .value("Series", point.metric.rawValue)
+                )
+                .foregroundStyle(point.metric.color)
+                .lineStyle(point.metric == .ctl ? ChartLine.primary : ChartLine.secondary)
+                .interpolationMethod(.linear)
+            }
+        }
+        .chartLegend(.hidden)
+        .chartXScale(domain: domain)
+        .chartYAxisLabel { AxisTitle("Load") }
+        .chartYAxis { gridYAxis() }
+        // By the days drawn, not the window asked for: a new rider's year may
+        // hold a fortnight.
+        .fittedXAxis { DateTicks.ticks(for: dates, plotWidth: $0, measure: $1) }
+        .spokenSpans(DashboardData.spoken(points), in: domain, label: "Daily training load",
+                     identifier: "dashboard-load-chart", audioGraph: DayAudioGraph(
+            title: "Fitness / Fatigue / Form", unit: "Load",
+            series: LoadSeriesPoint.Metric.allCases.map { metric in
+                DayAudioGraph.Series(
+                    name: metric.rawValue, isContinuous: metric != .tss,
+                    points: metric == .tss
+                        ? bars.map { (day: $0.date, value: $0.tss) }
+                        : series.filter { $0.metric == metric && $0.value.isFinite }
+                            .map { (day: $0.date, value: $0.value) }
+                )
+            }
+        ))
+        .frame(minHeight: 240)
     }
 }
 
@@ -752,10 +735,18 @@ private struct CurveSeriesPoint: Identifiable {
 
         var color: Color {
             switch self {
-            case .measured: return Color(hex: 0xc98500)
-            case .allTime: return Color(hex: 0x3987e5)
-            case .lastRide: return Color(hex: 0xe05a5a)
-            case .model: return Color(hex: 0x1baf7a)
+            case .measured: return Palette.s2
+            case .allTime: return Palette.s3
+            case .lastRide: return Palette.s4
+            case .model: return Palette.s1
+            }
+        }
+
+        var line: StrokeStyle {
+            switch self {
+            case .measured: return ChartLine.primary
+            case .allTime, .lastRide: return ChartLine.secondary
+            case .model: return ChartLine.model
             }
         }
     }
@@ -793,95 +784,86 @@ private struct CurveChart: View {
     }
 
     var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Power-duration curve")
-                    .font(.headline)
-                    .foregroundStyle(Palette.textBright)
-
-                if points.isEmpty {
-                    EmptyChart(message: "No power data yet")
-                } else {
-                    Chart {
-                        ForEach(points) { point in
-                            LineMark(
-                                x: .value("Duration", point.duration),
-                                y: .value("Power", point.power)
-                            )
-                            .foregroundStyle(
-                                by: .value("Series", point.series.rawValue)
-                            )
-                            .interpolationMethod(.linear)
-                        }
-
-                        if let ftp, ftp.isFinite {
-                            RuleMark(y: .value("FTP", ftp))
-                                .foregroundStyle(Palette.muted)
-                                .lineStyle(
-                                    StrokeStyle(lineWidth: 1, dash: [6, 4])
-                                )
-                                .annotation(
-                                    position: .top,
-                                    alignment: .trailing
-                                ) {
-                                    Text("FTP")
-                                        .font(.caption2)
-                                        .foregroundStyle(Palette.muted)
-                                }
+        let points = points
+        ChartCard(title: "Power–Duration Curve") {
+            if points.isEmpty {
+                EmptyChart(message: "No power data yet")
+            } else {
+                LegendRow {
+                    ForEach(CurveSeriesPoint.Series.allCases, id: \.self) { series in
+                        if points.contains(where: { $0.series == series }) {
+                            LegendChip(title: series.rawValue, color: series.color)
                         }
                     }
-                    .chartForegroundStyleScale(
-                        domain: CurveSeriesPoint.Series.allCases.map(\.rawValue),
-                        range: CurveSeriesPoint.Series.allCases.map(\.color)
+                }
+                chart(points)
+            }
+        }
+    }
+
+    private func chart(_ points: [CurveSeriesPoint]) -> some View {
+        let durations = points.map(\.duration)
+        let shortest = durations.min() ?? 1
+        // A log scale cannot span nothing, which one lone duration would ask.
+        let longest = max(durations.max() ?? 1, shortest * 1.01)
+        return Chart {
+            ForEach(points.filter { $0.series == .measured }) { point in
+                AreaMark(
+                    x: .value("Duration", point.duration),
+                    y: .value("Power", point.power)
+                )
+                .foregroundStyle(point.series.color.chartFill(0.12))
+                .interpolationMethod(.linear)
+                .accessibilityHidden(true)
+            }
+            // The primary series last, so nothing is drawn over it.
+            ForEach(CurveSeriesPoint.Series.allCases.reversed(), id: \.self) { series in
+                ForEach(points.filter { $0.series == series }) { point in
+                    LineMark(
+                        x: .value("Duration", point.duration),
+                        y: .value("Power", point.power),
+                        series: .value("Series", series.rawValue)
                     )
-                    .chartLegend(position: .bottom, alignment: .leading)
-                    .chartXAxisLabel("Duration")
-                    .chartYAxisLabel("Power (W)")
-                    .chartXScale(type: .log)
-                    .frame(minHeight: 240)
-                    .accessibilityIdentifier("dashboard-power-curve-chart")
+                    .foregroundStyle(series.color)
+                    .lineStyle(series.line)
+                    .interpolationMethod(.linear)
                 }
             }
-        }
-    }
-}
 
-private struct EmptyChart: View {
-    let message: String
-
-    var body: some View {
-        Text(message)
-            .font(.callout)
-            .foregroundStyle(Palette.muted)
-            .frame(maxWidth: .infinity, minHeight: 150, alignment: .center)
-    }
-}
-
-private struct EmptyDashboard: View {
-    let symbol: String
-    let title: String
-    let message: String
-
-    var body: some View {
-        Panel {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: symbol)
-                    .font(.title2)
-                    .foregroundStyle(Palette.accent)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(Palette.textBright)
-                    Text(message)
-                        .font(.callout)
-                        .foregroundStyle(Palette.muted)
-                }
+            if let ftp, ftp.isFinite {
+                RuleMark(y: .value("FTP", ftp))
+                    .foregroundStyle(Palette.muted)
+                    .lineStyle(ChartLine.reference)
+                    .annotation(position: .top, alignment: .trailing) {
+                        AxisTitle("FTP")
+                    }
             }
         }
+        .chartLegend(.hidden)
+        .chartXAxisLabel(alignment: .center) { AxisTitle("Duration") }
+        .chartYAxisLabel { AxisTitle("Power (W)") }
+        .chartXScale(domain: shortest...longest, type: .log)
+        .chartYAxis { gridYAxis() }
+        .fittedXAxis { width, measure in
+            AxisLabels.pick(
+                DurationTicks.values.filter { $0 >= shortest && $0 <= longest },
+                strides: [1, 2, 3, 4], in: width, measure: measure,
+                position: { width * CGFloat(log($0 / shortest) / log(longest / shortest)) },
+                texts: { $0.map(DurationTicks.label) }
+            )
+        }
+        .frame(minHeight: 260)
+        .accessibilityIdentifier("dashboard-power-curve-chart")
     }
 }
 
-private extension Color {
-    init(hex: UInt32) { self = Palette.hex(hex) }
+/// The curve's duration ticks, evenly readable on a log axis.
+private enum DurationTicks {
+    static let values: [Double] = [1, 5, 15, 60, 300, 1_200, 3_600, 10_800]
+
+    static func label(_ seconds: Double) -> String {
+        if seconds < 60 { return "\(Int(seconds))s" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m" }
+        return "\(Int(seconds / 3_600))h"
+    }
 }

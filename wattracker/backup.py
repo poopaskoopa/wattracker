@@ -21,7 +21,10 @@ import logging
 import os
 import re
 import sqlite3
-from typing import Dict, List, Optional
+import stat
+import tempfile
+import time
+from typing import Callable, Dict, List, Optional
 
 from .config import app_data_dir, db_path
 from .config import _restrict  # owner-only chmod (POSIX) / ACL (Windows)
@@ -44,6 +47,7 @@ _FILENAME_RE = re.compile(
     r"^wattracker-(\d{8})-(\d{6})-(daily|manual|pre-migration|pre-restore)\.db$"
 )
 _TS_FMT = "%Y%m%d-%H%M%S"
+_TEMP_PREFIX = ".wattracker-backup-"
 
 
 def backups_dir() -> str:
@@ -73,37 +77,119 @@ def create_backup(reason: str, src_path: Optional[str] = None) -> str:
     SQLite's backup API so WAL-resident committed data is included. ``prune`` is
     run afterward to enforce the per-reason retention caps.
     """
+    _check_reason(reason)
+    src_path = src_path or db_path()
+    src = sqlite3.connect(src_path)
+    try:
+        dest = snapshot(src, src_path, reason)
+    finally:
+        src.close()
+    prune()
+    return dest
+
+
+def _check_reason(reason: str) -> None:
     if reason not in RETENTION:
         raise ValueError(
             f"unknown backup reason {reason!r}; expected one of "
             f"{sorted(RETENTION)}"
         )
-    src_path = src_path or db_path()
+
+
+def snapshot(
+    src: sqlite3.Connection,
+    src_path: str,
+    reason: str,
+    progress: Optional[Callable[[int, int, int], object]] = None,
+) -> str:
+    """Copy ``src`` into a new backup file and return its path. Does not prune.
+
+    ``src_path`` is the file that ``src`` has open; the cleanup must not delete it.
+    The copy is written under a temporary name that ``list_backups`` ignores and
+    renamed once complete, so an interrupted copy is never offered for restore.
+    ``progress`` is passed on to ``sqlite3.Connection.backup``.
+    """
+    _check_reason(reason)
     when = utc_now()
-    # A same-second collision (e.g. two backups within one second) would
-    # otherwise overwrite; bump the timestamp forward a second until the name is
-    # free so every backup stays a distinct, pattern-parseable file.
-    while True:
-        dest = os.path.join(
-            backups_dir(), f"wattracker-{when.strftime(_TS_FMT)}-{reason}.db"
-        )
-        if not os.path.exists(dest):
-            break
-        when += _dt.timedelta(seconds=1)
-    src = sqlite3.connect(src_path)
+    folder = backups_dir()
+    remove_stale_temp(folder, _TEMP_PREFIX, src_path)
+    fd, temp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".tmp", dir=folder)
+    os.close(fd)
     try:
-        dst = sqlite3.connect(dest)
+        # Closing the last connection checkpoints the live file; see db.connect.
+        src.execute("PRAGMA checkpoint_fullfsync=ON")
+        dst = sqlite3.connect(temp)
         try:
-            src.backup(dst)
+            src.backup(dst, progress=progress)
         finally:
             dst.close()
-    finally:
-        src.close()
-    # A backup is a full copy of the DB (password hashes, encrypted creds) - keep
-    # it owner-only.
-    _restrict(dest, 0o600)
-    prune()
+        # A backup is a full copy of the DB (password hashes, encrypted creds) -
+        # keep it owner-only.
+        _restrict(temp, 0o600)
+        # A same-second collision (e.g. two backups within one second) would
+        # otherwise overwrite; bump the timestamp forward a second until the
+        # name is free so every backup stays a distinct, pattern-parseable file.
+        while True:
+            dest = os.path.join(
+                folder, f"wattracker-{when.strftime(_TS_FMT)}-{reason}.db"
+            )
+            if not os.path.exists(dest):
+                break
+            when += _dt.timedelta(seconds=1)
+        os.rename(temp, dest)
+    except BaseException:
+        for path in (temp, temp + "-journal"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
     return dest
+
+
+def remove_stale_temp(folder: str, prefix: str, *databases: str) -> None:
+    """Delete temp files that a killed run left in ``folder``.
+
+    Only regular files named as ``mkstemp`` does with ``prefix`` and ".tmp", and
+    the journals SQLite keeps beside them. Only ones untouched for an hour: a
+    younger one may belong to a backup or restore that is still running.
+
+    A database can have such a name too. The app's own, those in ``databases``
+    and the files SQLite keeps beside them are never deleted.
+    """
+    temp_name = re.compile(re.escape(prefix) + r"[a-z0-9_]{8}\.tmp(-journal)?")
+    keep = [
+        base + suffix
+        for database in (db_path(), *databases)
+        for base in (os.fspath(database), os.path.realpath(database))
+        for suffix in ("", "-wal", "-shm", "-journal")
+    ]
+    for name in os.listdir(folder):
+        if not temp_name.fullmatch(name):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            found = os.lstat(path)
+            if (
+                stat.S_ISREG(found.st_mode)
+                and time.time() - found.st_mtime > 3600
+                and not any(_is_at(found, k) for k in keep)
+            ):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _is_at(found: os.stat_result, path: str) -> bool:
+    """Whether ``path`` leads to the file ``found``. ``OSError`` if unknown.
+
+    Asks the filesystem, since one file can go by paths that differ in case or
+    lead through a symlink.
+    """
+    try:
+        return os.path.samestat(found, os.stat(path))
+    except FileNotFoundError:
+        return False
 
 
 def list_backups() -> List[dict]:
@@ -137,9 +223,12 @@ def list_backups() -> List[dict]:
     return out
 
 
-def prune() -> List[str]:
+def prune(*protect: Optional[str]) -> List[str]:
     """Enforce per-reason retention caps, deleting the oldest excess backups.
 
+    ``protect`` are files this pass must not delete, whatever their age and
+    however their path is spelled. They are only spared, not exempted: a later
+    prune may still remove them. None is ignored.
     Returns the list of deleted paths.
     """
     by_reason: Dict[str, List[dict]] = {}
@@ -150,6 +239,8 @@ def prune() -> List[str]:
         keep = RETENTION.get(reason, 0)
         for b in items[keep:]:
             try:
+                if any(p and _is_at(os.stat(b["path"]), p) for p in protect):
+                    continue
                 os.remove(b["path"])
                 deleted.append(b["path"])
             except OSError:

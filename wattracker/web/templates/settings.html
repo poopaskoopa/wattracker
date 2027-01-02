@@ -19,6 +19,7 @@
    a window opened by a connector device may not issue credentials. #}
 {% if refusal_message %}<p class="alert" role="alert">{{ refusal_message }}</p>{% endif %}
 {% if cred_message %}<p class="{{ 'alert' if cred_is_alert else 'ok' }}">{{ cred_message }}</p>{% endif %}
+{% if cred_note %}<p class="hint">{{ cred_note }}</p>{% endif %}
 {% if backup_message %}<p class="{{ 'alert' if 'failed' in backup_message else 'ok' }}">{{ backup_message }}</p>{% endif %}
 {% if dir_message %}<p class="alert">{{ dir_message }}</p>{% endif %}
 {% if ftp_message %}<p class="alert" role="alert">{{ ftp_message }}</p>{% endif %}
@@ -44,8 +45,14 @@
    suggested one. Setting FTP below records a manual entry for today.</p>
 
 <form method="post" action="/settings" class="settings-form" id="settings-form">
+    {# No min, max or step limit on the number fields: a browser enforces those
+       by refusing to submit the WHOLE form, and it applies them to the stored
+       value this page prefills as well as to a typed one. Zwift supplies
+       weights like 72.57, and older installs can hold values outside today's
+       range. The server checks each field on its own, reports a bad one and
+       saves the rest. #}
     <label>Training FTP ({{ ftp_min }}&ndash;{{ ftp_max }} watts):
-        <input type="number" step="any" min="{{ ftp_min }}" max="{{ ftp_max }}" name="ftp"
+        <input type="number" step="any" name="ftp"
                value="{{ ftp_form_value }}">
     </label>
     {# What the field held when this page was rendered, and the FTP state it was
@@ -62,9 +69,9 @@
         <input type="text" name="zwift_id"
                value="{{ settings.zwift_id or '' }}">
     </label>
-    <label>Weight (kg) &mdash; used for W/kg everywhere:
-        <input type="number" step="0.1" min="{{ weight_min }}" max="{{ weight_max }}"
-               name="weight_kg" value="{{ weight_form_value }}">
+    <label>Weight ({{ weight_min }}&ndash;{{ weight_max }} kg) &mdash; used for W/kg everywhere:
+        <input type="number" step="any" name="weight_kg"
+               value="{{ weight_form_value }}">
         <span class="hint">Saving records a dated log for today. Dated
             weigh-ins logged on the Profile page take precedence per date, and
             Zwift fills dates you have not logged.</span>
@@ -148,7 +155,7 @@
                value="{{ settings.workouts_dir or '' }}">
     </label>
     <fieldset class="zwift-account">
-        <legend>Zwift account (for fetching your race results)</legend>
+        <legend>Zwift account (optional, for fetching your race results)</legend>
         <p class="hint">Used only to log in to Zwift / ZwiftPower and download
            your race results and rider ID. Credentials never leave this
            machine except to Zwift&rsquo;s own servers.
@@ -162,7 +169,11 @@
            {% endif %}
         </p>
         <label>Zwift email:
-            <input type="email" name="zwift_email"
+            {# Not type=email: a browser refuses to submit the WHOLE form over
+               a malformed value in one, so an optional Zwift field could block
+               saving FTP or folders. The server checks it instead. #}
+            <input type="text" inputmode="email" name="zwift_email"
+                   autocapitalize="none" spellcheck="false"
                    value="{{ settings.zwift_email or '' }}" autocomplete="off">
         </label>
         <label>Zwift password{% if zwift_creds_saved %} (saved &mdash; leave blank to keep){% endif %}:
@@ -236,7 +247,7 @@
         <button type="submit">Save cloud settings</button>
     </form>
     <dl class="cloud-sync-status">
-        <dt>Enrollment</dt><dd>{{ 'Enrolled' if cloud_sync.enrolled else 'Not enrolled' }}</dd>
+        <dt>Enrollment</dt><dd>{% if cloud_sync.busy %}Busy with another cloud operation. Reload this page in a minute.{% elif cloud_sync.enrolled %}Enrolled{% else %}Not enrolled{% endif %}</dd>
         <dt>Last successful push</dt><dd>{{ cloud_sync.last_success_display or 'Never' }}</dd>
         <dt>Pending objects</dt><dd>{{ cloud_sync.pending }}</dd>
         <dt>Status</dt><dd>{% if cloud_sync.last_error %}{{ cloud_sync.last_error }}{% elif cloud_sync.retry %}Retry scheduled (attempt {{ cloud_sync.retry }}){% elif cloud_sync.enabled and cloud_sync.pending %}Queued ({{ cloud_sync.pending }} objects){% elif cloud_sync.enabled and cloud_sync.last_success is none %}Waiting for first sync{% elif cloud_sync.enabled %}Up to date{% else %}Disabled{% endif %}</dd>
@@ -291,13 +302,15 @@
     {% endfor %}
     </tbody></table>
     {% endif %}
-    {% if cloud_sync.enrolled and cloud_wipe_enabled %}
+    {% if cloud_wipe_host and cloud_wipe_enabled %}
     <section class="cloud-wipe-settings" aria-labelledby="cloud-wipe-heading">
         <h4 id="cloud-wipe-heading">Delete all cloud data</h4>
         <p class="hint"><strong>This permanently destroys all data synced to the cloud</strong>
-           and all paired-device access. It is different from revoking a device:
-           revocation keeps your cloud data.</p>
+           at <strong>{{ cloud_wipe_host }}</strong> and all paired-device access.
+           It is different from revoking a device: revocation keeps your cloud data.</p>
         <form method="post" action="/settings/cloud/wipe">
+            <input type="hidden" name="installation" autocomplete="off"
+                   value="{{ cloud_sync.installation_reference }}">
             <label>Type <code>DELETE ALL CLOUD DATA</code> to confirm
                 <input type="text" name="confirmation" autocomplete="off"
                        required></label>

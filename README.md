@@ -4,6 +4,11 @@ A local, cross-platform cycling training app for `.fit` analysis, rider
 profiling, adaptive workout planning, Zwift export, race/calendar tracking,
 and optional BLE/ERG riding.
 
+> **Setting up, or recovering from a lost computer, phone or cloud?** Follow
+> [Disaster recovery and new-user setup](docs/disaster-recovery.md). It covers
+> which desktop build to install, restoring data, redeploying the cloud,
+> pairing phones, and who is allowed to use the cloud (invitation only).
+
 ## How it is put together
 
 wattracker is one application with three roles. On a single machine all three
@@ -154,6 +159,9 @@ ad-hoc. Neither local signature satisfies Gatekeeper on another Mac; see
 [the macOS packaging guide](docs/macos-packaging.md) for signing and
 notarization caveats.
 
+To keep such an app current without rebuilding it by hand, see
+[Automatic local updates](docs/macos-packaging.md#automatic-local-updates).
+
 ## Test
 
 ```sh
@@ -194,6 +202,10 @@ to cycling equipment over BLE:
 - The workout clock **auto-pauses at 0 W and auto-starts when you pedal**, and
   auto-stops after a short grace period of continuous 0 W (or when segments
   finish). Completed rides are saved as activities and feed CTL/ATL/FTP.
+
+Pressing **Stop** while the sensors are still connecting calls the ride off. The
+app takes control of the trainer only after everything has connected and the
+ride is still wanted, so until then the trainer is not touched.
 
 BLE hardware support is an **optional extra** — the core app and test suite run
 without it:
@@ -400,6 +412,17 @@ Only **one connector per account** may run at a time. A second one takes over,
 and the first stops with a message saying so rather than fighting it for the
 connection.
 
+The connector has **55 seconds** to connect the sensors of a ride and take
+control of the trainer. A Bluetooth call that has not answered by then is given
+up on, and the Ride page says that Bluetooth did not answer. Wake every sensor
+before you connect, and leave out any you are not using: one that is asleep
+costs up to 20 seconds.
+
+Update the connector along with the server. Versions that differ still ride
+together, but **Stop** during connecting leaves the trainer untouched only when
+both are current. If either is older, the connector takes control of the trainer
+as it connects, and lets go of it again once it has finished.
+
 If the connector is not running, the server keeps working: pages load, plans
 generate, and the **Download .zip** / **Download .zwo** buttons still export
 by hand. Only the automatic reads and writes to the Zwift folders wait.
@@ -580,9 +603,10 @@ build.
 What stays disabled is deliberate. The Windows *test* job remains gated because
 the full suite already runs on `ubuntu-24.04` in the `Cloud` workflow;
 duplicating it on hosted Windows buys little for the wall time it costs. The
-signed-release workflows (`windows-release.yml`, `macos-release.yml`) fire only
-on a `v*` tag and are gated for want of a code-signing certificate, so every
-shipped binary is still an unsigned local build. The containerized cloud checks
+signed-release workflows fire only on a `v*` tag. `windows-release.yml` is
+disabled for want of a code-signing certificate; `macos-release.yml` is enabled
+but stops at the certificate import until the signing secrets exist. So no
+shipped binary carries a publisher signature yet. The containerized cloud checks
 run on hosted `ubuntu-latest` Linux and build the `linux/amd64` image, verify
 its cloud imports, and report image/base provenance; Azure-backed startup still
 needs a protected deployment environment. Windows executables must be built on

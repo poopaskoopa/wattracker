@@ -64,6 +64,14 @@
 /android/**/*.gradle.kts      @poopaskoopa
 /android/**/gradle.properties @poopaskoopa
 
+# The desktop release path (#575). The macos-code-signing and
+# windows-code-signing jobs run the packaging/ signing scripts with the
+# certificate and notary key in reach. The rest of packaging/ and
+# pyproject.toml decide what the unprivileged build job installs, freezes and
+# hands over to be signed.
+/packaging/                  @poopaskoopa
+/pyproject.toml              @poopaskoopa
+
 # Run on the owner's machine with privileged credentials: the iOS release
 # secret uploader and distribution certificate tooling, the Azure deploy and
 # budget-hook scripts, and the pre-push guardrail hook.

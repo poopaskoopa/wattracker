@@ -54,6 +54,9 @@ contract is:
 
 ### One-time operator bootstrap
 
+Before every invitation, [check that the installation list has
+room](disaster-recovery.md#check-for-room-first).
+
 The operator runs `python -m wattracker.cloud.admin invite`. The tool reads
 `WATTRACKER_CLOUD_OPERATOR_TOKEN` or the `wattracker.cloud` OS keychain entry
 `operator-token`; it never accepts the token as an argument. Set the read
@@ -79,15 +82,46 @@ seconds, it reports that it may be scaling up from zero and should be retried;
 it does not retry automatically. Other transport failures remain the generic
 `cloud admin request failed` message.
 
+When the deployment is restricted to Cloudflare
+([cloudflare-front-door.md](cloudflare-front-door.md)), the endpoint must be the
+custom domain. The Azure hostname answers `403`, and the CLI says so.
+
 The operator gives the printed, one-time invitation to the rider. The rider
 pastes it into the desktop cloud settings with the printed read endpoint. The
 desktop enrolls against the read endpoint, stores the HTTPS sync endpoint in
 the enrollment response, and sends only `/api/v1/sync/*` requests there. The
 sync URL is deployment configuration, not a rider-editable form field. A
 migrated installation keeps its old endpoint as the read endpoint and reports
-that the sync endpoint is not configured until it is enrolled again. From there, phones are
-paired by the desktop with the normal pairing flow. Operators can audit the enrolled writer
-installations with `list-installations` and revoke one with
+that the sync endpoint is not configured until it is enrolled again. Every
+invitation creates a new, empty installation, so enrolling again (after restoring
+a database on a new machine, or to leave a persistent `409` stale revision)
+republishes that rider's whole snapshot. Phones paired with the old installation
+must be paired again. The old installation is not deleted, and its phones keep
+read access to it. Once its writer credential has been replaced, the desktop can
+no longer list or revoke those phones or wipe that data; only the operator can
+revoke the old installation. So before enrolling again, first revoke any phone
+that should lose access, then wipe if the data should go. Wiping comes last
+because it removes the credential that revoking needs. The wipe form names the
+cloud host it will empty and is valid only for the installation that page
+showed. After enrolling again or restarting the app, a page that was already
+open deletes nothing and asks for a fresh confirmation. A pairing code that has
+not expired (15 minutes at most) can still join the old installation after the
+desktop has enrolled again. Settings stops showing such a code, but do not use
+one from a screenshot or from a page that was already open.
+
+While the credential is being replaced, the desktop forgets both old endpoints,
+so that the new credential is not sent to the old deployment. If the desktop app
+stops at that point, or the system credential store refuses the change, sync and
+every device operation report that enrollment is not complete. If the credential
+store was only locked, unlock it and try again: the old installation comes back
+when its credential is still there, unless the app was restarted meanwhile.
+Otherwise enroll again with a new invitation. A power loss or an operating
+system crash is reported the same way: each step is written to disk before the
+next one relies on it. If the credential store is already locked when enrollment
+starts, it stops there; nothing has changed and the invitation can still be used.
+
+After enrolling, phones are paired by the desktop with the normal pairing flow.
+Operators can audit the enrolled writer installations with `list-installations` and revoke one with
 `revoke-installation <operator_handle-or-credential-id>`. The list's
 `operator_handle` is an opaque durable row-key handle, not the writer
 credential id shown by the rider's desktop. Revoke accepts either that handle
@@ -244,6 +278,25 @@ no growth and no jitter — a shorter one would pin every paired phone to a
 permanent poll against a deployment switched off to stop it spending. No client
 change was needed for any of this: the iOS session already classified 503 as
 throttling rather than as a revoked credential, and still does.
+
+A fault in the credential, context, enrollment, pairing or replay storage gives
+that same 503 on every route, enrollment and pairing included, and so does a
+scope guard held by another process, or a process with no room for another
+reader context. A context refresh in particular answers 503 and not 404,
+because two 404s make a phone remove itself. The container log names the error
+type.
+
+The write behind a 503 may still have committed. Repeating it with a new nonce
+is safe, but a pairing code or invitation may already be spent, and then the
+repeat answers 404 and a new one is needed.
+
+The SDK also repeats a write itself after Azure answers 5xx, and if the first
+copy had committed, the repeat conflicts with it. Each row therefore carries a
+random `Attempt` value from its last write, and a conflict is read back: only
+the call that wrote that value treats the write as its own. A row without the
+value, from an older version, is always somebody else's. A missing table counts
+as a fault, not as a missing row. A wipe that fails after it started answers 503
+without `Retry-After`, because the writer credential is deleted first.
 
 Because refresh consumes replay nonces, the read plane now claims them
 durably. It writes those claims to the `CloudAuth` table its managed identity
@@ -1064,7 +1117,8 @@ require_persistent_security=True)` refuses a non-durable quota manager at boot,
 the same way it refuses an in-memory auth backend. The process-local manager
 remains for tests and local development.
 
-The unauthenticated admission guard is a process-local load shaper for each
+The admission guard runs only after a request has authenticated, so it does
+not limit anonymous traffic. It is a process-local load shaper for each
 replica; it is not a durable gateway rate policy. Durable daily counters apply
 after the request has passed the relevant authentication boundary, and
 exact-origin CORS constrains browsers but does not constrain non-browser

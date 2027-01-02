@@ -1006,10 +1006,20 @@ def create_cloud_app(
 
     @app.exception_handler(SecurityStateUnavailable)
     async def _security_state_unavailable(
-        _request: Request, _exc: SecurityStateUnavailable
+        _request: Request, exc: SecurityStateUnavailable
     ) -> Response:
         """Keep unreadable authorization state neutral and retryable."""
 
+        # The response says nothing, so this line is all an operator gets.
+        # Types and a status only: storage messages can carry row keys.
+        cause: BaseException = exc
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        _log.warning(
+            "security state unavailable: %s status=%s",
+            type(cause).__name__,
+            getattr(cause, "status_code", None),
+        )
         return _error(
             503,
             PUBLIC_UNAVAILABLE_DETAIL,
@@ -1120,8 +1130,10 @@ def create_cloud_app(
                 activity = await run_in_threadpool(
                     state.store.get, namespace, scope, f"activity-{activity_id}"
                 )
-            except Exception:
-                raise SecurityStateUnavailable("activity lookup unavailable")
+            except Exception as exc:
+                raise SecurityStateUnavailable(
+                    "activity lookup unavailable"
+                ) from exc
             if activity is None or getattr(activity, "deleted", False) or getattr(activity, "kind", None) != "activity":
                 return _not_found()
             try:
@@ -1268,6 +1280,8 @@ def create_cloud_app(
                 invitation = state.enrollments.create(
                     new_installation_id(), new_installation_id(), subject=subject
                 )
+            except SecurityStateUnavailable:
+                raise
             except (ValueError, RuntimeError):
                 return _not_found()
             return JSONResponse({
@@ -1462,6 +1476,10 @@ def create_cloud_app(
                         capabilities=DEFAULT_DEVICE_CAPABILITIES,
                         subject=subject,
                     )
+            except SecurityStateUnavailable:
+                # Possibly after the invitation was spent.  A retry then gets
+                # the 404 of a used invitation, never a second writer.
+                raise
             except (ValueError, RuntimeError, PublicKeyUnavailable):
                 return _not_found()
             context_token, _context = state.credentials.issue_reader_context_for_scope(
@@ -1545,6 +1563,10 @@ def create_cloud_app(
                     # it holds at once rather than in five minutes' time.
                     device_credential_id=getattr(device, "credential_id", None),
                 )
+            except SecurityStateUnavailable:
+                # A storage fault or a busy scope guard says nothing about
+                # this device, and two 404s make a phone unpair itself.
+                raise
             except (ValueError, RuntimeError):
                 return _not_found()
             # "Last seen" is how the rider tells the lost phone from the one
@@ -1650,6 +1672,8 @@ def create_cloud_app(
                 )
             try:
                 minted = state.pairings.create(namespace, scope, subject=subject)
+            except SecurityStateUnavailable:
+                raise
             except (ValueError, RuntimeError):
                 return _error(503, "pairing unavailable")
             return JSONResponse({
@@ -1843,6 +1867,8 @@ def create_cloud_app(
             namespace, scope = verified
             try:
                 devices = state.credentials.list_devices_for_scope(namespace, scope)
+            except SecurityStateUnavailable:
+                raise
             except (ValueError, RuntimeError):
                 return _error(503, "device listing unavailable")
             caller_id = getattr(credential, "credential_id", "")
@@ -1917,6 +1943,8 @@ def create_cloud_app(
                 outcome = state.credentials.revoke_device_in_scope(
                     credential_id, namespace, scope
                 )
+            except SecurityStateUnavailable:
+                raise
             except (ValueError, RuntimeError):
                 return _error(503, "revocation unavailable")
             if outcome is None:
@@ -2077,7 +2105,11 @@ def create_cloud_app(
                 store=state.store,
                 security_backend=security_backend,
             ):
-                return _error(503, "cloud wipe unavailable")
+                return _error(
+                    503,
+                    "cloud wipe unavailable",
+                    retry_after=PUBLIC_UNAVAILABLE_RETRY_AFTER,
+                )
 
             # Construct this before deleting credentials.  In particular, do
             # not serialize the credential or report after the self-destruct.
@@ -2102,6 +2134,8 @@ def create_cloud_app(
             except Exception:
                 # A partial or unavailable destructive operation must not be
                 # reported as success and must not expose storage details.
+                # No Retry-After: the writer credential goes first, so a
+                # repeat may only find a 404.
                 return _error(503, "cloud wipe unavailable")
             if not report.complete:
                 return _error(503, "cloud wipe incomplete")

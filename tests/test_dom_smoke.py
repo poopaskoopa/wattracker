@@ -1749,9 +1749,227 @@ def test_simulated_ride_finish_says_complete_without_asking_for_rpe(
     page.wait_for_selector("#rideDoneDialog[open]", timeout=20_000)
     assert page.locator("#rideDoneRate").is_hidden()
     assert "Simulated" in page.locator("#rideDoneStatus").inner_text()
+    assert "nothing was saved" in page.locator("#rideDoneStatus").inner_text()
+    summary = page.locator("#rideDoneSummary").inner_text()
+    assert "simulated" in summary
+    assert "ridden" not in summary and "saved" not in summary
+    assert page.locator("#rideDoneActivityLink").is_hidden()
     page.keyboard.press("Escape")
     page.wait_for_selector("#rideDoneDialog:not([open])", state="attached")
     _assert_clean(console_errors, "/ride sim finish")
+
+
+# A ride socket with no server behind it, so a simulation and a real ride can
+# each be held open, stopped and closed in turn on the same page.
+_FAKE_RIDE_SOCKET_JS = """
+(() => {
+    const Native = window.WebSocket;
+    window.__rideSockets = [];
+    function Fake(url) {
+        this.url = url;
+        this.readyState = Native.OPEN;
+        this.sent = [];
+        window.__rideSockets.push(this);
+    }
+    Fake.prototype.send = function (data) { this.sent.push(data); };
+    Fake.prototype.close = function () {
+        if (this.readyState === Native.CLOSED) return;
+        this.readyState = Native.CLOSED;
+        if (this.onclose) this.onclose({});
+    };
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(
+        (k) => { Fake[k] = Native[k]; });
+    window.WebSocket = Fake;
+})();
+"""
+
+_REAL_STOP_WORDING = (
+    "End the ride now?",
+    "The rest of the workout is discarded and the ride is saved.",
+    "Finishing the ride and saving...",
+)
+_SIM_STOP_WORDING = (
+    "End the simulation now?",
+    "The simulation ends here. Nothing is saved.",
+    "Ending the simulation...",
+)
+
+
+_CONNECTED = {"status": "connected", "devices": {}, "erg_available": False,
+              "erg_enabled": False, "warnings": []}
+
+
+def _tell_ride_page(page, frame):
+    page.evaluate(
+        "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+        frame)
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_stopping_a_ride_before_it_begins_does_not_look_like_a_saved_one(
+    page, live_server, console_errors, monkeypatch, answered
+):
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#connectBtn")
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert "nothing to save" in page.locator("#endRideDialogText").inner_text()
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+    status = page.locator("#connectionStatus")
+    assert status.inner_text() == "Stopping before the ride begins..."
+    said = "Stopped before the ride began. Nothing was saved."
+    if answered:
+        _tell_ride_page(page, {"status": "not_started", "message": said})
+        assert status.inner_text() == said
+        page.evaluate("window.__rideSockets.at(-1).close()")
+    else:
+        # A connect under way can outlast the page's patience.
+        page.wait_for_function(
+            "() => window.__rideSockets.at(-1).readyState === 3", timeout=15_000)
+    assert status.inner_text() == said
+    assert page.locator("#rStatus").inner_text() == "idle"
+    assert page.locator("#stopBtn").is_disabled()
+    assert page.locator("#connectBtn").is_enabled()
+    assert page.locator("#connectBtn").get_attribute("aria-busy") == "false"
+    assert page.locator("#rideDoneDialog[open]").count() == 0
+
+    # And the next ride's stop is a real one again.
+    page.click("#connectBtn")
+    _tell_ride_page(page, _CONNECTED)
+    page.click("#stopBtn")
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+    assert status.inner_text() == "Finishing the ride and saving..."
+    _assert_clean(console_errors, "/ride stopped before it began")
+
+
+@pytest.mark.parametrize("native_dialog", [True, False])
+def test_ride_stop_wording_says_whether_the_ride_is_saved(
+    page, live_server, console_errors, monkeypatch, native_dialog
+):
+    """Stopping a simulation must not promise a save, and a real ride started
+    afterwards on the same page must get its own wording back."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    confirms = []
+    page.on("dialog", lambda d: (confirms.append(d.message), d.accept()))
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    if not native_dialog:
+        page.evaluate(
+            "document.getElementById('endRideDialog').showModal = undefined")
+
+    rides = [
+        ("#simBtn", True, _SIM_STOP_WORDING),
+        ("#connectBtn", False, _REAL_STOP_WORDING),
+        ("#simBtn", True, _SIM_STOP_WORDING),
+    ]
+    for start, simulated, (title, text, status) in rides:
+        page.click(start)
+        page.wait_for_selector("#stopBtn:not([disabled])")
+        assert page.evaluate(
+            "window.__rideSockets.at(-1).url.includes('sim=1')") is simulated
+        if not simulated:
+            _tell_ride_page(page, _CONNECTED)
+        page.click("#stopBtn")
+        if native_dialog:
+            page.wait_for_selector("#endRideDialog[open]")
+            assert page.locator("#endRideDialogTitle").inner_text() == title
+            assert page.locator("#endRideDialogText").inner_text() == text
+            page.click("#endRideConfirmBtn")
+        page.wait_for_function("() => window.__rideSockets.at(-1).sent.length")
+        assert page.locator("#connectionStatus").inner_text() == status
+        page.evaluate("window.__rideSockets.at(-1).close()")
+        page.wait_for_selector("#stopBtn[disabled]")
+    expected = [] if native_dialog else [
+        f"{title} {text}" for _start, _sim, (title, text, _status) in rides]
+    assert confirms == expected
+    _assert_clean(console_errors, "/ride stop wording")
+
+
+def test_ride_page_says_what_a_starting_ride_is_waiting_for(
+    page, live_server, console_errors, monkeypatch
+):
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#connectBtn")
+    page.evaluate(
+        "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+        {"status": "waiting", "message": "Waiting for an upload"})
+    assert page.locator(
+        "#connectionStatus").inner_text() == "Waiting for an upload"
+    assert page.locator("#rStatus").inner_text() == "connecting"
+    _assert_clean(console_errors, "/ride waiting")
+
+
+@pytest.mark.parametrize("first, wording", [
+    ("#simBtn", _SIM_STOP_WORDING),
+    ("#connectBtn", _REAL_STOP_WORDING),
+])
+def test_ride_stop_dialog_does_not_outlive_the_ride_it_asked_about(
+    page, live_server, console_errors, monkeypatch, first, wording
+):
+    """A stop dialog left open while a queued connection takes over must close
+    without ending the new ride, so its answer and wording cannot carry over."""
+    from wattracker.ble import devices as bledevices
+
+    monkeypatch.setattr(bledevices, "bluetooth_available", lambda: (True, "ok"))
+    page.add_init_script(_FAKE_RIDE_SOCKET_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+
+    def deliver(frame):
+        page.evaluate(
+            "(f) => window.__rideSockets.at(-1).onmessage({data: JSON.stringify(f)})",
+            frame)
+
+    connected = {"status": "connected", "devices": {"power": "FakePM"},
+                 "erg_available": False, "erg_enabled": False, "warnings": []}
+    running = {"status": "running", "elapsed": 5, "power": 180,
+               "target_watts": 100, "segment_index": 0, "segment_count": 3,
+               "progress": 0.1, "intensity_bias": 1}
+
+    page.click(first)
+    if first == "#connectBtn":
+        deliver(connected)
+    deliver(running)
+    page.click("#connectBtn")
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogText").inner_text() == wording[1]
+
+    # The first ride's socket closes and the queued connection opens.
+    page.evaluate("window.__rideSockets.at(-1).close()")
+    page.wait_for_function("() => window.__rideSockets.length === 2")
+    deliver(connected)
+    deliver(running)
+    page.wait_for_selector("#endRideDialog:not([open])", state="attached")
+    assert page.evaluate("window.__rideSockets[1].sent") == []
+    assert page.evaluate("window.__rideSockets[1].readyState") == 1
+    assert page.locator("#rStatus").inner_text() == "running"
+
+    # Asking again is about the real ride, and does end it.
+    page.click("#stopBtn")
+    page.wait_for_selector("#endRideDialog[open]")
+    assert page.locator("#endRideDialogTitle").inner_text() == _REAL_STOP_WORDING[0]
+    assert page.locator("#endRideDialogText").inner_text() == _REAL_STOP_WORDING[1]
+    page.click("#endRideConfirmBtn")
+    page.wait_for_function("() => window.__rideSockets[1].sent.length === 1")
+    assert json.loads(page.evaluate("window.__rideSockets[1].sent[0]")) == {
+        "action": "stop"}
+    _assert_clean(console_errors, "/ride stop dialog across a handover")
 
 
 # The ride socket is the only way a "connected" frame reaches the page, and a
@@ -1769,10 +1987,20 @@ def _inject_connected_frame(page, warnings):
             function Tracked(url, protocols) {
                 const socket = protocols === undefined
                     ? new Native(url) : new Native(url, protocols);
+                // The simulation is over in about a second. Hold back what
+                // follows the injected frame, so that on a slow machine the
+                // ride does not end while the test is still looking at it.
+                socket.addEventListener('close', (event) => {
+                    if (window.__injected) event.stopImmediatePropagation();
+                });
                 socket.addEventListener('message', (event) => {
+                    if (window.__injected) {
+                        event.stopImmediatePropagation();
+                        return;
+                    }
                     let frame;
                     try { frame = JSON.parse(event.data); } catch (e) { return; }
-                    if (frame.status !== 'workout' || window.__injected) return;
+                    if (frame.status !== 'workout') return;
                     window.__injected = true;
                     window.setTimeout(() => {
                         socket.onmessage({data: JSON.stringify({
@@ -2175,20 +2403,17 @@ def _record_sends_and_answer_intensity(page):
     )
 
 
-# Both badges, as the rider sees them: the text of each, or None when it does
+# The intensity badge, as the rider sees it: its text, or None when it does
 # not render at all. Read in one page-side pass, because a hidden attribute
 # toggling under a live ride makes two separate Playwright queries disagree.
 _BADGE_STATE_JS = """() => {
-    const read = (id) => {
-        const el = document.getElementById(id);
-        if (!el || el.hidden) return null;
-        const style = getComputedStyle(el);
-        const box = el.getBoundingClientRect();
-        if (style.display === 'none' || style.visibility === 'hidden') return null;
-        if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
-        return el.textContent;
-    };
-    return {chart: read('rIntensityBiasChart'), card: read('rIntensityBias')};
+    const el = document.getElementById('rIntensityBias');
+    if (!el || el.hidden) return null;
+    const style = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    if (style.display === 'none' || style.visibility === 'hidden') return null;
+    if (Number(style.opacity) === 0 || box.width <= 0 || box.height <= 0) return null;
+    return el.textContent;
 }"""
 
 
@@ -2289,10 +2514,9 @@ def _wait_for(page, expression, timeout=10_000):
 
 
 def _wait_for_badge(page, text, timeout=10_000):
-    """Wait until BOTH badges render exactly `text` and are really visible."""
+    """Wait until the badge renders exactly `text` and is really visible."""
     page.wait_for_function(
-        "(want) => { const s = (" + _BADGE_STATE_JS + ")();"
-        " return s.chart === want && s.card === want; }",
+        "(want) => (" + _BADGE_STATE_JS + ")() === want",
         arg=text, timeout=timeout, polling=100)
 
 
@@ -2330,9 +2554,8 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
 ):
     """+/- in full screen is the only way to change intensity mid-ride.
 
-    Full screen hides the cards row, so the badge is asserted where the rider
-    actually is -- on the chart chip -- and the keys are asserted to be inert
-    before full screen, where they would otherwise fight ordinary page use.
+    The keys are asserted to be inert before full screen, where they would
+    otherwise fight ordinary page use.
     """
     _record_sends_and_answer_intensity(page)
     page.goto(f"{live_server.base}/ride")
@@ -2345,10 +2568,10 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -2361,17 +2584,17 @@ def test_ride_fullscreen_plus_minus_nudges_intensity_and_badges_it(
     # Down through neutral: the badge disappears at 0% and comes back negative.
     for _ in range(3):
         page.keyboard.press("-")
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     page.keyboard.press("-")
     _wait_for_ride_badge(page, "-1%")
 
     # Back out of full screen: the badge the rider set is still on the card.
     page.keyboard.press("Escape")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'false'")
-    assert _badge_state(page)["card"] == "-1%"
+    assert _badge_state(page) == "-1%"
 
     _assert_clean(console_errors, "/ride intensity nudge")
 
@@ -2386,8 +2609,8 @@ def test_ride_fullscreen_equals_and_underscore_are_aliases_for_plus_minus(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     for _ in range(3):
@@ -2412,8 +2635,8 @@ def test_ride_fullscreen_intensity_key_prevents_default_only_for_itself(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -2443,8 +2666,8 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate(
@@ -2460,7 +2683,7 @@ def test_ride_fullscreen_intensity_keys_are_inert_while_typing(
     page.keyboard.press("-")
     assert page.evaluate("window.__sent.filter("
                          "(d) => d.indexOf('adjust_intensity') >= 0)") == []
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
     assert page.evaluate(
         "document.getElementById('probeTypingInput').value"
     ) == "+-"
@@ -2479,8 +2702,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_the_status_reply_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     page.evaluate("window.__suppressRunningFrames = true")
@@ -2503,8 +2726,8 @@ def test_ride_fullscreen_intensity_badge_renders_from_a_state_frame_alone(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Bypass the send/reply machinery entirely: hand the socket a synthetic
@@ -2530,10 +2753,10 @@ _LOCK_NOTE = "Intensity locked during a ramp test"
 def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page, live_server, console_errors
 ):
-    """A ramp test refuses the nudge, so the chip must explain the dead key.
+    """A ramp test refuses the nudge, so the badge must explain the dead key.
 
     A `+0%` badge would be the wrong answer twice over: it reads as a bias the
-    rider set, and 0% is precisely the state the chip is meant to be absent
+    rider set, and 0% is precisely the state the badge is meant to be absent
     for. The note is transient -- the 1 Hz state frames must not wipe it the
     instant it appears, and it must not sit there for the rest of the ride.
     """
@@ -2542,12 +2765,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     page.wait_for_load_state("networkidle")
     page.click("#simBtn")
     _wait_for_ride_start(page)
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                        ".getAttribute('aria-pressed') === 'true'")
 
     # Nothing is badged on an ordinary ride at 0%, before any key is pressed.
-    assert _badge_state(page) == {"chart": None, "card": None}
+    assert _badge_state(page) is None
 
     page.evaluate("window.__lockIntensity = true")
     page.keyboard.press("+")
@@ -2556,12 +2779,12 @@ def test_ride_fullscreen_intensity_locked_reply_shows_a_note_not_a_percentage(
     # It survives the state frames arriving underneath it...
     page.wait_for_timeout(1_500)
     shown = _badge_state(page)
-    assert shown["chart"] == shown["card"] == _LOCK_NOTE
-    assert "%" not in shown["chart"]
+    assert shown == _LOCK_NOTE
+    assert "%" not in shown
 
     # ...and then clears itself, back to the no-badge state of an unbiased ride.
-    _wait_for_ride(page, "document.getElementById('rIntensityBiasChart').hidden")
-    assert _badge_state(page) == {"chart": None, "card": None}
+    _wait_for_ride(page, "document.getElementById('rIntensityBias').hidden")
+    assert _badge_state(page) is None
 
     # The keys are not broken by the refusal: an unlocked ride still nudges.
     page.evaluate("window.__lockIntensity = false")
@@ -2714,6 +2937,107 @@ def test_settings_sticky_save_submits_the_form_from_the_top_of_the_page(
     _assert_clean(console_errors, "/settings sticky save submit")
 
 
+def test_a_stray_value_in_the_zwift_email_does_not_block_saving_settings(
+        page, live_server, console_errors):
+    """#601: Zwift is optional, so its fields must not veto the form.
+
+    As a type=email input, a value with no "@" (a login username filled in by
+    the browser or a password manager) made the browser refuse to submit, and
+    nothing on the page was saved. Only a real browser enforces that, so this
+    cannot be seen by posting to the route.
+    """
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    page.fill("input[name=zwift_email]", USERNAME)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    uid = db.get_user_by_username(USERNAME)["id"]
+    assert db.get_user_settings(uid)["timezone"] == "Asia/Tokyo"
+    assert "Settings saved." in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, "/settings stray Zwift email")
+
+
+@pytest.mark.parametrize("field, stored, refused", [
+    ("weight_kg", 72.57, None),
+    ("weight_kg", 12.5, "Weight not saved."),
+    ("weight_kg", 320, "Weight not saved."),
+    ("ftp", 219.4, None),
+    ("ftp", 12, "FTP not saved."),
+    ("ftp", 900, "FTP not saved."),
+])
+def test_a_stored_number_never_blocks_saving_other_settings(
+        page, live_server, console_errors, field, stored, refused):
+    """#601: Settings prefills these numbers, and a browser applies step, min
+    and max to a prefilled value too, refusing to submit the whole form.
+
+    Whatever is stored, an unrelated change has to reach the server. A value
+    the server will not take is still refused there, by itself and by name.
+    """
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        # How a Zwift-supplied weight arrives.
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+    assert float(page.input_value(f"input[name={field}]")) == stored
+
+    page.select_option("select[name=timezone]", "Asia/Tokyo")
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    settings = db.get_user_settings(uid)
+    assert settings["timezone"] == "Asia/Tokyo"
+    assert settings[field] == stored
+    alerts = page.inner_text("#settings-alerts")
+    assert "Settings saved." in alerts
+    if refused:
+        assert refused in alerts
+    else:
+        assert "not saved" not in alerts
+    _assert_clean(console_errors, f"/settings with stored {field}={stored}")
+
+
+@pytest.mark.parametrize("field, stored, typed", [
+    ("weight_kg", 70, "72.57"),
+    ("ftp", 250, "219.4"),
+])
+def test_a_typed_number_the_server_accepts_is_never_blocked(
+        page, live_server, console_errors, field, stored, typed):
+    """Typed, not stored: with no min, a browser counts steps from the value
+    the page prefilled, so a step limit only bites once the rider types."""
+    uid = db.get_user_by_username(USERNAME)["id"]
+    if field == "weight_kg":
+        assert db.record_weight(
+            uid, dt.date.today().isoformat(), stored, "zwift_ride")
+    else:
+        db.save_user_settings(uid, {"ftp": stored})
+    page.goto(f"{live_server.base}/settings")
+    page.wait_for_load_state("networkidle")
+
+    page.fill(f"input[name={field}]", typed)
+    with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/settings"), timeout=10_000):
+        page.click("#settings-save")
+    page.wait_for_load_state("networkidle")
+
+    assert db.get_user_settings(uid)[field] == pytest.approx(float(typed))
+    assert "not saved" not in page.inner_text("#settings-alerts")
+    _assert_clean(console_errors, f"/settings typed {field}={typed}")
+
+
 def test_a_rejected_setting_scrolls_its_message_into_view(
         page, live_server, console_errors):
     """Submitting from the bottom must not leave the reason off-screen above.
@@ -2725,8 +3049,7 @@ def test_a_rejected_setting_scrolls_its_message_into_view(
     """
     page.goto(f"{live_server.base}/settings")
     page.wait_for_load_state("networkidle")
-    # 30 W passes the input's own min/max (so the browser really submits) and
-    # is rejected server-side as implausible without a confirmation tick.
+    # 30 W is rejected server-side as implausible without a confirmation tick.
     page.fill("input[name=ftp]", "30")
     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
     page.click("#settings-save")
@@ -3137,17 +3460,10 @@ _HOLD_RIDE_OPEN_JS = """
 """
 
 
-def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
+def test_ride_readouts_show_live_values_windowed_and_in_full_screen(
     page, live_server, console_errors
 ):
-    """The hero and tiles carry the live numbers; the chart overlay repeats
-    them only in full screen, which hides everything outside the chart panel.
-
-    Windowed, a second copy of power/cadence/HR and the three clocks drawn
-    over the traces is clutter the readouts already answer. In full screen
-    those overlays are the only place the rider can read them, so they must
-    come back there.
-    """
+    """The hero and tiles carry the live numbers, and full screen keeps them."""
     page.add_init_script(_HOLD_RIDE_OPEN_JS)
     page.goto(f"{live_server.base}/ride")
     page.wait_for_load_state("networkidle")
@@ -3191,10 +3507,14 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
         "#rSeg": "2",
         "#rSegCount": str(expect["segments"]),
     }
-    for selector, want in readouts.items():
-        assert page.locator(selector).is_visible(), f"{selector} is not shown"
-        assert page.inner_text(selector).strip() == want, (
-            selector, page.inner_text(selector))
+
+    def assert_readouts():
+        for selector, want in readouts.items():
+            assert page.locator(selector).is_visible(), f"{selector} is not shown"
+            assert page.inner_text(selector).strip() == want, (
+                selector, page.inner_text(selector))
+
+    assert_readouts()
     # The hero number is the big one on the page.
     hero = page.evaluate(
         "() => parseFloat(getComputedStyle("
@@ -3202,29 +3522,18 @@ def test_ride_readouts_show_live_values_and_the_overlay_is_full_screen_only(
     assert hero >= 72, f"hero power is not at-a-glance size: {hero}px"
     assert "next" in page.inner_text("#rNextBlock")
 
-    # Windowed: the overlay copies are not drawn over the chart.
-    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
-        assert not page.locator(overlay).is_visible(), f"{overlay} shown windowed"
-
-    page.click("#chartFullscreenBtn")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    page.click("#rideFullscreenBtn")
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                          ".getAttribute('aria-pressed') === 'true'")
-    for overlay in (".ride-chart-metrics", ".ride-chart-clocks"):
-        assert page.locator(overlay).is_visible(), f"{overlay} hidden in full screen"
-    assert page.inner_text("#chartPowerValue") == "213"
-    assert page.inner_text("#chartCadenceValue") == "91"
-    assert page.inner_text("#chartHrValue") == "147"
-    assert page.inner_text("#clockBlock") == hms(expect["block"])
-    assert page.inner_text("#clockTotal") == hms(expect["left"])
+    assert_readouts()
     # The rider can still end the ride and toggle ERG from full screen.
     assert page.locator("#endWorkoutBtn").is_visible()
     assert page.locator("#endWorkoutBtn").is_enabled()
     assert page.locator("#ergBtn").is_visible()
 
     page.keyboard.press("Escape")
-    _wait_for_ride(page, "document.getElementById('chartFullscreenBtn')"
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
                          ".getAttribute('aria-pressed') === 'false'")
-    assert not page.locator(".ride-chart-metrics").is_visible()
     _assert_clean(console_errors, "/ride readouts")
 
 
@@ -3343,3 +3652,183 @@ def test_ftp_check_use_and_hr_max_buttons_submit_without_a_script_error(
     page.wait_for_url(re.compile(r"saved=1"))
     assert db.get_user_settings(uid)["hr_max"] is None
     _assert_clean(console_errors, "FTP check Use and HRmax buttons")
+
+
+def _stub_scan_status(page, **fields):
+    status = {"running": False, "directory": "/rides", "exists": True,
+              "total": 5, "found": 5, "imported": 2, "skipped": 0,
+              "not_offered": 0, "unread": 0, "incomplete": False,
+              "error": None, "ftp_estimate": None, **fields}
+    page.route("**/api/scan/status", lambda route: route.fulfill(json=status))
+
+
+SCAN_MESSAGES = [
+    ({"incomplete": True, "error": "the connector stopped responding"},
+     "Scan incomplete: the connector stopped responding"),
+    ({"error": "boom"}, "Scan failed: boom"),
+    ({"unread": 1}, "1 could not be imported and will be retried"),
+    ({"deferred": True, "notice": "It will run when the ride ends."},
+     "Scan deferred: It will run when the ride ends. 2 "),
+]
+
+
+@pytest.mark.parametrize("fields, expected", SCAN_MESSAGES)
+def test_activities_page_keeps_an_unfinished_scan_visible(
+    page, live_server, console_errors, fields, expected
+):
+    """Shown on load, because finish() reloads the page right after a scan."""
+    _stub_scan_status(page, **fields)
+    page.goto(f"{live_server.base}/activities")
+    playwright_api.expect(page.locator("#scanStatus")).to_contain_text(expected)
+    _assert_clean(console_errors, "/activities")
+
+
+@pytest.mark.parametrize("fields, expected", SCAN_MESSAGES)
+def test_setup_wizard_reports_an_unfinished_scan(
+    page, live_server, console_errors, fields, expected
+):
+    _stub_scan_status(page, **fields)
+    page.route("**/setup/check-directory", lambda route: route.fulfill(
+        status=202, json={"fit_count": 5}))
+    page.goto(live_server.base)
+    page.locator("#setup-check-directory").dispatch_event("click")
+    playwright_api.expect(
+        page.locator("#setup-scan-status")).to_contain_text(expected)
+    _assert_clean(console_errors, "setup wizard")
+
+
+# What the rider reads or presses mid-ride. All of it has to be inside the
+# viewport at once: full screen exists so that nobody scrolls from the saddle.
+_FULLSCREEN_ESSENTIALS = (
+    "#rideFullscreenBtn", "#rStatus", "#rPower", "#rTarget", "#rBlockLeft",
+    "#rProgress", "#rCad", "#rHr", "#rElapsed", "#rWorkoutLeft", "#rideChart",
+    "#ergBtn", "#endWorkoutBtn",
+)
+
+_FULLSCREEN_LAYOUT_JS = """(selectors) => {
+    const panel = document.getElementById('rideFullscreenPanel');
+    const outside = selectors.filter((selector) => {
+        const el = document.querySelector(selector);
+        const b = el.getBoundingClientRect();
+        return !panel.contains(el) || b.height <= 0 || b.top < 0 || b.left < 0
+            || b.bottom > innerHeight + 0.5 || b.right > innerWidth + 0.5;
+    });
+    // The unit ends the hero number; its box moves with overflowing text,
+    // which the shrunken column around it would not show.
+    const unit = document.querySelector('.ride-hero-value .unit').getBoundingClientRect();
+    const side = document.querySelector('.ride-hero-side').getBoundingClientRect();
+    return {
+        outside: outside,
+        scrolls: panel.scrollHeight > panel.clientHeight
+            || panel.scrollWidth > panel.clientWidth,
+        fills: panel.clientHeight === innerHeight && panel.clientWidth === innerWidth,
+        heroOverlap: unit.right > side.left + 0.5,
+        chart: document.getElementById('rideChart').getBoundingClientRect().height
+            / innerHeight,
+    };
+}"""
+
+_NO_FULLSCREEN_API_JS = """
+Element.prototype.requestFullscreen = undefined;
+Element.prototype.webkitRequestFullscreen = undefined;
+"""
+
+
+def _start_held_ride(page, live_server):
+    page.add_init_script(_HOLD_RIDE_OPEN_JS)
+    page.goto(f"{live_server.base}/ride")
+    page.wait_for_load_state("networkidle")
+    page.click("#simBtn")
+    page.wait_for_function("() => !!window.__workout", timeout=_RIDE_WAIT_TIMEOUT)
+    page.evaluate(
+        """() => window.__deliver({status: 'running', elapsed: 700,
+            total: window.__workout.duration_s, power: 1213, cadence: 91, hr: 147,
+            target_watts: 185, target_free: false, segment_index: 1,
+            segment_count: window.__workout.profile.length, progress: 0.25,
+            intensity_bias: 1.03})"""
+    )
+
+
+def _wait_for_fullscreen(page, on):
+    _wait_for_ride(page, "document.getElementById('rideFullscreenBtn')"
+                         f".getAttribute('aria-pressed') === '{str(on).lower()}'")
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "fallback"])
+def test_ride_fullscreen_fits_readouts_and_chart_without_scrolling(
+    page, live_server, console_errors, native
+):
+    """Power, clocks, chart and End ride share one screen at every laptop size.
+
+    The chart is sized by what the readouts leave over, so it also has to
+    follow the viewport down again: Chart.js writes a pixel height on the
+    canvas, and a canvas left in flow would hold the old height open.
+    """
+    if not native:
+        page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    assert page.evaluate("!!document.fullscreenElement") is native
+    assert page.inner_text("#rideFullscreenBtn") == "Exit full screen"
+
+    # Largest first, so every later size has to shrink the chart.
+    sizes = [
+        (1512, 982, 0.4), (1440, 900, 0.4), (1512, 860, 0.4), (1280, 720, 0.4),
+        (390, 844, 0.2), (844, 390, 0.3),
+    ]
+    if native:
+        # Chromium refuses to resize a window that is natively full screen,
+        # so that mode is measured at the one size it was entered at.
+        sizes = [(None, None, 0.4)]
+    for width, height, min_chart in sizes:
+        if width:
+            page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_timeout(250)
+        layout = page.evaluate(_FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS))
+        where = f"{width}x{height}: {layout}"
+        assert layout["fills"], where
+        assert not layout["outside"], where
+        assert not layout["scrolls"], where
+        assert not layout["heroOverlap"], where
+        assert layout["chart"] >= min_chart, where
+
+    _assert_clean(console_errors, "/ride full-screen layout")
+
+
+def test_ride_fullscreen_shows_the_sensor_notice_and_yields_escape_to_dialogs(
+    page, live_server, console_errors
+):
+    page.add_init_script(_NO_FULLSCREEN_API_JS)
+    _start_held_ride(page, live_server)
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+
+    # A sensor that failed to bind is reported inside the full-screen view.
+    page.evaluate("window.__deliver({status: 'connected', devices: {},"
+                  " workout: window.__workout,"
+                  " warnings: ['HR strap did not answer.']})")
+    page.wait_for_selector("#sensorNotice")
+    page.wait_for_timeout(200)
+    layout = page.evaluate(
+        _FULLSCREEN_LAYOUT_JS, list(_FULLSCREEN_ESSENTIALS) + ["#sensorNotice"])
+    assert not layout["outside"] and not layout["scrolls"], layout
+
+    # Escape answers an open dialog first and leaves full screen second.
+    page.evaluate("document.getElementById('endRideDialog').showModal()")
+    page.keyboard.press("Escape")
+    _wait_for(page, "!document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "true"
+    page.keyboard.press("Escape")
+    _wait_for_fullscreen(page, False)
+    assert page.inner_text("#rideFullscreenBtn") == "Full screen"
+
+    # End ride from full screen comes back to the page and asks.
+    page.click("#rideFullscreenBtn")
+    _wait_for_fullscreen(page, True)
+    page.click("#endWorkoutBtn")
+    _wait_for(page, "document.getElementById('endRideDialog').open")
+    assert page.get_attribute("#rideFullscreenBtn", "aria-pressed") == "false"
+    page.click("#endRideCancelBtn")
+
+    _assert_clean(console_errors, "/ride full-screen escape")

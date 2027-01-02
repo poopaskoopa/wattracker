@@ -98,11 +98,11 @@ class _Trainer:
         self.erg_available = True
         self.erg_enabled = False
 
-    async def async_enable_erg(self, watts=None):
+    async def async_enable_erg(self, watts=None, cancelled=None):
         self.calls.append(("enable", watts))
         self.erg_enabled = True
 
-    async def async_set_target_power(self, watts):
+    async def async_set_target_power(self, watts, cancelled=None):
         self.calls.append(("set", watts))
 
     async def async_stop(self):
@@ -128,7 +128,9 @@ class _FakeBleDevices:
     async def scan(self, timeout=5.0, attempts=2):
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, cancelled=None, abandoned=None
+    ):
         client = _FakeClient(self)
         return {
             "trainer": self.trainer,
@@ -173,10 +175,11 @@ class _LoopbackSession:
         self.label = label
         self.handlers = handlers
         self.ble_sink = None
+        self.prepares = False
         self.closed = False
         self.calls = []
 
-    async def call(self, method, params=None, *, timeout=None):
+    async def call(self, method, params=None, *, timeout=None, on_late=None):
         if self.closed:
             raise ConnectorUnavailable("connector disconnected")
         params = params or {}
@@ -362,7 +365,7 @@ def test_the_proxy_trainer_asks_for_a_rearm_only_when_it_means_it(tmp_path):
     class _Session:
         closed = False
 
-        async def call(self, method, params=None, *, timeout=None):
+        async def call(self, method, params=None, *, timeout=None, on_late=None):
             sent.append((method, params))
             return {"available": True, "enabled": True, "error": None}
 
@@ -1197,7 +1200,8 @@ def test_an_unattended_ride_ends_itself_once_the_rider_stops(
         assert rig.state.conn is not None, "still pedalling: keep recording"
         rig.pedals.power = 0
         for _ in range(200):
-            if rig.state.conn is None:
+            # Not ``conn``, which is gone a moment before the trainer is told.
+            if ("disable", None) in rig.trainer.calls:
                 break
             await asyncio.sleep(0.005)
 
@@ -1342,7 +1346,7 @@ def test_connector_unavailable_during_erg_does_not_latch_erg_off(
     original_call = rig.session.call
     session = rig.session
 
-    async def failing_call(method, params=None, *, timeout=None):
+    async def failing_call(method, params=None, *, timeout=None, on_late=None):
         nonlocal fail_erg_calls, failure_injected
         if method == "ble.set_erg":
             fail_erg_calls += 1

@@ -48,6 +48,7 @@ class FakeConnector:
 
     async def _serve(self) -> None:
         peer = rpc.RpcPeer(_TestSocket(self._session))
+        serving = set()
         while not self._stop.is_set():
             # WebSocketTestSession.receive_text blocks the calling thread, and
             # this one is running an event loop. Awaiting it directly would
@@ -57,7 +58,12 @@ class FakeConnector:
             # on this loop, and a blocked loop never lets it take a sample.
             message = rpc.decode(await asyncio.to_thread(self._session.receive_text))
             if "method" in message:
-                await peer.serve(message, self._handlers)
+                # As a task, like the real client: a slow call does not hold
+                # up the ones behind it.
+                task = asyncio.create_task(
+                    peer.serve(message, self._handlers))
+                serving.add(task)
+                task.add_done_callback(serving.discard)
 
     def send_event(self, event: str, **fields) -> None:
         """Push a connector -> server event, the way the real client does.
@@ -116,11 +122,11 @@ class FakeRadio:
         return self.hr
 
     # -- the trainer -------------------------------------------------------
-    async def async_enable_erg(self, watts=None):
+    async def async_enable_erg(self, watts=None, cancelled=None):
         self.erg_enabled = True
         self.targets.append(watts)
 
-    async def async_set_target_power(self, watts):
+    async def async_set_target_power(self, watts, cancelled=None):
         self.targets.append(watts)
 
     async def async_stop(self):
@@ -136,7 +142,10 @@ class FakeRadio:
     async def scan(self, timeout=5.0, attempts=2):
         return [{"address": "AA", "name": "FakeKickr", "roles": ["trainer"]}]
 
-    async def connect_sensors(self, timeout=6.0, selected=None):
+    async def connect_sensors(
+        self, timeout=6.0, selected=None, prepare=True, cancelled=None,
+        abandoned=None
+    ):
         return {
             "trainer": self,
             "power_source": self,
@@ -155,6 +164,9 @@ class FakeRadio:
                       "hr": "FakeHRM"},
             "errors": [],
         }
+
+    async def prepare_trainer(self, conn, cancelled=None):
+        self.erg_enabled = True
 
     async def disconnect_sensor(self, conn, address):
         return conn
@@ -187,12 +199,16 @@ class _Attached:
         self._token = token
         self._handlers = handlers
         self._radio = radio
+        # What this connector says of itself as it dials in. Without this
+        # header it is an older one, which prepares the trainer as it connects.
+        self.headers = {rpc.PREPARES_HEADER: "1"}
         self._ws = None
         self._connector = None
 
     def __enter__(self):
         self._ws = self._client.websocket_connect(
-            "/connector/ws", headers={"Authorization": f"Bearer {self._token}"}
+            "/connector/ws",
+            headers={"Authorization": f"Bearer {self._token}", **self.headers},
         )
         session = self._ws.__enter__()
         # The server greets first; drain it so the connector loop starts clean.

@@ -288,9 +288,6 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'id="hrChartBlock"' not in r.text
     assert 'id="rideChartSummary"' in r.text
     assert 'aria-label="Target and measured power, cadence, and heart rate over workout time"' in r.text
-    assert 'id="chartPowerValue"' in r.text
-    assert 'id="chartCadenceValue"' in r.text
-    assert 'id="chartHrValue"' in r.text
     assert "<span class=\"label\">Cadence</span>" in r.text
     assert "devices.slice().filter" in r.text
     assert 'device.name === "(unknown)"' in r.text
@@ -325,9 +322,9 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "callback: fmtAxisTime" in r.text
     assert "function fmtAxisTime(value)" in r.text
     assert "var minutes = Number(value) / 60;" not in r.text
-    # Ending the ride must drop out of the full-screen overlay; otherwise the
-    # rider is left on a fixed, never-updating chart covering the whole page.
-    assert "if (!active) exitChartFullscreen();" in r.text
+    # Ending the ride must drop out of the full-screen view; otherwise the
+    # rider is left on fixed, never-updating numbers covering the whole page.
+    assert "if (!active) exitRideFullscreen();" in r.text
     # Both end buttons confirm first, and ending asks the server to finalize
     # rather than silently dropping the socket.
     assert 'document.getElementById("stopBtn").addEventListener("click", requestEndRide)' in r.text
@@ -361,9 +358,6 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert 'indicator.classList.toggle("erg-lit", ergEnabled)' in r.text
     assert "function fmtHms(sec)" in r.text
     assert "function blockRemaining(elapsed)" in r.text
-    assert 'id="clockElapsed"' in r.text
-    assert 'id="clockBlock"' in r.text
-    assert 'id="clockTotal"' in r.text
     # One faint horizontal grid, from the power axis only.
     assert "grid: {color: gridLine}" in r.text
     assert "function timeStepSize(duration)" in r.text
@@ -403,10 +397,10 @@ def test_ride_page_renders_available_when_monkeypatched(client, monkeypatch):
     assert "pointHoverRadius: 4" in r.text
     # The target is a prescription of steps and ramps: it must not be rounded.
     assert "showLine: false, pointRadius: 0, pointHoverRadius: 0, pointHitRadius: 0,\n                    tension: 0, order: 5" in r.text
-    assert 'id="chartFullscreenBtn"' in r.text
-    assert 'aria-controls="rideChartPanel"' in r.text
+    assert 'id="rideFullscreenBtn"' in r.text
+    assert 'aria-controls="rideFullscreenPanel"' in r.text
     assert "panel.requestFullscreen || panel.webkitRequestFullscreen" in r.text
-    assert '"ride-chart-fullscreen-fallback"' in r.text
+    assert '"ride-fullscreen-fallback"' in r.text
     assert 'event.key === "Escape"' in r.text
     assert 'button.setAttribute("aria-pressed", active ? "true" : "false")' in r.text
     assert "rideChart.resize();" in r.text
@@ -563,15 +557,13 @@ def test_ride_page_end_workout_button_reuses_the_stop_path(client, monkeypatch):
     assert 'class="danger ride-end"' in r.text
     assert "End ride" in r.text
     # A real button in the footer controls, not in the aria-hidden canvas
-    # overlays - and still inside the panel that goes full screen, because
-    # full screen hides the rest of the page and the rider must still be
-    # able to end the ride from there.
-    panel = r.text.index('id="rideChartPanel"')
+    # overlays. Whether it is really on screen in full screen is asserted on
+    # layout in tests/test_dom_smoke.py.
+    panel = r.text.index('id="rideFullscreenPanel"')
     footer = r.text.index('<div class="ride-footer">')
     assert panel < r.text.index('<canvas id="rideChart"') < footer
     assert footer < r.text.index('id="endWorkoutBtn"')
     assert r.text.index('id="endWorkoutBtn"') < r.text.index('<dialog id="endRideDialog"')
-    assert '<div class="ride-chart-actions">' in r.text
     # Disabled until a ride is active, exactly like #stopBtn.
     assert 'document.getElementById("endWorkoutBtn").disabled = !active;' in r.text
     # One stop code path, shared with #stopBtn.
@@ -634,57 +626,26 @@ def test_ride_page_shows_the_servers_erg_message_over_the_raw_error(client,
 def test_ride_chart_end_button_styles(client):
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-actions { display: flex;" in r.text
     # End ride is a destructive pill on the danger fill (button.danger).
     assert "button.danger { background: var(--danger-fill);" in r.text
     assert ".ride-end { border-radius: var(--r-pill);" in r.text
     assert ".ride-end:disabled" in r.text
 
 
-def test_ride_chart_styles_support_live_metrics_and_fullscreen(client):
+def test_ride_fullscreen_styles_replace_the_chart_overlays(client):
+    """Full screen shows the real readouts, so nothing is drawn over the chart.
+
+    The layout itself (one screen, no scrolling) is measured in a browser by
+    tests/test_dom_smoke.py; this pins the hooks the page script relies on.
+    """
     r = client.get("/static/style.css")
     assert r.status_code == 200
-    assert ".ride-chart-metrics strong" in r.text
-    assert "font-size: 28px" in r.text
-    assert ".ride-chart-metrics .metric-power { color: var(--s-power); }" in r.text
-    assert ".ride-chart-metrics .metric-cadence { color: var(--s-cadence); }" in r.text
-    assert ".ride-chart-metrics .metric-heart-rate { color: var(--s-hr); }" in r.text
-    assert ".ride-chart-block:fullscreen" in r.text
-    assert ".ride-chart-fullscreen-fallback" in r.text
-    assert "body.ride-chart-fullscreen-open" in r.text
-    assert ".ride-chart-clocks" in r.text
-    # Keep the clocks readable in a constrained surface without creating a
-    # broad high-priority layer over the chart traces.
-    clocks = re.search(r"\.ride-chart-clocks \{(?P<rule>.*?)\n\}", r.text, re.S)
-    assert clocks
-    clock_rule = clocks.group("rule")
-    assert "z-index: 2" in clock_rule
-    assert "top: 72%" in clock_rule
-    assert "background: color-mix(" in clock_rule
-    assert "border: 1px solid" in clock_rule
-    assert "width: fit-content" in clock_rule
-    assert "max-width: 96%" in clock_rule
-    assert "pointer-events: none; color: var(--text-bright);" in r.text
-    assert "text-shadow: 0 1px 5px var(--surface-inset), 0 0 12px var(--surface-inset);" in r.text
-    assert "letter-spacing: -0.02em; opacity: 0.82;" in r.text
-    assert "text-transform: uppercase; opacity: 0.62;" in r.text
+    assert "body.ride-fullscreen-open { overflow: hidden; }" in r.text
+    assert ".ride-fullscreen-panel.ride-fullscreen-fallback { position: fixed;" in r.text
+    assert "ride-chart-metrics" not in r.text
+    assert "ride-chart-clocks" not in r.text
     assert ".ride-chart-erg.erg-lit .erg-led" in r.text
-    # Fullscreen sizing follows the available panel space, including short
-    # viewports, instead of subtracting a fixed heading height from 100vh, and
-    # the flex column keeps the chart from being clipped below the fold.
     assert "height: clamp(260px, 28vw, 400px)" in r.text
-    assert "display: flex; flex-direction: column; overflow: hidden;" in r.text
-    assert "width: 100%; height: 100%; min-height: 0; max-width: none;" in r.text
-    assert "flex: 1 1 auto; height: auto; min-height: 0;" in r.text
-    assert "@media (max-height: 520px)" in r.text
-    assert "top: 68%; gap: 0.35rem; width: fit-content; max-width: 98%;" in r.text
-    assert "font-size: clamp(16px, 7vh, 42px);" in r.text
-    assert "font-size: clamp(18px, 5vh, 32px);" in r.text
-    assert ".ride-chart-clocks { gap: 0.2rem; padding: 0.2rem 0.3rem; max-width: 98%; }" in r.text
-    assert ".ride-chart-clocks strong { font-size: clamp(12px, 5vw, 28px); }" in r.text
-    assert ".ride-chart-heading { align-items: flex-start; flex-wrap: wrap; }" in r.text
-    assert ".ride-chart-actions button { flex: 1 1 0; min-width: 0; white-space: normal; line-height: 1.2; }" in r.text
-    assert "height: calc(100vh - 5.5rem)" not in r.text
 
 
 def test_ride_chart_device_indicator_styles(client):
@@ -780,23 +741,25 @@ def test_ride_requires_auth(client):
     assert client.get("/ride", follow_redirects=False).status_code == 303
 
 
-def test_ride_ws_simulation_streams_and_saves(client):
+def test_ride_ws_simulation_streams_without_saving(client):
     _register(client)
     with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
         frames = _drain_until_close(ws)
     assert frames, "expected streamed frames"
     assert frames[-1]["status"] == "finished"
     assert any(f.get("target_watts", 0) > 0 for f in frames)
-    # A ride activity was recorded for the user.
+    # The page reads this to skip the RPE prompt for a simulation.
+    assert frames[-1]["simulated"] is True
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    # A preview of the ride screen is not a ride (#602).
     uid = db.get_user_by_username("rider")["id"]
-    assert len(db.list_activities(uid)) == 1
+    assert db.list_activities(uid) == []
 
 
-def test_ride_ws_selected_plan_workout_links_saved_activity(client):
-    _register(client)
-    uid = db.get_user_by_username("rider")["id"]
+def _add_one_minute_workout(uid):
     plan_id = db.create_plan(uid, "Ride selection", "2026-07-10", 1)
-    workout_id = db.add_plan_workout(
+    return db.add_plan_workout(
         plan_id,
         uid,
         "2026-07-10",
@@ -807,12 +770,82 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
         "<workout_file/>",
     )
 
+
+def _simulate_workout(client, workout_id):
     with client.websocket_connect(
         f"/ride/ws?sim=1&workout_id={workout_id}"
     ) as ws:
-        first = ws.receive_json()
-        assert first["status"] == "workout"
+        assert ws.receive_json()["status"] == "workout"
+        return _drain_until_close(ws)
+
+
+def test_ride_ws_simulated_ramp_test_saves_nothing_and_offers_no_ftp(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    ftp_before = db.ftp_history_list(uid)
+    with client.websocket_connect("/ride/ws?sim=1&type=ramp_test&minutes=30") as ws:
         frames = _drain_until_close(ws)
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["started"] is True
+    assert frames[-1]["activity_id"] is None
+    assert not any("ramp_test" in f for f in frames)
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
+def _ride_on_faked_sensors(client, monkeypatch, query):
+    """Pedal briefly on faked hardware, stop, and return the ride's frames."""
+    _patch_real_ride(
+        monkeypatch, bledevices.SimulatedTrainer(), [150] * 10 + [0] * 10
+    )
+    with client.websocket_connect(f"/ride/ws?{query}") as ws:
+        assert _receive_after_workout(ws)["status"] == "connected"
+        return _drain_until_close(ws)
+
+
+def test_ride_ws_simulated_plan_workout_stays_incomplete(client):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+    ftp_before = db.ftp_history_list(uid)
+
+    frames = _simulate_workout(client, workout_id)
+
+    assert frames[-1]["status"] == "finished"
+    assert frames[-1]["workout_id"] == workout_id
+    assert frames[-1]["activity_id"] is None
+    assert db.get_plan_workout(uid, workout_id)["completed_activity_id"] is None
+    assert db.list_activities(uid) == []
+    assert db.ftp_history_list(uid) == ftp_before
+
+
+def test_ride_ws_real_ride_links_after_simulating_the_same_workout(
+    client, monkeypatch
+):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    _simulate_workout(client, workout_id)
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
+
+    activity_id = frames[-1]["activity_id"]
+    assert activity_id is not None
+    assert [a["id"] for a in db.list_activities(uid)] == [activity_id]
+    linked = db.get_plan_workout(uid, workout_id)
+    assert linked["completed_activity_id"] == activity_id
+
+
+def test_ride_ws_selected_plan_workout_links_saved_activity(client, monkeypatch):
+    _register(client)
+    uid = db.get_user_by_username("rider")["id"]
+    workout_id = _add_one_minute_workout(uid)
+
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, f"workout_id={workout_id}"
+    )
 
     assert frames[-1]["status"] == "finished"
     assert frames[-1]["workout_id"] == workout_id
@@ -821,18 +854,19 @@ def test_ride_ws_selected_plan_workout_links_saved_activity(client):
     assert linked["completed_activity_id"] == frames[-1]["activity_id"]
 
 
-def test_ride_ws_finished_frame_can_be_rated_right_away(client):
+def test_ride_ws_finished_frame_can_be_rated_right_away(client, monkeypatch):
     # The post-ride prompt posts the finished frame's activity_id straight to
     # the activity RPE route; the response carries the recalculation report.
     _register(client)
     uid = db.get_user_by_username("rider")["id"]
-    with client.websocket_connect("/ride/ws?sim=1&type=endurance&minutes=30") as ws:
-        frames = _drain_until_close(ws)
+    frames = _ride_on_faked_sensors(
+        client, monkeypatch, "type=endurance&minutes=30"
+    )
     final = frames[-1]
     assert final["status"] == "finished"
     assert final["started"] is True
-    # The page reads this to skip the RPE prompt for a simulation.
-    assert final["simulated"] is True
+    # A real ride must not carry the flag that skips the RPE prompt.
+    assert "simulated" not in final
     assert final["activity_id"] is not None
 
     response = client.post(
@@ -876,7 +910,7 @@ def _patch_real_ride(monkeypatch, trainer, power_script):
     if trainer is not None:
         names["trainer"] = "FakeKickr"
 
-    async def fake_connect(timeout=6.0):
+    async def fake_connect(timeout=6.0, prepare=True):
         return {
             "trainer": trainer, "power_source": ps, "hr_source": hr,
             "clients": [], "names": names,
@@ -1028,7 +1062,7 @@ def test_ride_ws_awaits_ftms_commands_and_stops_before_disconnect(
         requested_sleeps.append(delay)
         await real_sleep(0)
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         connected_trainers.append(trainer)
@@ -1086,7 +1120,7 @@ def test_ride_ws_target_rejection_reports_erg_off_without_aborting(
     hardware = _AckingFtmsClient(results={0x05: 0x04})
     connected_trainers = []
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         connected_trainers.append(trainer)
@@ -1148,7 +1182,7 @@ def _run_erg_failure_ride(client, monkeypatch, hardware, powers):
     from wattracker import server as servermod
     from wattracker.ble.devices import BleakTrainer, SimulatedPowerSource
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         trainer = BleakTrainer(hardware, response_timeout_s=0.1)
         await trainer.prepare()
         return {
@@ -1319,7 +1353,7 @@ def test_ride_ws_reports_failed_sensor_roles_without_stopping_the_ride(
         "Characteristic 00002a5b-0000-1000-8000-00805f9b34fb was not found!"
     )
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": SimulatedPowerSource(
@@ -1496,7 +1530,7 @@ def test_ride_ws_refusal_says_which_sensor_failed_and_why(client, monkeypatch):
         "Characteristic 00002a63-0000-1000-8000-00805f9b34fb was not found!"
     )
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": None,
@@ -1536,7 +1570,7 @@ def test_ride_ws_real_path_no_devices(client, monkeypatch):
 
     _register(client)
 
-    async def fake_connect(timeout=6.0):
+    async def fake_connect(timeout=6.0, prepare=True):
         return {"trainer": None, "power_source": None, "hr_source": None,
                 "clients": [], "names": {}}
 
@@ -1555,7 +1589,7 @@ def test_ride_ws_propagates_exact_explicit_sensor_selection(client, monkeypatch)
     _register(client)
     captured = []
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         captured.append(selected)
         return {
             "trainer": None,
@@ -1608,7 +1642,7 @@ def test_ride_ws_prepare_streams_and_auto_starts_on_power(client, monkeypatch):
     _register(client)
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([150, 150, 150, 150, 0, 0, 0, 0]),
@@ -1637,8 +1671,9 @@ def test_ride_ws_prepare_streams_and_auto_starts_on_power(client, monkeypatch):
     assert len(db.list_activities(uid)) == 1
 
 
+@pytest.mark.parametrize("stopped", ["ready", "while connecting"])
 def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
-    client, monkeypatch
+    client, monkeypatch, stopped
 ):
     from starlette.datastructures import QueryParams
     from wattracker import server as servermod
@@ -1652,7 +1687,7 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
         erg_available = True
         erg_enabled = True
 
-        async def async_set_target_power(self, watts):
+        async def async_set_target_power(self, watts, cancelled=None):
             events.append(("target", watts))
 
         async def async_stop(self):
@@ -1666,7 +1701,11 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
     trainer = AwaitedTrainer()
     ble_client = AwaitedClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    connecting = asyncio.Event()
+
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
+        connecting.set()
+        await asyncio.sleep(0.05)
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([0]),
@@ -1703,11 +1742,15 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
         async def receive_json(self):
             self.receive_count += 1
             if self.receive_count == 1:
+                await connecting.wait()
+                while stopped == "ready" and len(self.messages) < 3:
+                    await asyncio.sleep(0)
                 return {"action": "stop"}
             await asyncio.Future()
 
         async def close(self, code=None):
-            events.append("close")
+            if "close" not in events:
+                events.append("close")
 
     endpoint = next(
         route.endpoint
@@ -1718,11 +1761,15 @@ def test_ride_ws_prepared_stop_cleans_hardware_before_server_close(
     asyncio.run(endpoint(websocket))
 
     assert websocket.messages[0]["status"] == "workout"
-    assert websocket.messages[1]["status"] == "connected"
     # A stop before pedaling still releases ERG (target 0 + stop) and cleans the
     # hardware in order before the server closes; no activity is saved.
     assert events[-3:] == ["stop", "disconnect", "close"]
-    assert ("target", 0) in events
+    if stopped == "ready":
+        assert websocket.messages[1]["status"] == "connected"
+        assert ("target", 0) in events
+    else:  # the trainer was never given a target, and is given none now
+        assert [m["status"] for m in websocket.messages[1:]] == ["not_started"]
+        assert events == ["stop", "disconnect", "close"]
     assert db.list_activities(uid) == []
 
 
@@ -1777,7 +1824,7 @@ def test_ride_ws_prepared_actions_toggle_erg_and_disconnect_one_device(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(servermod.bledevices, "bluetooth_available", lambda: (True, "ok"))
@@ -1860,7 +1907,7 @@ def test_ride_ws_last_ride_device_disconnect_ends_session_and_releases_clients(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(
@@ -1923,7 +1970,7 @@ def test_ride_ws_active_actions_toggle_erg_and_validate_disconnect(
     _register(client)
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([150] * 100),
@@ -1964,7 +2011,7 @@ def test_ride_ws_erg_action_reports_unavailable_without_trainer(
 
     _register(client)
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": None,
             "power_source": SimulatedPowerSource([0]),
@@ -2022,7 +2069,7 @@ def test_ride_ws_close_before_pedaling_does_not_save_activity(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": SimulatedPowerSource([0]),
@@ -2068,7 +2115,7 @@ def test_ride_ws_inactivity_disconnects_without_saving_never_started_ride(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {"trainer": trainer, "power_source": SimulatedPowerSource([0]),
                 "hr_source": None, "clients": [ble_client],
                 "names": {"power": "Pedals"}, "errors": []}
@@ -2138,7 +2185,7 @@ def test_ride_ws_base_exception_finalizes_active_ride_and_cleans_every_client(
 
     trainer = SimulatedTrainer()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {
             "trainer": trainer,
             "power_source": CancellingPower(),
@@ -2207,7 +2254,7 @@ def test_ride_ws_close_during_start_countdown_never_saves_activity(
 
     ble_client = FakeClient()
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return {"trainer": trainer, "power_source": SimulatedPowerSource([150]),
                 "hr_source": None, "clients": [ble_client],
                 "names": {"power": "Pedals"}, "errors": []}
@@ -2431,7 +2478,7 @@ def test_ride_ws_intensity_nudge_raises_the_target_and_survives_bad_input(
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(
@@ -2518,7 +2565,7 @@ def test_ride_ws_intensity_nudge_is_refused_during_a_ramp_test(client, monkeypat
         "errors": [],
     }
 
-    async def fake_connect(timeout=6.0, selected=None):
+    async def fake_connect(timeout=6.0, selected=None, prepare=True):
         return conn
 
     monkeypatch.setattr(

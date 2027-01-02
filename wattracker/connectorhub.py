@@ -39,6 +39,7 @@ class ConnectorSession:
         peer: RpcPeer,
         loop: asyncio.AbstractEventLoop,
         closer=None,
+        prepares: bool = False,
     ) -> None:
         self.user_id = user_id
         self.device_id = device_id
@@ -51,6 +52,9 @@ class ConnectorSession:
         # the connection still looks healthy.
         self._closer = closer
         self.closed = False
+        # Whether it can connect a trainer without commanding it: see
+        # rpc.PREPARES_HEADER.
+        self.prepares = prepares
         # Where inbound ble.sample events land while a ride is connected. Set
         # by remote_ble.connect_sensors, cleared when the ride ends. None means
         # "no ride in progress", and a stray sample is simply dropped.
@@ -59,16 +63,18 @@ class ConnectorSession:
     # ------------------------------------------------------------- calling
     async def call(
         self, method: str, params: Optional[dict] = None,
-        *, timeout: Optional[float] = None,
+        *, timeout: Optional[float] = None, on_late=None,
     ) -> Any:
         """Call the connector from the event loop."""
         if self.closed:
             raise ConnectorUnavailable("connector disconnected")
-        return await self.peer.call(method, params, timeout=timeout)
+        return await self.peer.call(
+            method, params, timeout=timeout, on_late=on_late
+        )
 
     def call_sync(
         self, method: str, params: Optional[dict] = None,
-        *, timeout: Optional[float] = None,
+        *, timeout: Optional[float] = None, on_late=None,
     ) -> Any:
         """Call the connector from a worker thread, blocking until it answers.
 
@@ -85,7 +91,10 @@ class ConnectorSession:
             raise ConnectorUnavailable("connector disconnected")
         try:
             future = asyncio.run_coroutine_threadsafe(
-                self.peer.call(method, params, timeout=timeout), self._loop
+                self.peer.call(
+                    method, params, timeout=timeout, on_late=on_late
+                ),
+                self._loop,
             )
         except RuntimeError as exc:  # loop already shut down
             raise ConnectorUnavailable("server is shutting down") from exc

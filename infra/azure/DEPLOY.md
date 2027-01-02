@@ -1,8 +1,13 @@
 # Azure deployment runbook
 
-This is an unexecuted, phased deployment procedure. Azure CLI, Bicep CLI,
-Functions Core Tools, Docker, and an Azure subscription are unavailable or
-unverified in this environment; **no Azure command below has been run**.
+Recovering a lost deployment? Start at
+[Disaster recovery](../../docs/disaster-recovery.md#3-cloud), which gives the
+order and links back here for detail.
+
+The cloud was first deployed on 2026-09-19 and the budget kill switch was
+proven on 2026-09-26. This document was written before that, in an environment
+without Azure access. Sections still marked "unverified commands" have not been
+confirmed word for word against that deployment.
 
 Facts explicitly visible in `main.bicep` (resources, dependencies, roles,
 routes, and parameters) are template-derived. CLI/provider behavior, chosen
@@ -88,15 +93,115 @@ the desktop.
   --resource-group "$RESOURCE_GROUP"
 ```
 
+To put Cloudflare in front of the apps, so ordinary scanners stop there, follow
+[`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md) after a
+normal deployment works. Once `restrictIngressToCloudflare` is on, the generated
+Azure hostnames answer `403`, so use the custom domain wherever this runbook
+uses the read app's `fqdn`. `deploy_cloud.py` does that for its version check by
+itself.
+
+**The deployment is done only when the last line is `cloud deployment
+completed`.** After `create`, the script asks the read app for its commit and
+compares it with the commit that the pinned image was published from. The old
+build can keep answering for a while, so it asks up to ten times over about two
+minutes. With `--always-deploy` and only documentation changes since, that commit
+is older than `main`; that is correct. The script checks the read app only.
+
+If the build cannot be confirmed, the script exits nonzero and says that the Azure
+deployment **succeeded**. It leaves the pins in place, because they match what was
+deployed. It prints a version command to run after a few minutes, the commit that
+it must show, and the deployment command. Repeating the same command is safe.
+
+When the script updates the image pins in the parameter file, a failure up to
+and including `create` puts the old ones back, so running it again deploys the
+new image again. If `create` itself failed or was interrupted, Azure may hold
+part of the deployment, and the script prints how to check. "A failed
+post-update step" below means a failure up to and including `create`.
+
+**Do not edit the parameter file while the script runs.** If you do, the script
+keeps your edit and does not put old pins over it. What it does next depends on
+when the edit came:
+
+- Before `create`: it stops, and nothing is deployed.
+- During `create`: Azure may have read either version, so the script does not ask
+  any address for the version and does not report a completed deployment.
+- After `create`: the version check goes on, because Azure has the file from before
+  the edit. The script says that your edit is not deployed, or that the file no
+  longer matches what Azure has.
+
+If the script had already changed the image lines and the deployment did not
+succeed, it also names the old and the new image, so that you can check both lines.
+If it prints a deployment command, use that one: it includes `--always-deploy`,
+because the file may already name the new image.
+
 The command exits without deploying when the image is current or when the
 published-to-main gap is docs/tests/infra-only. For image drift it resolves a
-digest only from a successful `cloud-publish.yml` run for current `main`,
+digest only from the log of a successful `cloud-publish.yml` run for current
+`main` (if that log has expired, it says how to publish `main` again),
 updates both image parameters atomically, runs Azure `validate` before
-`create`, and prints the commit reported by `admin version`. It refuses a dirty
+`create`, and then checks the running commit with `admin version`. It refuses a dirty
 checkout or a checkout other than `main`; a failed post-update step restores
-the parameter file byte-for-byte. These checks and the focused tests are the
-only verification performed in this environment; no Azure command or live
-subscription deployment has been run here.
+the parameter file byte-for-byte. The script ran against the live
+subscription on 2026-09-26, as step 2 of the #339 migration below.
+
+### What the parameter file may contain
+
+`deploy_cloud.py`, `check_cloud_image_drift.py` and `check_running_images.py` read
+the file with the same small reader, `scripts/cloud_parameters.py`. It decides
+which images are compared and which address receives the operator token, so it
+stops when it is not sure. It accepts one statement per line:
+
+- empty lines and `//` comments, also at the end of a line;
+- one `using './main.bicep'`;
+- `param NAME = VALUE`, each name once. VALUE is text in single quotes, a whole
+  number, `true`, `false`, `null`, or a call such as
+  `readEnvironmentVariable('NAME')`.
+
+`readImage`, `syncImage`, `readCustomDomain`, `syncCustomDomain`,
+`customDomainCertificateName` and `restrictIngressToCloudflare` must be plain
+values, not calls. The checked-in `main.bicepparam` and an ordinary edited copy of
+it fit these rules.
+
+It refuses everything else, even where Bicep allows it: `/* */` comments, `'''`
+strings, `${...}`, `var`, `import`, `extends`, a value taken from a variable, a
+list or object, a statement over several lines, and hidden characters. The error
+names the setting or the kind of syntax and the line, never the contents. Nothing
+is changed, and neither GitHub, Azure nor the app is contacted.
+
+### Deployment record and drift issue
+
+After a deployment, once the read app reports the expected commit,
+`deploy_cloud.py` records it as a GitHub Deployment in the `cloud-production`
+environment. The repository is public, so the record holds only two commits: the
+running image and the checkout whose template was deployed. If recording fails,
+the deployment and its pins stand, and the script prints the command to retry. It
+prints the same command when the running commit could not be confirmed.
+
+`.github/workflows/cloud-deploy-drift.yml` reads the newest successful record
+daily and keeps one tracking issue open while `main` has undeployed changes to
+the code the cloud image imports, its build inputs, or the deployable files in
+`infra/azure`. It closes the issue once the record is current. The deployment
+command in the issue includes `--always-deploy`: the pins in your parameter file
+can already name the current image while an older one is recorded, and without the
+option the script would then stop without deploying.
+
+The check sees records, not Azure. **A deployment made by hand with raw `az` is
+invisible until you record it**, and so was every deployment made before this
+existed. Record what is running now, without touching Azure:
+
+```sh
+.venv/bin/python scripts/deploy_cloud.py --record-only
+```
+
+It asks the address in `WATTRACKER_CLOUD_READ_ENDPOINT`, so set that to the custom
+domain if ingress is restricted to Cloudflare.
+
+Add `--template-commit FULL_COMMIT_SHA` only if you know which commit's template
+was last deployed. It cannot be read back, and without it template drift is not
+checked until the next scripted deployment. The budget-hook Function is published
+separately, so neither the record nor the issue covers it.
+
+### Check the image by hand
 
 Before `az deployment group create`, run the read-only drift check against the
 untracked local parameter file and the commit intended for deployment:
@@ -107,8 +212,12 @@ python scripts/check_cloud_image_drift.py infra/azure/main.local.bicepparam \
   --deployment-commit "$DEPLOYMENT_COMMIT"
 ```
 
-The checker resolves the full digest through successful `main` publishing runs
-and reports the published commit, current `main` commit, run ID, and how many
+The checker follows the digest in GHCR (anonymously) to the build provenance
+attached to the image, which names the publishing run and commit. It then
+confirms with GitHub that this exact run attempt was a successful
+`cloud-publish.yml` run on `main` for the same commit. It does not read run
+logs, which expire after 90 days, so a pin keeps resolving for as long as
+GitHub keeps the run's record. Provenance is not a signature check. It reports the published commit, current `main` commit, run ID, and how many
 commits `main` is ahead or behind. A nonzero `main ahead` count means the
 deployment would still succeed but would deliberately run an older image;
 review and choose the image deliberately. The command returns success when the
@@ -116,6 +225,12 @@ digest matches the explicitly requested deployment commit, even when that
 commit is intentionally older than `main`. It never edits the parameter file
 or updates a digest, and it does not verify Azure state. Keep the cosign
 command above as the signature check.
+
+`scripts/check_running_images.py` is the other half: it compares the file with
+the image that each app is set to run in Azure, needs only `az login`, and only
+reads. Use it before a deployment that does not go through `deploy_cloud.py`; the
+steps are under **Undo** in
+[`docs/cloudflare-front-door.md`](../../docs/cloudflare-front-door.md#undo).
 
 The package is **public** and needs no registry pull credential. A package
 published by Actions from a public repository inherits that repository's
@@ -137,7 +252,8 @@ application/vnd.oci.image.index.v1+json
 That is expected, and the `unknown/unknown` entry is the attestation rather
 than a broken platform — a runtime selects `linux/amd64` and ignores it. Pin
 the **index** digest (the one the run Summary prints), which is what cosign
-signed and what the verify command above checks.
+signed and what the verify command above checks. The drift check depends on that
+attestation, so an image published without provenance does not resolve.
 
 Confirm the digest actually pulls on Container Apps before completing a
 deployment with it. If a pull path ever rejects the attestation-bearing index,
@@ -286,11 +402,15 @@ from the remote app's configured version is expected. For the owner's deployed
 another local Python solely to remove that warning.
 
 ```sh
-export WATTRACKER_CLOUD_SERVER_SECRET="$(openssl rand -base64 32)" # base64 256-bit material
-export WATTRACKER_OPERATOR_TOKEN="$(openssl rand -hex 32)"         # 64 characters; template floor is 32
-export WATTRACKER_STATIC_REPOSITORY_TOKEN=''                         # leave empty only while Static Web App is disabled
-export WATTRACKER_BUDGET_HOOK_TOKEN="$(openssl rand -hex 32)" # store in the approved secret system
+export WATTRACKER_CLOUD_SERVER_SECRET="$(openssl rand -base64 32)"
+export WATTRACKER_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+export WATTRACKER_STATIC_REPOSITORY_TOKEN=''
+export WATTRACKER_BUDGET_HOOK_TOKEN="$(openssl rand -hex 32)"
 ```
+
+Store the three generated values in the approved secret system. The operator
+token must be at least 32 characters. Leave the static repository token empty
+only while the Static Web App is disabled.
 
 The Function host key is a separate platform secret. Do not put it in the
 parameter file: `main.bicep` obtains the existing app's default host key with
@@ -351,8 +471,9 @@ deployment; do not infer that this has been tested here.
 ## Scripted migration (#339)
 
 `scripts/migrate_budget_hook.py` runs sections 1-4 below for the Y1-to-Flex
-migration, so nothing is hand-copied between phases. It has not been run
-against Azure; its first real run is the migration itself. Run `--dry-run`
+migration, so nothing is hand-copied between phases. It was run against Azure
+on 2026-09-26: steps 0-1 passed, step 2 needed two fixes and a resume, and the
+drill in step 4 passed (#339). Run `--dry-run`
 first: it makes no subprocess or network call, performs the local checks and
 prints every command a real run may issue, with secrets masked.
 
@@ -447,15 +568,26 @@ az group create --name "$RESOURCE_GROUP" --location "$LOCATION"
 az functionapp list-flexconsumption-locations --query "[?name=='$LOCATION']" --output table
 az provider register --namespace Microsoft.App
 az network vnet create --name "$VNET_NAME" --resource-group "$RESOURCE_GROUP" --location "$LOCATION" --address-prefixes 10.42.0.0/16
-az network vnet subnet create --name "$FLEX_SUBNET_NAME" --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET_NAME" --address-prefixes 10.42.2.0/27 --delegations Microsoft.App/environments --service-endpoints Microsoft.Storage
+az rest --method put --url "https://management.azure.com${VNET_ID}/subnets/${FLEX_SUBNET_NAME}?api-version=2023-11-01" --body '{"properties":{"addressPrefix":"10.42.2.0/27","delegations":[{"name":"budget-hook-flex","properties":{"serviceName":"Microsoft.App/environments"}}],"serviceEndpoints":[{"service":"Microsoft.Storage","locations":["'"$LOCATION"'"]}]}}'
+az network vnet subnet wait --name "$FLEX_SUBNET_NAME" --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET_NAME" --created
 az storage account create --name "$BOOTSTRAP_STORAGE_NAME" --resource-group "$RESOURCE_GROUP" --location "$LOCATION" --sku Standard_LRS
-az functionapp delete --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" # only when replacing the existing Y1 site
+az functionapp delete --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP"
 az functionapp create --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --storage-account "$BOOTSTRAP_STORAGE_NAME" --flexconsumption-location "$LOCATION" --runtime python --runtime-version 3.12 --functions-version 4 --vnet "$VNET_ID" --subnet "$FLEX_SUBNET_NAME"
 az functionapp identity assign --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP"
 
 az functionapp show --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --query '{name:name,host:properties.defaultHostName,plan:kind,flexSubnet:properties.virtualNetworkSubnetId}' --output json
 az functionapp identity show --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP" --query principalId --output tsv
 ```
+
+Skip the `az functionapp delete` line unless you are replacing the existing Y1
+site.
+
+The `az rest` line creates the subnet with exactly the body `main.bicep`
+declares, as `scripts/migrate_budget_hook.py` does. `az network vnet subnet
+create` would name the delegation `0`, and Azure can refuse to let the main
+deployment rename it once the subnet is in use. `LOCATION` must be the VNet's
+own location, in short form such as `eastus2`. These two subnet commands have
+not been run on Azure as written here.
 
 A recreated Function App starts empty. After `az functionapp create` and after
 Phase 2 has created the application Storage, run the Phase 3 app-settings

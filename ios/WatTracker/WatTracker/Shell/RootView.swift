@@ -66,20 +66,34 @@ struct RootView: View {
     private var splitView: some View {
         NavigationSplitView {
             List(Destination.allCases, selection: $selection) { destination in
+                let isSelected = destination == selection
                 NavigationLink(value: destination) {
                     Label(destination.title, systemImage: destination.symbol)
+                        .font(.manrope(.base, .semibold))
+                        .foregroundStyle(isSelected ? Palette.text : Palette.muted)
                 }
-                .listRowBackground(Palette.bg)
+                // The desktop nav's active pill, in place of the system's
+                // accent-tinted one.
+                .listRowBackground(
+                    Capsule().fill(isSelected ? Palette.surface3 : .clear)
+                )
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 240)
             .scrollContentBackground(.hidden)
-            .background(Palette.bg)
+            .background(Palette.panel)
             .navigationTitle("wattracker")
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text("wattracker")
+                        .font(.manrope(.lg, .extrabold))
+                        .foregroundStyle(Palette.accent)
+                }
+            }
         } detail: {
             NavigationStack {
                 screen(for: selection ?? .dashboard)
-                    .toolbarBackground(Palette.panel, for: .navigationBar)
+                    .toolbarBackground(Palette.bg, for: .navigationBar)
             }
         }
     }
